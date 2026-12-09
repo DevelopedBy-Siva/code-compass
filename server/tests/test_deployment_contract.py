@@ -183,6 +183,30 @@ import server_app
             "code-compass-inference",
         )
 
+    def test_http_inference_requires_valid_service_url(self):
+        with patch.dict(
+            os.environ,
+            {"QDRANT_URL": "https://qdrant.example", "INFERENCE_MODE": "http"},
+            clear=True,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "INFERENCE_SERVICE_URL is required"):
+                Settings.from_env()
+
+        with patch.dict(
+            os.environ,
+            {
+                "QDRANT_URL": "https://qdrant.example",
+                "INFERENCE_MODE": "http",
+                "INFERENCE_SERVICE_URL": "http://127.0.0.1:8081",
+                "QWEN_EMBEDDING_BATCH_SIZE": "16",
+            },
+            clear=True,
+        ):
+            settings = Settings.from_env()
+        self.assertEqual(settings.inference_mode, "http")
+        self.assertEqual(settings.inference_service_url, "http://127.0.0.1:8081")
+        self.assertEqual(settings.embedding_batch_size, 16)
+
     def test_reranker_logits_mode_defaults_to_full_logits(self):
         with patch.dict(
             os.environ,

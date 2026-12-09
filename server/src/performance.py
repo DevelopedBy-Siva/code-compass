@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextvars
+import threading
 import time
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext
@@ -24,6 +25,7 @@ class PerformanceProfile:
     ):
         self.benchmark_mode = benchmark_mode
         self.torch_profiler_ranges = torch_profiler_ranges
+        self._lock = threading.Lock()
         self._durations: dict[str, dict[str, float]] = {}
         self._counters: dict[str, float] = defaultdict(float)
         self._values: dict[str, object] = {}
@@ -42,7 +44,8 @@ class PerformanceProfile:
             )
 
     def increment(self, name: str, amount: float = 1) -> None:
-        self._counters[name] += amount
+        with self._lock:
+            self._counters[name] += amount
 
     def record_duration_ms(
         self,
@@ -52,37 +55,46 @@ class PerformanceProfile:
         cpu_duration_ms: Optional[float] = None,
     ) -> None:
         value = float(duration_ms)
-        summary = self._durations.setdefault(
-            name,
-            {
-                "count": 0,
-                "total_ms": 0.0,
-                "max_ms": 0.0,
-                "cpu_count": 0,
-                "cpu_total_ms": 0.0,
-                "cpu_max_ms": 0.0,
-            },
-        )
-        summary["count"] += 1
-        summary["total_ms"] += value
-        summary["max_ms"] = max(summary["max_ms"], value)
-        if cpu_duration_ms is not None:
-            cpu_value = float(cpu_duration_ms)
-            summary["cpu_count"] += 1
-            summary["cpu_total_ms"] += cpu_value
-            summary["cpu_max_ms"] = max(summary["cpu_max_ms"], cpu_value)
+        with self._lock:
+            summary = self._durations.setdefault(
+                name,
+                {
+                    "count": 0,
+                    "total_ms": 0.0,
+                    "max_ms": 0.0,
+                    "cpu_count": 0,
+                    "cpu_total_ms": 0.0,
+                    "cpu_max_ms": 0.0,
+                },
+            )
+            summary["count"] += 1
+            summary["total_ms"] += value
+            summary["max_ms"] = max(summary["max_ms"], value)
+            if cpu_duration_ms is not None:
+                cpu_value = float(cpu_duration_ms)
+                summary["cpu_count"] += 1
+                summary["cpu_total_ms"] += cpu_value
+                summary["cpu_max_ms"] = max(summary["cpu_max_ms"], cpu_value)
 
     def observe(self, name: str, value: object) -> None:
-        self._values[name] = value
+        with self._lock:
+            self._values[name] = value
 
     def sample(self, name: str, value: float) -> None:
-        samples = self._values.setdefault(name, [])
-        if isinstance(samples, list):
-            samples.append(value)
+        with self._lock:
+            samples = self._values.setdefault(name, [])
+            if isinstance(samples, list):
+                samples.append(value)
 
     def as_dict(self) -> dict:
+        with self._lock:
+            durations_snapshot = {
+                name: dict(summary) for name, summary in self._durations.items()
+            }
+            counters_snapshot = dict(self._counters)
+            values_snapshot = dict(self._values)
         durations = {}
-        for name, summary in self._durations.items():
+        for name, summary in durations_snapshot.items():
             duration = {
                 "count": int(summary["count"]),
                 "total_ms": round(summary["total_ms"], 3),
@@ -100,8 +112,8 @@ class PerformanceProfile:
         return {
             "benchmark_mode": self.benchmark_mode,
             "durations": durations,
-            "counters": dict(self._counters),
-            "values": dict(self._values),
+            "counters": counters_snapshot,
+            "values": values_snapshot,
         }
 
 

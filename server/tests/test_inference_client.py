@@ -181,6 +181,82 @@ class SageMakerInferenceClientTests(unittest.TestCase):
             1024,
         )
 
+    def test_retryable_503_recovers_on_subsequent_attempt(self):
+        class FlakyRuntime:
+            def __init__(self):
+                self.calls = 0
+
+            def invoke_endpoint(self, **kwargs):
+                self.calls += 1
+                if self.calls < 3:
+                    err = RuntimeError("busy")
+                    err.status_code = 503
+                    raise err
+                return {"Body": io.BytesIO(json.dumps({"embedding_dim": 4}).encode("utf-8"))}
+
+        runtime = FlakyRuntime()
+        client = SageMakerInferenceClient(
+            "endpoint",
+            "us-east-1",
+            runtime_client=runtime,
+        )
+        with patch("src.inference_client.time.sleep"):
+            self.assertEqual(client.get_embedding_dim(), 4)
+        self.assertEqual(runtime.calls, 3)
+
+    def test_http_inference_mode_wires_endpoint_url_client(self):
+        class FakeInferenceClient:
+            def get_embedding_dim(self):
+                return 1024
+
+            def score_relevance_batch(self, query, documents):
+                return [0.5] * len(documents)
+
+            def close(self):
+                pass
+
+        with patch.dict(
+            os.environ,
+            {
+                "QDRANT_URL": "https://qdrant.example",
+                "INFERENCE_MODE": "http",
+                "INFERENCE_SERVICE_URL": "http://127.0.0.1:8081",
+                "QWEN_EMBEDDING_BATCH_SIZE": "16",
+            },
+            clear=True,
+        ):
+            settings = Settings.from_env()
+
+        fake_inference = FakeInferenceClient()
+        with (
+            patch(
+                "src.inference_client.SageMakerInferenceClient",
+                return_value=fake_inference,
+            ) as inference_factory,
+            patch("src.rag_system.QdrantVectorStore"),
+            patch("src.rag_system.RepoFetcher"),
+            patch("src.rag_system.CodeParser"),
+            patch("src.rag_system.boto3.client"),
+        ):
+            system = CodebaseRAGSystem(settings=settings)
+            system.close()
+
+        inference_factory.assert_called_once_with(
+            endpoint_url="http://127.0.0.1:8081",
+            embedding_batch_size=16,
+        )
+
+    def test_oversized_texts_are_clamped_before_sending(self):
+        runtime = _FakeRuntimeClient([{"embeddings": [[1.0, 0.0]]}])
+        client = SageMakerInferenceClient(
+            "endpoint",
+            "us-east-1",
+            runtime_client=runtime,
+        )
+        client.embed_batch(["a" * (client.MAX_TEXT_CHARS + 50_000)])
+        sent = json.loads(runtime.calls[0]["Body"])["payload"]["texts"][0]
+        self.assertEqual(len(sent), client.MAX_TEXT_CHARS)
+
 
 if __name__ == "__main__":
     unittest.main()

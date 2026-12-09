@@ -9,7 +9,12 @@ import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer
 
 from src.app_logging import get_logger, profiling_enabled
-from src.performance import profile_increment, profile_observe, profile_span
+from src.performance import (
+    benchmark_capture_active,
+    profile_increment,
+    profile_observe,
+    profile_span,
+)
 
 
 startup_logger = get_logger("startup")
@@ -80,18 +85,39 @@ class EmbeddingGenerator:
             return np.array([], dtype="float32")
 
         effective_batch_size = max(1, batch_size or self.batch_size)
-        all_embeddings = []
-        batch_profiles = []
+        max_batch_tokens = max(
+            512,
+            int(os.getenv("QWEN_EMBEDDING_MAX_BATCH_TOKENS", "16384")),
+        )
         total = len(texts)
+        if total == 1:
+            batch_groups = [[0]]
+        else:
+            ordered_indices = sorted(range(total), key=lambda idx: len(texts[idx]))
+            batch_groups = []
+            current_group: List[int] = []
+            for idx in ordered_indices:
+                est_tokens = min(8192, max(1, len(texts[idx]) // 3 + 16))
+                if current_group and (
+                    len(current_group) >= effective_batch_size
+                    or (len(current_group) + 1) * est_tokens > max_batch_tokens
+                ):
+                    batch_groups.append(current_group)
+                    current_group = []
+                current_group.append(idx)
+            if current_group:
+                batch_groups.append(current_group)
 
-        for start in range(0, total, effective_batch_size):
-            batch = texts[start : start + effective_batch_size]
-            batch_number = (start // effective_batch_size) + 1
-            total_batches = (total + effective_batch_size - 1) // effective_batch_size
+        all_embeddings = np.empty((total, self.embedding_dim), dtype="float32")
+        batch_profiles = []
+        completed = 0
+        total_batches = len(batch_groups)
+
+        for batch_number, batch_indices in enumerate(batch_groups, start=1):
+            batch = [texts[idx] for idx in batch_indices]
             batch_embeddings, profile = self._encode_with_profile(batch)
-            all_embeddings.append(batch_embeddings)
-            elapsed = profile["total_seconds"]
-            completed = min(start + len(batch), total)
+            all_embeddings[batch_indices] = batch_embeddings
+            completed += len(batch)
             batch_profile = {
                 "batch": batch_number,
                 "total_batches": total_batches,
@@ -147,7 +173,7 @@ class EmbeddingGenerator:
             "best_batch": batch_profiles[best_index],
             **gpu_profile,
         }
-        return np.vstack(all_embeddings).astype("float32")
+        return all_embeddings
 
     def get_embedding_dim(self) -> int:
         return self.embedding_dim
@@ -172,9 +198,12 @@ class EmbeddingGenerator:
         profile_increment("embedding.input_text_count", len(texts))
         profile_increment("embedding.input_tokens", input_tokens)
 
+        measure_cuda = self.device == "cuda" and (
+            self.enable_profiling or benchmark_capture_active()
+        )
         transfer_started_at = time.perf_counter()
         inputs = inputs.to(self.device)
-        if self.device == "cuda":
+        if measure_cuda:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
         transfer_seconds = time.perf_counter() - transfer_started_at
@@ -188,7 +217,7 @@ class EmbeddingGenerator:
                     inputs["attention_mask"],
                 ).float()
                 embeddings = F.normalize(embeddings, p=2, dim=1)
-        if self.device == "cuda":
+        if measure_cuda:
             torch.cuda.synchronize()
         inference_seconds = time.perf_counter() - inference_started_at
 

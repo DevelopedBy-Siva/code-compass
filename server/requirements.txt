@@ -6,7 +6,6 @@ python-dotenv==1.0.1
 boto3==1.40.58
 httpx==0.28.1
 numpy==1.26.4
-rank-bm25==0.2.2
 qdrant-client==1.19.1
 torch==2.5.1
 transformers==4.57.6

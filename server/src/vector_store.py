@@ -261,11 +261,12 @@ class QdrantVectorStore:
             ready_only=ready_only,
         )
 
+        scroll_limit = max(self.upsert_batch_size, 512)
         while True:
             records, next_offset = self.client.scroll(
                 collection_name=self.collection_name,
                 scroll_filter=repository_filter,
-                limit=self.upsert_batch_size,
+                limit=scroll_limit,
                 offset=offset,
                 with_payload=True,
                 with_vectors=False,

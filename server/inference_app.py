@@ -1,4 +1,7 @@
+import heapq
 import os
+import threading
+import time
 from contextlib import asynccontextmanager
 from threading import BoundedSemaphore
 from typing import Any, Callable, Dict, Literal, Optional
@@ -10,6 +13,69 @@ from src import __version__
 from src.app_logging import configure_logging
 from src.embeddings import EmbeddingGenerator
 from src.hybrid_search import HybridSearchEngine
+
+
+INTERACTIVE_ACTIONS = frozenset({"metadata", "embed_text", "score_relevance_batch"})
+
+
+class _InferenceGate:
+    """Bounded priority queue gating access to GPU inference slots."""
+
+    def __init__(
+        self,
+        slots: BoundedSemaphore,
+        *,
+        max_queued: int = 32,
+        wait_timeout_seconds: float = 15.0,
+    ):
+        self._slots = slots
+        self._max_queued = max(0, int(max_queued))
+        self._wait_timeout = max(0.0, float(wait_timeout_seconds))
+        self._cond = threading.Condition()
+        self._waiters: list[tuple[int, int]] = []
+        self._cancelled: set[tuple[int, int]] = set()
+        self._seq = 0
+
+    def _active_waiter_count(self) -> int:
+        return len(self._waiters) - len(self._cancelled)
+
+    def _peek_live_head(self) -> Optional[tuple[int, int]]:
+        while self._waiters and self._waiters[0] in self._cancelled:
+            self._cancelled.discard(heapq.heappop(self._waiters))
+        return self._waiters[0] if self._waiters else None
+
+    def acquire(self, *, priority: int) -> bool:
+        with self._cond:
+            head = self._peek_live_head()
+            if (head is None or priority < head[0]) and self._slots.acquire(blocking=False):
+                return True
+            if self._wait_timeout <= 0.0 or self._active_waiter_count() >= self._max_queued:
+                return False
+            token = (priority, self._seq)
+            self._seq += 1
+            heapq.heappush(self._waiters, token)
+            deadline = time.monotonic() + self._wait_timeout
+            try:
+                while True:
+                    head = self._peek_live_head()
+                    if head == token and self._slots.acquire(blocking=False):
+                        heapq.heappop(self._waiters)
+                        return True
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        self._cancelled.add(token)
+                        self._cond.notify_all()
+                        return False
+                    self._cond.wait(timeout=remaining)
+            except BaseException:
+                self._cancelled.add(token)
+                self._cond.notify_all()
+                raise
+
+    def release(self) -> None:
+        self._slots.release()
+        with self._cond:
+            self._cond.notify_all()
 
 
 class InferenceInvocation(BaseModel):
@@ -78,10 +144,22 @@ def _texts(
     return values
 
 
+def _non_negative_float(value: str, name: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a number") from exc
+    if parsed < 0.0:
+        raise RuntimeError(f"{name} must not be negative")
+    return parsed
+
+
 def create_app(
     *,
     model_loader: Optional[Callable[[], tuple[Any, Any]]] = None,
     max_concurrent_requests: Optional[int] = None,
+    max_queued_requests: Optional[int] = None,
+    queue_wait_seconds: Optional[float] = None,
 ) -> FastAPI:
     max_concurrent = (
         _positive_int(
@@ -95,6 +173,22 @@ def create_app(
         raise RuntimeError("GPU_MAX_CONCURRENT_REQUESTS must be greater than zero")
     if max_concurrent > 4:
         raise RuntimeError("GPU_MAX_CONCURRENT_REQUESTS must not exceed 4")
+    max_queued = (
+        _positive_int(
+            os.getenv("GPU_MAX_QUEUED_REQUESTS", "32"),
+            "GPU_MAX_QUEUED_REQUESTS",
+        )
+        if max_queued_requests is None
+        else max_queued_requests
+    )
+    wait_timeout = (
+        _non_negative_float(
+            os.getenv("GPU_QUEUE_WAIT_SECONDS", "15.0"),
+            "GPU_QUEUE_WAIT_SECONDS",
+        )
+        if queue_wait_seconds is None
+        else queue_wait_seconds
+    )
     loader = model_loader or _load_models
 
     @asynccontextmanager
@@ -102,12 +196,26 @@ def create_app(
         configure_logging(os.getenv("LOG_LEVEL", "INFO"))
         application.state.ready = False
         application.state.models = loader()
-        application.state.inference_slots = BoundedSemaphore(max_concurrent)
+        slots = BoundedSemaphore(max_concurrent)
+        application.state.inference_slots = slots
+        application.state.inference_gate = _InferenceGate(
+            slots,
+            max_queued=max_queued,
+            wait_timeout_seconds=wait_timeout,
+        )
         application.state.ready = True
         try:
             yield
         finally:
             application.state.ready = False
+            application.state.models = None
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     application = FastAPI(
         title="Code Compass Inference",
@@ -128,8 +236,9 @@ def create_app(
     def invoke(invocation: InferenceInvocation, request: Request):
         if not getattr(request.app.state, "ready", False):
             raise HTTPException(status_code=503, detail="Service is starting")
-        slots = request.app.state.inference_slots
-        if not slots.acquire(blocking=False):
+        gate = request.app.state.inference_gate
+        priority = 0 if invocation.action in INTERACTIVE_ACTIONS else 1
+        if not gate.acquire(priority=priority):
             raise HTTPException(
                 status_code=503,
                 detail="Inference capacity is busy",
@@ -160,7 +269,7 @@ def create_app(
             scores = reranker.score_relevance_batch(query, documents)
             return {"scores": scores}
         finally:
-            slots.release()
+            gate.release()
 
     return application
 

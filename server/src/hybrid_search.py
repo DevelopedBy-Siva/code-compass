@@ -1,10 +1,11 @@
+import math
 import os
 import re
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
 from typing import Dict, List, Optional
 
-from rank_bm25 import BM25Okapi
+import numpy as np
 
 from src.app_logging import get_logger
 from src.performance import (
@@ -22,6 +23,8 @@ from src.performance import (
 startup_logger = get_logger("startup")
 
 TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_./:-]*")
+SPLIT_RE = re.compile(r"[./:_-]+")
+CAMEL_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+")
 QWEN_RERANKER_ID = "Qwen/Qwen3-Reranker-0.6B"
 RERANK_INSTRUCTION = (
     "Given a codebase question, determine whether the source passage provides "
@@ -47,18 +50,131 @@ def tokenize(text: str) -> List[str]:
         # Keep the original code/path token, but also expose its components to
         # BM25. This makes sendDocument, seal-document.handler.ts, etc. match
         # natural-language queries much more reliably.
-        pieces = re.split(r"[./:_-]+", raw)
+        pieces = SPLIT_RE.split(raw)
         for piece in pieces:
             if not piece:
                 continue
             tokens.append(piece.lower())
-            camel_parts = re.findall(
-                r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+",
-                piece,
-            )
-            tokens.extend(part.lower() for part in camel_parts if part)
+            camel_parts = CAMEL_RE.findall(piece)
+            for part in camel_parts:
+                if part:
+                    tokens.append(part.lower())
 
-    return [token for token in tokens if token]
+    return tokens
+
+
+class FastBM25Index:
+    """Inverted-index BM25Okapi scorer with exact parity and O(N) top-k selection."""
+
+    def __init__(
+        self,
+        corpus_tokens: List[List[str]],
+        *,
+        k1: float = 1.5,
+        b: float = 0.75,
+        epsilon: float = 0.25,
+    ):
+        self.k1 = float(k1)
+        self.b = float(b)
+        self.epsilon = float(epsilon)
+        self.corpus_size = len(corpus_tokens)
+        self.idf: Dict[str, float] = {}
+        self.postings: Dict[str, tuple[np.ndarray, np.ndarray]] = {}
+
+        if self.corpus_size == 0:
+            self.avgdl = 0.0
+            self.doc_norm = np.zeros(0, dtype=np.float64)
+            return
+
+        doc_lens = np.empty(self.corpus_size, dtype=np.float64)
+        token_docs: Dict[str, list[int]] = defaultdict(list)
+        token_tfs: Dict[str, list[int]] = defaultdict(list)
+        total_tokens = 0
+
+        for doc_idx, document in enumerate(corpus_tokens):
+            doc_len = len(document)
+            doc_lens[doc_idx] = doc_len
+            total_tokens += doc_len
+            if not document:
+                continue
+            freqs = Counter(document)
+            for word, freq in freqs.items():
+                token_docs[word].append(doc_idx)
+                token_tfs[word].append(freq)
+
+        self.avgdl = total_tokens / self.corpus_size
+        if self.avgdl > 0.0:
+            self.doc_norm = self.k1 * (
+                1.0 - self.b + self.b * (doc_lens / self.avgdl)
+            )
+        else:
+            self.doc_norm = np.ones(self.corpus_size, dtype=np.float64)
+
+        if not token_docs:
+            return
+
+        idf_sum = 0.0
+        negative_idfs = []
+        for word, docs in token_docs.items():
+            df = len(docs)
+            idf = math.log(self.corpus_size - df + 0.5) - math.log(df + 0.5)
+            self.idf[word] = idf
+            idf_sum += idf
+            if idf < 0.0:
+                negative_idfs.append(word)
+            self.postings[word] = (
+                np.asarray(docs, dtype=np.int32),
+                np.asarray(token_tfs[word], dtype=np.float64),
+            )
+
+        average_idf = idf_sum / len(self.idf)
+        eps = self.epsilon * average_idf
+        for word in negative_idfs:
+            self.idf[word] = eps
+
+    def get_scores(self, tokens: List[str]) -> np.ndarray:
+        scores = np.zeros(self.corpus_size, dtype=np.float64)
+        if self.corpus_size == 0 or not tokens or self.avgdl == 0.0:
+            return scores
+        k1_plus_1 = self.k1 + 1.0
+        for token, query_count in Counter(tokens).items():
+            idf = self.idf.get(token)
+            if not idf:
+                continue
+            doc_indices, term_freqs = self.postings[token]
+            scores[doc_indices] += (
+                (query_count * idf)
+                * (term_freqs * k1_plus_1)
+                / (term_freqs + self.doc_norm[doc_indices])
+            )
+        return scores
+
+    def top_k_indices(self, tokens: List[str], top_k: int) -> tuple[List[int], np.ndarray]:
+        scores = self.get_scores(tokens)
+        effective_k = min(max(0, int(top_k)), self.corpus_size)
+        if effective_k == 0:
+            return [], scores
+        if effective_k >= self.corpus_size:
+            order = sorted(
+                range(self.corpus_size),
+                key=lambda idx: (-float(scores[idx]), idx),
+            )
+            return order, scores
+        cutoff = float(
+            np.partition(scores, self.corpus_size - effective_k)[
+                self.corpus_size - effective_k
+            ]
+        )
+        above = np.flatnonzero(scores > cutoff)
+        ordered_above = sorted(
+            above.tolist(),
+            key=lambda idx: (-float(scores[idx]), idx),
+        )
+        need = effective_k - len(ordered_above)
+        if need <= 0:
+            return ordered_above[:effective_k], scores
+        tied = np.flatnonzero(scores == cutoff)[:need].tolist()
+        return ordered_above + tied, scores
 
 
 class HybridSearchEngine:
@@ -130,7 +246,7 @@ class HybridSearchEngine:
 
         with profile_span("index.bm25_reconstruction"):
             corpus_tokens = [tokenize(chunk["searchable_text"]) for chunk in chunks]
-            bm25 = BM25Okapi(corpus_tokens) if corpus_tokens else None
+            bm25 = FastBM25Index(corpus_tokens) if corpus_tokens else None
         with self._index_lock:
             self._repo_indexes[repo_id] = {"bm25": bm25, "chunks": chunks}
 
@@ -168,7 +284,7 @@ class HybridSearchEngine:
 
         if bm25 is None:
             corpus_tokens = [tokenize(chunk["searchable_text"]) for chunk in chunks]
-            bm25 = BM25Okapi(corpus_tokens) if corpus_tokens else None
+            bm25 = FastBM25Index(corpus_tokens) if corpus_tokens else None
             source_chunks = chunks
 
         if not bm25:
@@ -177,19 +293,14 @@ class HybridSearchEngine:
         profile_observe("retrieval.bm25_corpus_chunks_scored", len(source_chunks))
         profile_increment("retrieval.bm25_chunk_scores_computed", len(source_chunks))
         with profile_span("retrieval.bm25_scoring_and_sort"):
-            scores = bm25.get_scores(tokens)
-            ranked = sorted(
-                zip(source_chunks, scores),
-                key=lambda item: item[1],
-                reverse=True,
-            )[:top_k]
-        profile_observe("retrieval.bm25_candidate_count", len(ranked))
+            top_indices, scores = bm25.top_k_indices(tokens, top_k)
+        profile_observe("retrieval.bm25_candidate_count", len(top_indices))
 
         results = []
         with profile_span("retrieval.bm25_candidate_materialization"):
-            for rank, (chunk, score) in enumerate(ranked, start=1):
-                chunk = dict(chunk)
-                chunk["bm25_score"] = float(score)
+            for rank, idx in enumerate(top_indices, start=1):
+                chunk = dict(source_chunks[idx])
+                chunk["bm25_score"] = float(scores[idx])
                 chunk["bm25_rank"] = rank
                 results.append(chunk)
         return results
@@ -264,9 +375,41 @@ class HybridSearchEngine:
         import torch
         import torch.nn.functional as F
 
-        scores = []
-        for start in range(0, len(documents), self.rerank_batch_size):
-            batch = documents[start : start + self.rerank_batch_size]
+        if not documents:
+            return []
+
+        max_batch_tokens = max(
+            1024,
+            int(os.getenv("RAG_RERANK_MAX_BATCH_TOKENS", "16384")),
+        )
+        if len(documents) == 1:
+            batch_groups = [[0]]
+        else:
+            ordered_indices = sorted(
+                range(len(documents)),
+                key=lambda idx: len(documents[idx]),
+            )
+            batch_groups = []
+            current_group: List[int] = []
+            query_len = len(query)
+            for idx in ordered_indices:
+                est_tokens = min(
+                    RERANK_MAX_LENGTH,
+                    (len(documents[idx]) + query_len) // 3 + 64,
+                )
+                if current_group and (
+                    len(current_group) >= self.rerank_batch_size
+                    or (len(current_group) + 1) * est_tokens > max_batch_tokens
+                ):
+                    batch_groups.append(current_group)
+                    current_group = []
+                current_group.append(idx)
+            if current_group:
+                batch_groups.append(current_group)
+
+        scores = [0.0] * len(documents)
+        for batch_indices in batch_groups:
+            batch = [documents[idx] for idx in batch_indices]
             with benchmark_span("reranker.batch_input_preparation"):
                 inputs = self._prepare_rerank_inputs(query, batch)
             with benchmark_span("reranker.cuda_sync_before_forward"):
@@ -333,7 +476,8 @@ class HybridSearchEngine:
             with benchmark_span("reranker.gpu_to_cpu_score_transfer"):
                 cpu_scores = batch_scores.detach().cpu()
             with benchmark_span("reranker.python_score_construction"):
-                scores.extend(float(score) for score in cpu_scores)
+                for orig_idx, score in zip(batch_indices, cpu_scores):
+                    scores[orig_idx] = float(score)
         return scores
 
     def _forward_reranker(self, inputs: dict):

@@ -52,7 +52,8 @@ curl -X POST http://localhost:8000/api/query \
 | `ENABLE_PROFILING` | `false` | Retain detailed timing data in process without emitting it to CloudWatch |
 | `PORT` | `8080` | Direct container/listener port |
 | `BEDROCK_MODEL_ID` | `qwen.qwen3-coder-next` | Bedrock model or inference profile |
-| `INFERENCE_MODE` | `local` | `local` for development/evaluation; `sagemaker` for CPU-to-GPU inference |
+| `INFERENCE_MODE` | `local` | `local` (in-process), `http` (separate local GPU process), or `sagemaker` |
+| `INFERENCE_SERVICE_URL` | none | HTTP base URL for `inference_app` when `INFERENCE_MODE=http` |
 | `SAGEMAKER_INFERENCE_ENDPOINT_NAME` | none | Private embedding/reranking endpoint used when `INFERENCE_MODE=sagemaker` |
 | `QDRANT_URL` | required | Qdrant REST endpoint |
 | `QDRANT_API_KEY` | none | Cloud key; omit only for an unsecured local instance |
@@ -66,10 +67,14 @@ curl -X POST http://localhost:8000/api/query \
 | `REPO_CACHE_DIR` | `/opt/ml/codecompass/repos` | Writable clone directory |
 | `EMBEDDING_MODEL_ID` | `Qwen/Qwen3-Embedding-0.6B` | Local embedding model |
 | `QWEN_EMBEDDING_BATCH_SIZE` | `8` | Embedding batch size |
+| `QWEN_EMBEDDING_MAX_BATCH_TOKENS` | `16384` | Max estimated tokens per length-sorted embedding batch |
 | `RERANKER_MODEL_ID` | `Qwen/Qwen3-Reranker-0.6B` | Local reranking model |
-| `RERANKER_LOGITS_MODE` | `full_logits` | Baseline reranker path; `last_token_logits` remains experimental |
-| `RAG_RERANK_BATCH_SIZE` | `4` | Reranker batch size |
-| `GPU_MAX_CONCURRENT_REQUESTS` | `1` | Inference endpoint concurrency cap; keep at one until target-GPU load validation |
+| `RERANKER_LOGITS_MODE` | `full_logits` | Safe default; `last_token_logits` is validated on A100 pending A10G check |
+| `RAG_RERANK_BATCH_SIZE` | `4` | Reranker batch size (`8` validated on A100 with `last_token_logits`) |
+| `RAG_RERANK_MAX_BATCH_TOKENS` | `16384` | Max estimated tokens per length-sorted reranker batch |
+| `GPU_MAX_CONCURRENT_REQUESTS` | `1` | Inference endpoint active GPU slot cap (1–4) |
+| `GPU_MAX_QUEUED_REQUESTS` | `32` | Max waiting requests in `_InferenceGate` before 503 backpressure |
+| `GPU_QUEUE_WAIT_SECONDS` | `15.0` | Queue wait timeout before returning HTTP 503 |
 | `REQUIRE_CUDA` | deployment `1`, local `0` | Require CUDA at startup |
 | `RAG_FINAL_SOURCE_LIMIT` | request `top_k` | Maximum sources sent to generation |
 | `RAG_SEARCH_MULTIPLIER` | `4` | Candidate depth for shallow questions |
@@ -113,7 +118,22 @@ Browser -> Vercel adapter (SigV4) -> API Gateway (AWS_IAM)
 
 `ui/api/proxy.js` uses `CODE_COMPASS_API_URL` for the SigV4-signed API Gateway path. Without it, the adapter continues using the existing direct SageMaker invocation as a rollback path. The ECS task role must be allowed to invoke only the dedicated SageMaker inference endpoint; the Vercel role needs `execute-api:Invoke` on the API Gateway route. Keep the CPU service private behind API Gateway and a private load-balancer integration.
 
-Build the images separately with `SERVICE=cpu ./scripts/build.sh` and `SERVICE=inference ./scripts/build.sh`. The default `SERVICE=legacy` preserves the old full application image. The CPU image installs `requirements-cpu.txt` and does not include PyTorch or Transformers; the GPU image uses `inference_app:app`, exposes `/ping` and `/invocations`, and accepts only metadata, embedding, and reranking actions. The inference service defaults to one active request and rejects concurrent overflow with HTTP 503.
+Build the images separately with `SERVICE=cpu ./scripts/build.sh` and `SERVICE=inference ./scripts/build.sh`. The default `SERVICE=legacy` preserves the old full application image. The CPU image installs `requirements-cpu.txt` and does not include PyTorch or Transformers; the GPU image uses `inference_app:app`, exposes `/ping` and `/invocations`, and accepts only metadata, embedding, and reranking actions. The inference service defaults to one active GPU request (`GPU_MAX_CONCURRENT_REQUESTS=1`), queues bursts in a bounded priority queue (`GPU_MAX_QUEUED_REQUESTS=32`), and rejects overflow with HTTP 503.
+
+For local split-process development without Docker (e.g., on an HPC GPU node):
+
+```bash
+# Terminal 1: GPU inference service
+cd server
+PORT=8081 RERANKER_LOGITS_MODE=last_token_logits RAG_RERANK_BATCH_SIZE=8 QWEN_EMBEDDING_BATCH_SIZE=16 \
+  python -m uvicorn inference_app:app --host 127.0.0.1 --port 8081 --workers 1
+
+# Terminal 2: CPU orchestration service
+cd server
+PORT=8000 INFERENCE_MODE=http INFERENCE_SERVICE_URL=http://127.0.0.1:8081 \
+  RAG_RERANK_BATCH_SIZE=8 QWEN_EMBEDDING_BATCH_SIZE=16 \
+  python -m uvicorn server_app:app --host 127.0.0.1 --port 8000 --workers 1
+```
 
 The inference endpoint can be created or updated independently, preserving the legacy endpoint:
 

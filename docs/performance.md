@@ -2,50 +2,63 @@
 
 ## Controlled retrieval result
 
-The pinned Phase 2C run used 120 queries (40 each for Documenso, FastAPI, and Django), immutable repository commits, and the same index and retrieval settings for every variant. The evaluation-set SHA-256 is `1d01790a0fc3e6041e71dba159db6c95d24a05717954da4ab031deae97587b33`. The application-default baseline was `full_logits` with reranker batch size 4.
+The pinned 120-query evaluation uses 40 questions each for Documenso, FastAPI, and Django, immutable repository commits, and the read-only Qdrant evaluation collection (`code_compass_v1_baseline`, 75,788 points). The evaluation-set SHA-256 is `1d01790a0fc3e6041e71dba159db6c95d24a05717954da4ab031deae97587b33`.
 
-| Variant | Hit@1 / Hit@5 / Hit@8 | MRR@8 | Before: retrieval P50 / P95 / P99 | After: retrieval P50 / P95 / P99 |
+On an NVIDIA A100-SXM4-80GB GPU:
+
+| Configuration | Hit@1 / Hit@5 / Hit@8 | MRR@8 | Retrieval P50 / P95 / P99 | Peak GPU Alloc / Reserved |
 |---|---|---:|---:|---:|
-| Production default: `full_logits`, batch 4 | 0.6083 / 0.8250 / 0.8917 | 0.7024 | 12.111 / 28.150 / 42.922 s | 2.075 / 4.647 / 6.913 s |
-| Experimental: `last_token_logits`, batch 4 | 0.6083 / 0.8250 / 0.8917 | 0.7024 | 11.531 / 29.211 / 43.599 s | 1.911 / 3.941 / 4.769 s |
+| Baseline (`full_logits`, batch 4) | 0.6083 / 0.8250 / 0.8917 | 0.7024 | 2.097 / 3.971 / 5.463 s | 4.17 / 38.06 GB |
+| Baseline (`last_token_logits`, batch 4) | 0.6083 / 0.8250 / 0.8917 | 0.7024 | 1.761 / 3.427 / 4.396 s | 2.78 / 10.84 GB |
+| Optimized retrieval + `last_token_logits`, batch 4 | 0.6083 / 0.8250 / 0.8917 | 0.7024 | 0.892 / 2.460 / 2.957 s | 2.78 / 10.80 GB |
+| Optimized retrieval + length-sorted `last_token_logits`, batch 8 (16k token budget) | 0.6083 / 0.8250 / 0.8917 | 0.7022 | 0.680 / 1.281 / 1.554 s | 3.17 / 7.94 GB |
 
-The post-change run completed all 120 queries for all four configurations with zero errors. On the same A100, corpus, Qdrant collection/generation, and warm-cache policy, the production-default P50 fell 82.9% and P95 fell 83.5%. For every configuration and query, rankings, selected evidence, candidate-score IDs, and candidate-score values were identical to the archived pre-change run. Quality remained Hit@1/5/8 `0.6083/0.8250/0.8917` and MRR@8 `0.7024`.
+Compared to the `full_logits` batch-4 baseline on the same A100 and Qdrant corpus:
 
-The `last_token_logits` candidate remains experimental despite matching this corpus: a separate maximum-length reranker case exceeded the unchanged strict score tolerance, and the target production GPU has not been validated. Production defaults remain `full_logits`, batch size 4.
+- Retrieval P50 dropped from **2.097 s to 0.680 s (-67.6%)**, P95 from **3.971 s to 1.281 s (-67.7%)**, and P99 from **5.463 s to 1.554 s (-71.6%)**.
+- Peak reserved CUDA memory dropped from **38.06 GB to 7.94 GB (-79.1%)** because `last_token_logits` avoids materializing `[batch, seq_len, 151936]` logits tensors and length-sorted token-budgeted batching eliminates extreme padding rectangles.
+- Hit@1, Hit@5, and Hit@8 remained unchanged (`0.6083 / 0.8250 / 0.8917`) with zero lost ground-truth hits; one query (`documenso-auth-package`) shifted first relevant rank from 7 to 8 (`MRR@8` `0.7024 -> 0.7022`, delta `-0.0002`).
 
-## Measured bottleneck
+Production defaults in `config.py` and `deploy.sh` remain `RERANKER_LOGITS_MODE=full_logits` and `RAG_RERANK_BATCH_SIZE=4` as a safe rollback baseline until the candidate configuration (`last_token_logits`, `RAG_RERANK_BATCH_SIZE=8`, `RAG_RERANK_MAX_BATCH_TOKENS=16384`, `QWEN_EMBEDDING_BATCH_SIZE=16`) is validated on the target production GPU (`ml.g5.xlarge` A10G 24 GB). A100 measurements do not establish A10G capacity or latency.
 
-Phase 3A first profiled 36 stratified queries against the pinned corpus using the candidate batch-4 configuration, before the path-scoring change. Path/intent corpus scoring was the largest measured cost: 9.93 s P50, accounting for about 92% of wall time on the three slowest queries. The path scorer recalculated query-derived features for thousands of chunks. BM25 scoring and sorting was 434 ms P50; Qdrant request time was 357 ms; query embedding was 27 ms; reranking was 626 ms.
+## Key bottlenecks identified and fixed
 
-On the exact same 36 query IDs, the path-scoring stage fell from 9.932 s to 300 ms P50 (97.0%); its P95 fell from 41.817 s to 1.637 s (96.1%). Total retrieval P50 for this stratified sample fell from 12.469 s to 1.958 s (84.3%). Query intent, code terms, path fragments, and path hints are now computed once per request and reused during candidate scoring. A focused regression test verifies unchanged path scores and one computation per feature. An isolated 1,200-candidate microbenchmark measured P50 of 462.8 ms before and 10.3 ms after, with identical path scores; this synthetic result is not an end-to-end retrieval claim. The separate pinned 120-query comparison also confirms an end-to-end reduction with unchanged quality. These stage measurements describe a 36-query stratified sample, not the full-query population or a production SLO. Reducing the corpus scan or changing candidate limits remains a separate recall-sensitive change and is not justified by current evidence.
+1. **Qdrant cache hydration scroll pagination**: `QdrantVectorStore.get_repository_chunks` scrolled with `limit=64` (1,185 sequential HTTP calls across 75,788 points). Increasing the scroll page size to `max(upsert_batch_size, 512)` reduced hydration across all three pinned repositories from **87.51 s to 24.44 s (3.58x faster)**.
+2. **BM25 scoring and full-corpus Python sort**: `BM25Okapi.get_scores` performed millions of Python dict lookups followed by sorting all corpus chunks. Replacing it with `FastBM25Index` (NumPy inverted posting arrays + `np.partition` tie-preserving top-k selection) reduced BM25 scoring+sort from **473.2 ms mean (1,696 ms max) to 1.8 ms mean (3.2 ms max)** with exact numerical and ranking parity.
+3. **Path/intent corpus scan and parallel retrieval overlap**: Precomputing `_RepoPathIndex` (unique file-path grouping, lowered strings, and static flags) and delaying chunk dict copying until after deduplication cut path/intent scoring from **438.7 ms to 184.6 ms mean**, and overlapping BM25 + path/intent scoring with Qdrant Cloud `query_points` I/O (~252 ms) hid almost all lexical CPU latency.
+4. **Reranking and embedding GPU batching**: Length-sorted, token-budgeted batching (`16,384` max tokens) + `last_token_logits` cut reranking P50 from **736.3 ms to 407.1 ms** and P95 from **2,447.6 ms to 1,079.9 ms**. Removing unconditional per-batch `torch.cuda.synchronize()` calls outside active profiling in `EmbeddingGenerator` eliminated unnecessary pipeline stalls.
+5. **Repository indexing streaming & scanning**: `RepoFetcher.iter_source_files` now prunes `IGNORED_DIRS` via `os.walk`, parsing progress updates are throttled, and `_index_repository` streams embedding and Qdrant upserts in 256-chunk length-sorted windows instead of materializing full-repo embedding matrices. End-to-end indexing of `fastapi/fastapi@0124309` (2,842 files, 19,375 chunks) over separated CPU/GPU HTTP processes completed in **146.33 s (132.41 chunks/s)**.
 
-## Reranker experiments and limits
+## Separated CPU/GPU concurrency (A100, `GPU_MAX_CONCURRENT_REQUESTS=1`)
 
-The isolated last-token-logits experiment reduced long/32 reranker P50 by 19.4% on an A100, but its 8,192-token single-candidate relevance score differed by `0.0017234087`, exceeding the unchanged `0.0001` tolerance. Batch sizes 8 and 16 also produced score/ranking differences and no measured retrieval-quality gain. These microbenchmarks do not establish end-to-end benefit or target-GPU capacity.
+Running `inference_app:app` and `server_app:app` as separate native Python processes over `INFERENCE_MODE=http` with the bounded priority gate (`GPU_MAX_QUEUED_REQUESTS=32`, `GPU_QUEUE_WAIT_SECONDS=15.0`) and client 503 retries achieved **0% error rate** across 1, 2, 4, and 8 concurrent clients:
 
-The original phase reports, raw JSON, profiler traces, source patches, and intermediate snapshots are retained in a local external evidence archive (SHA-256: `31b833beda2347a14b0b99c18eeac220e45b38e3800640a1284d3bb78511cfd1`). Post-optimization 120-query results and same-sample per-query stage profiles are retained outside the repository in `code-compass-path-optimization-evidence-2026-12-08.tar.gz` (SHA-256: `20b7ae99161dd4b2b8b394addd48667d4d6e79783b2f022de94e4b651fe84769`). The checked-in `server/evals/fixtures/phase2c_corpus_manifest.json` and `phase2c_corpus_pins.json` retain the immutable corpus provenance. The measurements were taken from Git revision `db7128e00e127579845e7ba0be46931d95365d6b` with a dirty worktree; consult the archived manifests and patches when interpreting historical claims.
+- `embed_text`: 34.6–36.5 req/s; P50 `27.7 ms` (1 client) to `214.5 ms` (8 clients).
+- `embed_batch` (8 chunks): 25.7–26.8 batches/s (~214 chunks/s); P50 `38.2 ms` (1 client) to `295.3 ms` (8 clients).
+- `score_relevance_batch` (16 docs): 15.3–16.8 batches/s (~268 candidates/s); P50 `60.4 ms` (1 client) to `472.0 ms` (8 clients).
+- Mixed continuous `embed_batch` indexing + concurrent interactive queries: 0 interactive errors, interactive P50 `179.3 ms`, P95 `205.5 ms` (interactive requests preempt queued `embed_batch` work).
 
 ## Reproduction
 
-The pinned runner defaults to read-only comparison and refuses to use the production collection. Preparing or changing an evaluation index requires the explicit `--authorize-eval-collection-write` flag and an isolated evaluation collection.
+The pinned runner defaults to read-only comparison and refuses to use the production collection.
 
 ```bash
-# Compare the configured isolated corpus; makes read-only Qdrant queries.
+# Read-only pinned 120-query validation against Qdrant eval collection
 python server/evals/run_phase2c_retrieval_validation.py \
   --run \
   --corpus-manifest server/evals/fixtures/phase2c_corpus_manifest.json \
   --output server/evals/results/phase2c_retrieval_results.json
 
-# Profile retrieval stages against the same verified corpus.
+# Read-only per-stage retrieval profiling against the same corpus
 python server/evals/run_phase3a_retrieval_profile.py \
   --corpus-manifest server/evals/fixtures/phase2c_corpus_manifest.json \
   --sample-size 12
 
-# Run the reusable latency/concurrency harness (warm cached repositories).
+# Reusable latency and in-process concurrency harness
 python server/evals/run_performance_benchmark.py \
   --mode retrieval --query-set 120 --warmup 1 --iterations 1 \
   --clients 1,2,4,8 --cache-state warm \
   --output server/evals/results/retrieval-concurrency.json
 ```
 
-The generic harness follows the evaluation dataset's configured repository URLs; use the pinned Phase 2C runner for quality comparisons. Warm runs do not flush operating-system, model, or Qdrant caches. The generic concurrency harness uses in-process threads and is not an HTTP load test.
+Historical Phase 1/2A/2B/3A-cprofile reports and raw artifacts are preserved in Git commit `0f4b2fa` and external evidence archives (`31b833beda2347a14b0b99c18eeac220e45b38e3800640a1284d3bb78511cfd1`, `20b7ae99161dd4b2b8b394addd48667d4d6e79783b2f022de94e4b651fe84769`).

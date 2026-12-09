@@ -1,7 +1,9 @@
+import contextvars
 import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from threading import Lock, RLock
@@ -31,6 +33,52 @@ query_logger = get_logger("query")
 error_logger = get_logger("error")
 
 PathQueryFeatures = tuple[str, set[str], set[str], List[str]]
+
+_ERROR_CANONICAL_TOKENS = ("raise", "except", "error", "invalid", "exception")
+_SETUP_CANONICAL_TOKENS = ("create", "configure", "initialize", "metadata", "schema")
+_SETUP_FILE_NAMES = {
+    "readme.md",
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "dockerfile",
+    "docker-compose.yml",
+    "compose.yml",
+}
+_API_PATH_TOKENS = ("api", "route", "router", "controller")
+_SETUP_PATH_TOKENS = ("config", "settings", "setup")
+
+
+@dataclass(slots=True)
+class _FilePathEntry:
+    file_path_lower: str
+    basename: str
+    stem: str
+    translated_family: Optional[str]
+    is_test_path: bool
+    is_intent_test_path: bool
+    is_doc: bool
+    doc_priority: int
+    is_api_entry: bool
+    is_api_path: bool
+    is_setup_file: bool
+    is_agent_file: bool
+    has_test_substr: bool
+    chunk_indices: List[int]
+
+
+@dataclass(slots=True)
+class _RepoPathIndex:
+    files: List[_FilePathEntry]
+    chunk_file_path_lower: List[str]
+    chunk_translated_family: List[Optional[str]]
+    symbol_lower: List[str]
+    signature_lower: List[str]
+    text_lower: List[str]
+    source_text_lower: List[str]
+    is_fallback: List[bool]
+    has_error_tokens: List[bool]
+    has_setup_tokens: List[bool]
 
 
 class SessionCancelledError(RuntimeError):
@@ -89,6 +137,14 @@ class CodebaseRAGSystem:
                 region=self.settings.aws_region,
             )
             self.embedder = self.inference_client
+        elif self.settings.inference_mode == "http":
+            from src.inference_client import SageMakerInferenceClient
+
+            self.inference_client = SageMakerInferenceClient(
+                endpoint_url=self.settings.inference_service_url,
+                embedding_batch_size=self.settings.embedding_batch_size,
+            )
+            self.embedder = self.inference_client
         else:
             from src.embeddings import EmbeddingGenerator
 
@@ -125,8 +181,13 @@ class CodebaseRAGSystem:
         self.next_repo_id = 1
         self.indexing_progress: Dict[int, dict] = {}
         self.repo_chunks: Dict[int, List[dict]] = {}
+        self._repo_path_indexes: Dict[int, tuple[int, "_RepoPathIndex"]] = {}
         self.cancelled_repo_ids = set()
         self.index_locks: Dict[str, Lock] = {}
+        self._retrieval_executor = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="cc-retrieval",
+        )
         if clear_existing_index:
             self.rebuild_indexes()
         else:
@@ -143,6 +204,7 @@ class CodebaseRAGSystem:
             self.repository_registry.clear()
             self.next_repo_id = 1
             self.repo_chunks.clear()
+            self._repo_path_indexes.clear()
             self.indexing_progress.clear()
             self.cancelled_repo_ids.clear()
 
@@ -328,6 +390,10 @@ class CodebaseRAGSystem:
                 )
                 if not file_chunks:
                     parsing_profile["files_without_chunks"] += 1
+                else:
+                    file_count += 1
+                    chunk_payloads.extend(file_chunks)
+                if index == 1 or index == total_files or index % 25 == 0:
                     self._set_progress(
                         repo.id,
                         phase="parsing",
@@ -336,17 +402,6 @@ class CodebaseRAGSystem:
                         processed_files=index,
                         discovered_chunks=len(chunk_payloads),
                     )
-                    continue
-                file_count += 1
-                chunk_payloads.extend(file_chunks)
-                self._set_progress(
-                    repo.id,
-                    phase="parsing",
-                    message=f"Parsed {index}/{total_files} files",
-                    total_files=total_files,
-                    processed_files=index,
-                    discovered_chunks=len(chunk_payloads),
-                )
 
             profile_duration_ms(
                 "index.tree_sitter_parse",
@@ -369,103 +424,136 @@ class CodebaseRAGSystem:
             if not chunk_payloads:
                 raise RuntimeError("No supported source-code chunks were found in this repository")
 
-            searchable_texts = [chunk["searchable_text"] for chunk in chunk_payloads]
+            total_chunks = len(chunk_payloads)
             self._set_progress(
                 repo.id,
                 phase="embedding",
-                message=f"Embedding {len(searchable_texts)} chunks",
+                message=f"Embedding {total_chunks} chunks",
                 total_files=total_files,
                 processed_files=total_files,
-                discovered_chunks=len(chunk_payloads),
-                total_chunks=len(chunk_payloads),
+                discovered_chunks=total_chunks,
+                total_chunks=total_chunks,
                 embedded_chunks=0,
             )
-            stage_started_at = time.perf_counter()
-            with profile_span("index.embedding"):
-                embeddings = self.embedder.embed_batch(
-                    searchable_texts,
-                    progress_callback=lambda completed, total: self._set_progress(
-                        repo.id,
-                        phase="embedding",
-                        message=f"Embedding chunks ({completed}/{total})",
-                        total_files=total_files,
-                        processed_files=total_files,
-                        discovered_chunks=len(chunk_payloads),
-                        total_chunks=total,
-                        embedded_chunks=completed,
-                    ),
-                )
-            timings["embedding_seconds"] = time.perf_counter() - stage_started_at
-            self._ensure_repo_not_cancelled(repo.id)
-            embedding_profile = getattr(self.embedder, "last_profile", {})
-            profile_observe(
-                "index.embedding_input_tokens",
-                embedding_profile.get("input_tokens"),
-            )
-            profile_observe(
-                "index.embedding_chunks_per_second",
-                embedding_profile.get("average_chunks_per_second"),
-            )
-            profile_observe(
-                "index.embedding_tokens_per_second",
-                embedding_profile.get("input_tokens_per_second"),
-            )
-            profile_observe(
-                "index.embedding_peak_gpu_memory_bytes",
-                embedding_profile.get("gpu_memory_peak_bytes"),
-            )
-
-            stage_started_at = time.perf_counter()
             indexed_at = datetime.utcnow()
+            indexed_at_iso = indexed_at.isoformat()
+            source_url = repo.source_url or repo.github_url
+            window_size = max(self.settings.qdrant_upsert_batch_size * 4, 256)
+            embedding_ids: List[str] = [""] * total_chunks
+            total_embed_seconds = 0.0
+            total_meta_seconds = 0.0
+            total_upsert_seconds = 0.0
+            total_input_tokens = 0
+            peak_gpu_bytes = 0
+            total_upsert_calls = 0
+            total_upload_seconds = 0.0
 
-            vector_metadata = []
-            for chunk in chunk_payloads:
-                vector_metadata.append(
+            for window_start in range(0, total_chunks, window_size):
+                self._ensure_repo_not_cancelled(repo.id)
+                window_end = min(window_start + window_size, total_chunks)
+                window_indices = list(range(window_start, window_end))
+                if len(window_indices) > 1:
+                    window_indices.sort(
+                        key=lambda idx: len(chunk_payloads[idx]["searchable_text"])
+                    )
+                window_texts = [
+                    chunk_payloads[idx]["searchable_text"] for idx in window_indices
+                ]
+
+                embed_started_at = time.perf_counter()
+                with profile_span("index.embedding"):
+                    window_embeddings = self.embedder.embed_batch(
+                        window_texts,
+                        progress_callback=lambda completed, _total, base=window_start: self._set_progress(
+                            repo.id,
+                            phase="embedding",
+                            message=f"Embedding chunks ({base + completed}/{total_chunks})",
+                            total_files=total_files,
+                            processed_files=total_files,
+                            discovered_chunks=total_chunks,
+                            total_chunks=total_chunks,
+                            embedded_chunks=base + completed,
+                        ),
+                    )
+                total_embed_seconds += time.perf_counter() - embed_started_at
+                self._ensure_repo_not_cancelled(repo.id)
+
+                emb_profile = getattr(self.embedder, "last_profile", {})
+                if emb_profile.get("input_tokens"):
+                    total_input_tokens += int(emb_profile["input_tokens"])
+                if emb_profile.get("gpu_memory_peak_bytes"):
+                    peak_gpu_bytes = max(
+                        peak_gpu_bytes,
+                        int(emb_profile["gpu_memory_peak_bytes"]),
+                    )
+
+                meta_started_at = time.perf_counter()
+                window_metadata = [
                     {
                         "repository_key": repository_key,
                         "cache_generation": staged_generation,
                         "cache_ready": False,
-                        "indexed_at": indexed_at.isoformat(),
-                        "source_url": repo.source_url or repo.github_url,
+                        "indexed_at": indexed_at_iso,
+                        "source_url": source_url,
                         "owner": repo.owner,
                         "repository_name": repo.name,
                         "branch": repo.branch,
                         "source_revision": repo.source_revision,
-                        "file_path": chunk["file_path"],
-                        "language": chunk["language"],
-                        "symbol_name": chunk["symbol_name"],
-                        "symbol_type": chunk["symbol_type"],
-                        "line_start": chunk["line_start"],
-                        "line_end": chunk["line_end"],
-                        "signature": chunk["signature"],
-                        "content": chunk["content"],
-                        "searchable_text": chunk["searchable_text"],
+                        "file_path": chunk_payloads[idx]["file_path"],
+                        "language": chunk_payloads[idx]["language"],
+                        "symbol_name": chunk_payloads[idx]["symbol_name"],
+                        "symbol_type": chunk_payloads[idx]["symbol_type"],
+                        "line_start": chunk_payloads[idx]["line_start"],
+                        "line_end": chunk_payloads[idx]["line_end"],
+                        "signature": chunk_payloads[idx]["signature"],
+                        "content": chunk_payloads[idx]["content"],
+                        "searchable_text": chunk_payloads[idx]["searchable_text"],
                     }
-                )
-            timings["metadata_preparation_seconds"] = (
-                time.perf_counter() - stage_started_at
-            )
+                    for idx in window_indices
+                ]
+                total_meta_seconds += time.perf_counter() - meta_started_at
 
-            stage_started_at = time.perf_counter()
-            with profile_span("index.qdrant_upsert"):
-                embedding_ids = self.vector_store.add_embeddings(
-                    embeddings,
-                    vector_metadata,
+                upsert_started_at = time.perf_counter()
+                with profile_span("index.qdrant_upsert"):
+                    window_ids = self.vector_store.add_embeddings(
+                        window_embeddings,
+                        window_metadata,
+                    )
+                total_upsert_seconds += time.perf_counter() - upsert_started_at
+                upsert_profile = getattr(self.vector_store, "last_upsert_profile", {})
+                total_upsert_calls += int(upsert_profile.get("upsert_calls", 0) or 0)
+                total_upload_seconds += float(
+                    upsert_profile.get("total_upload_seconds", 0.0) or 0.0
                 )
-            timings["qdrant_upserts_seconds"] = time.perf_counter() - stage_started_at
-            upsert_profile = getattr(self.vector_store, "last_upsert_profile", {})
+
+                for orig_idx, emb_id in zip(window_indices, window_ids):
+                    embedding_ids[orig_idx] = emb_id
+
+            timings["embedding_seconds"] = total_embed_seconds
+            timings["metadata_preparation_seconds"] = total_meta_seconds
+            timings["qdrant_upserts_seconds"] = total_upsert_seconds
             profile_observe(
-                "index.qdrant_upsert_calls",
-                upsert_profile.get("upsert_calls"),
+                "index.embedding_input_tokens",
+                total_input_tokens or None,
             )
+            profile_observe(
+                "index.embedding_chunks_per_second",
+                total_chunks / total_embed_seconds if total_embed_seconds > 0 else None,
+            )
+            profile_observe(
+                "index.embedding_tokens_per_second",
+                total_input_tokens / total_embed_seconds
+                if total_embed_seconds > 0 and total_input_tokens
+                else None,
+            )
+            profile_observe(
+                "index.embedding_peak_gpu_memory_bytes",
+                peak_gpu_bytes or None,
+            )
+            profile_observe("index.qdrant_upsert_calls", total_upsert_calls)
             profile_observe(
                 "index.qdrant_upsert_points_per_second",
-                (
-                    upsert_profile.get("total_points", 0)
-                    / upsert_profile.get("total_upload_seconds", 1)
-                    if upsert_profile.get("total_upload_seconds", 0) > 0
-                    else None
-                ),
+                total_chunks / total_upload_seconds if total_upload_seconds > 0 else None,
             )
             self._set_progress(
                 repo.id,
@@ -514,7 +602,9 @@ class CodebaseRAGSystem:
                     self._mark_repo_updated(item)
                     self.repo_chunks[item.id] = list(serialized)
                     self.indexing_progress.pop(item.id, None)
+            path_index = self._build_path_index(serialized)
             for item in matching_repositories:
+                self._repo_path_indexes[item.id] = (len(serialized), path_index)
                 self.hybrid_search.build_for_repository(item.id, serialized)
             timings["metadata_persistence_seconds"] = (
                 time.perf_counter() - stage_started_at
@@ -775,8 +865,36 @@ class CodebaseRAGSystem:
         with profile_span("retrieval.query_processing"):
             retrieval_query = self._build_retrieval_query(rewritten_query, [])
         trace["retrieval_query"] = retrieval_query
+
         with profile_span("query.embedding"):
             query_embedding = self.embedder.embed_text(retrieval_query)
+
+        def _run_lexical_and_path():
+            with profile_span("retrieval.bm25"):
+                lex = self.hybrid_search.bm25_search(
+                    repo_chunks,
+                    retrieval_query,
+                    top_k=fetch_depth,
+                    repo_id=repo_id,
+                )
+            with profile_span("retrieval.bm25_candidate_deduplication"):
+                lex = self._deduplicate_candidates(lex, search_depth)
+            with profile_span("retrieval.path_intent"):
+                p_hits = self._path_intent_search(
+                    repo_chunks,
+                    rewritten_query,
+                    retrieval_query,
+                    top_k=search_depth,
+                    repo_id=repo_id,
+                )
+            return lex, p_hits
+
+        executor = getattr(self, "_retrieval_executor", None)
+        lexical_future = (
+            executor.submit(contextvars.copy_context().run, _run_lexical_and_path)
+            if executor is not None
+            else None
+        )
 
         semantic_hits = []
         with profile_span("retrieval.qdrant_dense"):
@@ -793,15 +911,10 @@ class CodebaseRAGSystem:
         with profile_span("retrieval.dense_candidate_deduplication"):
             semantic_hits = self._deduplicate_candidates(semantic_hits, search_depth)
 
-        with profile_span("retrieval.bm25"):
-            lexical_hits = self.hybrid_search.bm25_search(
-                repo_chunks,
-                retrieval_query,
-                top_k=fetch_depth,
-                repo_id=repo_id,
-            )
-        with profile_span("retrieval.bm25_candidate_deduplication"):
-            lexical_hits = self._deduplicate_candidates(lexical_hits, search_depth)
+        if lexical_future is not None:
+            lexical_hits, path_hits = lexical_future.result()
+        else:
+            lexical_hits, path_hits = _run_lexical_and_path()
 
         with profile_span("retrieval.semantic_normalization"):
             semantic_hits = self.hybrid_search.normalize_semantic_results(semantic_hits)
@@ -816,13 +929,6 @@ class CodebaseRAGSystem:
         with profile_span("retrieval.fused_rank_map"):
             fused_ranks = self._rank_map(fused)
 
-        with profile_span("retrieval.path_intent"):
-            path_hits = self._path_intent_search(
-                repo_chunks,
-                rewritten_query,
-                retrieval_query,
-                top_k=search_depth,
-            )
         with profile_span("retrieval.path_rank_map"):
             path_ranks = self._rank_map(path_hits)
 
@@ -1146,6 +1252,14 @@ Explain this question from the implementation:
         )
 
     def close(self):
+        executor = getattr(self, "_retrieval_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False)
+        inference_client = getattr(self, "inference_client", None)
+        if inference_client is not None:
+            close_client = getattr(inference_client, "close", None)
+            if close_client is not None:
+                close_client()
         self.vector_store.close()
 
     def _generate_markdown_response(
@@ -1674,6 +1788,8 @@ Explain where the behavior is implemented, how the relevant code works, and how 
                 self.cancelled_repo_ids.add(repo_id)
             self.hybrid_search.remove_repository(repo_id)
             self.repo_chunks.pop(repo_id, None)
+            if hasattr(self, "_repo_path_indexes"):
+                self._repo_path_indexes.pop(repo_id, None)
             self.indexing_progress.pop(repo_id, None)
             repo = self.repositories.pop(repo_id, None)
             if repo:
@@ -2157,12 +2273,117 @@ Follow-up question:
             reverse=True,
         )[:top_k]
 
+    @classmethod
+    def _build_path_index(cls, chunks: List[dict]) -> _RepoPathIndex:
+        file_groups: Dict[tuple[str, bool], _FilePathEntry] = {}
+        chunk_file_path_lower: List[str] = []
+        chunk_translated_family: List[Optional[str]] = []
+        symbol_lower_list: List[str] = []
+        signature_lower_list: List[str] = []
+        text_lower_list: List[str] = []
+        source_text_lower_list: List[str] = []
+        is_fallback_list: List[bool] = []
+        has_error_tokens_list: List[bool] = []
+        has_setup_tokens_list: List[bool] = []
+
+        for idx, item in enumerate(chunks):
+            file_path = (item.get("file_path") or "").lower()
+            is_text_lang = (item.get("language") or "").lower() == "text"
+            group_key = (file_path, is_text_lang)
+            entry = file_groups.get(group_key)
+            if entry is None:
+                basename = file_path.rsplit("/", 1)[-1]
+                stem = basename.rsplit(".", 1)[0]
+                translated_family = cls._translated_document_family(file_path)
+                is_test_path = (
+                    file_path.startswith("tests/")
+                    or "/tests/" in file_path
+                    or basename.startswith("test_")
+                    or ".test." in basename
+                    or ".spec." in basename
+                )
+                is_intent_test_path = (
+                    file_path.startswith("tests/")
+                    or "/tests/" in file_path
+                    or basename.startswith("test_")
+                    or basename.endswith(
+                        ("_test.py", ".test.js", ".spec.js", ".test.ts", ".spec.ts")
+                    )
+                )
+                is_doc = (
+                    is_text_lang
+                    or file_path.endswith(".md")
+                    or "/readme" in file_path
+                )
+                doc_priority = cls._doc_priority(item)
+                entry = _FilePathEntry(
+                    file_path_lower=file_path,
+                    basename=basename,
+                    stem=stem,
+                    translated_family=translated_family,
+                    is_test_path=is_test_path,
+                    is_intent_test_path=is_intent_test_path,
+                    is_doc=is_doc,
+                    doc_priority=doc_priority,
+                    is_api_entry=(
+                        basename == "__init__.py"
+                        or stem in {"index", "public", "api"}
+                    ),
+                    is_api_path=any(tok in file_path for tok in _API_PATH_TOKENS),
+                    is_setup_file=(
+                        basename in _SETUP_FILE_NAMES
+                        or any(tok in file_path for tok in _SETUP_PATH_TOKENS)
+                    ),
+                    is_agent_file=(
+                        file_path.startswith(".agents/")
+                        or file_path.startswith(".opencode/")
+                    ),
+                    has_test_substr="test" in file_path,
+                    chunk_indices=[],
+                )
+                file_groups[group_key] = entry
+
+            entry.chunk_indices.append(idx)
+            symbol_lower = str(item.get("symbol_name") or "").lower()
+            signature_lower = str(item.get("signature") or "").lower()
+            content_head = str(item.get("content") or "")[:500].lower()
+            source_text = f"{file_path} {symbol_lower} {signature_lower}"
+            full_text = f"{source_text} {content_head}"
+
+            chunk_file_path_lower.append(file_path)
+            chunk_translated_family.append(entry.translated_family)
+            symbol_lower_list.append(symbol_lower)
+            signature_lower_list.append(signature_lower)
+            source_text_lower_list.append(source_text)
+            text_lower_list.append(full_text)
+            is_fallback_list.append(item.get("symbol_type") == "fallback_chunk")
+            has_error_tokens_list.append(
+                any(tok in source_text for tok in _ERROR_CANONICAL_TOKENS)
+            )
+            has_setup_tokens_list.append(
+                any(tok in source_text for tok in _SETUP_CANONICAL_TOKENS)
+            )
+
+        return _RepoPathIndex(
+            files=list(file_groups.values()),
+            chunk_file_path_lower=chunk_file_path_lower,
+            chunk_translated_family=chunk_translated_family,
+            symbol_lower=symbol_lower_list,
+            signature_lower=signature_lower_list,
+            text_lower=text_lower_list,
+            source_text_lower=source_text_lower_list,
+            is_fallback=is_fallback_list,
+            has_error_tokens=has_error_tokens_list,
+            has_setup_tokens=has_setup_tokens_list,
+        )
+
     def _path_intent_search(
         self,
         chunks: List[dict],
         question: str,
         retrieval_query: str,
         top_k: int,
+        repo_id: Optional[int] = None,
     ) -> List[dict]:
         if not chunks:
             return []
@@ -2178,56 +2399,192 @@ Follow-up question:
         profile_increment("retrieval.path_chunk_text_materializations", len(chunks))
         with profile_span("retrieval.path_fragment_processing"):
             path_fragments = self._query_path_fragments(combined_query)
-        query_features = (intent, code_terms, path_fragments, path_hints)
 
-        scored = []
+        path_index = None
+        if repo_id is not None and hasattr(self, "_repo_path_indexes"):
+            cached = self._repo_path_indexes.get(repo_id)
+            if cached is not None and cached[0] == len(chunks):
+                path_index = cached[1]
+        if path_index is None:
+            path_index = self._build_path_index(chunks)
+
+        normalized_hints = tuple(hint.rstrip("/").lower() for hint in path_hints)
+        non_empty_terms = tuple(term for term in code_terms if term)
+        is_cross_or_impl = intent in {"cross_file", "implementation"}
+        is_docs_or_overview = intent in {"docs", "overview"}
+        is_code_intent = intent in {
+            "api",
+            "cross_file",
+            "implementation",
+            "error_handling",
+            "tests",
+        }
+        is_api_intent = intent == "api"
+        is_tests_intent = intent == "tests"
+        is_error_intent = intent == "error_handling"
+        is_setup_intent = intent == "setup"
+
+        chunk_file_path_lower = path_index.chunk_file_path_lower
+        chunk_translated_family = path_index.chunk_translated_family
+        symbol_lower = path_index.symbol_lower
+        signature_lower = path_index.signature_lower
+        text_lower = path_index.text_lower
+        source_text_lower = path_index.source_text_lower
+        is_fallback = path_index.is_fallback
+        has_error_tokens = path_index.has_error_tokens
+        has_setup_tokens = path_index.has_setup_tokens
+
+        has_rank_scores = any(
+            "bm25_score" in chunk or "semantic_score" in chunk for chunk in chunks[:1]
+        )
+        scored_entries: List[tuple[float, float, float, int]] = []
         with profile_span("retrieval.path_corpus_scoring"):
-            for item in chunks:
-                score = 0
-                file_path = (item.get("file_path") or "").lower()
-                text = " ".join(
-                    [
-                        file_path,
-                        str(item.get("symbol_name") or "").lower(),
-                        str(item.get("signature") or "").lower(),
-                        str(item.get("content") or "")[:500].lower(),
-                    ]
-                )
+            for entry in path_index.files:
+                file_path = entry.file_path_lower
+                file_base = 0
+                file_canonical_base = 0
 
                 for fragment in path_fragments:
-                    if file_path == fragment or file_path.endswith(f"/{fragment}") or fragment in file_path:
-                        score += 12
+                    if (
+                        file_path == fragment
+                        or file_path.endswith(f"/{fragment}")
+                        or fragment in file_path
+                    ):
+                        file_base += 12
+                        file_canonical_base += 8
 
-                for hint in path_hints:
-                    normalized_hint = hint.rstrip("/").lower()
-                    if file_path == normalized_hint or file_path.startswith(normalized_hint + "/"):
-                        score += 10
+                for normalized_hint in normalized_hints:
+                    if file_path == normalized_hint or file_path.startswith(
+                        normalized_hint + "/"
+                    ):
+                        file_base += 10
+                        file_canonical_base += 8
                     elif normalized_hint in file_path:
-                        score += 6
+                        file_base += 6
+                        file_canonical_base += 4
 
-                if code_terms:
-                    score += min(sum(1 for term in code_terms if term in text), 8)
-
-                if score <= 0:
+                if file_base == 0 and not code_terms:
                     continue
 
-                score += max(self._canonical_path_priority(item, query_features), 0)
+                if non_empty_terms:
+                    basename = entry.basename
+                    stem = entry.stem
+                    for term in non_empty_terms:
+                        if term == basename or term == stem:
+                            file_canonical_base += 4
+                        elif term in basename:
+                            file_canonical_base += 3
+                        if term in file_path:
+                            file_canonical_base += 2
 
-                enriched = dict(item)
-                enriched["path_score"] = float(score)
-                scored.append(enriched)
+                if is_api_intent:
+                    if entry.is_api_entry:
+                        file_canonical_base += 4
+                    if entry.is_api_path:
+                        file_canonical_base += 2
+                if entry.translated_family:
+                    file_canonical_base -= 2 if is_docs_or_overview else 7
+                if entry.is_test_path and not is_tests_intent:
+                    file_canonical_base -= 5
+                if is_cross_or_impl and not entry.is_doc:
+                    file_canonical_base += 2
+                if is_tests_intent and entry.is_intent_test_path:
+                    file_canonical_base += 5
+                if is_error_intent and entry.has_test_substr:
+                    file_canonical_base += 1
+                if is_setup_intent and entry.is_setup_file:
+                    file_canonical_base += 3
+                if is_docs_or_overview and entry.is_doc:
+                    file_canonical_base += entry.doc_priority + 1
+                if entry.is_doc and is_code_intent:
+                    file_canonical_base -= 3
+                if entry.is_agent_file:
+                    file_canonical_base -= 8
+
+                for idx in entry.chunk_indices:
+                    score = file_base
+                    if code_terms:
+                        text = text_lower[idx]
+                        term_hits = 0
+                        for term in code_terms:
+                            if term in text:
+                                term_hits += 1
+                                if term_hits == 8:
+                                    break
+                        score += term_hits
+
+                    if score <= 0:
+                        continue
+
+                    canonical = file_canonical_base
+                    if non_empty_terms:
+                        src_text = source_text_lower[idx]
+                        sym = symbol_lower[idx]
+                        sig = signature_lower[idx]
+                        matched_count = 0
+                        for term in code_terms:
+                            if term in src_text:
+                                matched_count += 1
+                            if term:
+                                if term in sym:
+                                    canonical += 3
+                                if term in sig:
+                                    canonical += 1
+                        canonical += matched_count if matched_count < 6 else 6
+                    if is_cross_or_impl and not is_fallback[idx]:
+                        canonical += 1
+                    if is_error_intent and has_error_tokens[idx]:
+                        canonical += 3
+                    if is_setup_intent and has_setup_tokens[idx]:
+                        canonical += 1
+
+                    if canonical > 0:
+                        score += canonical
+
+                    if has_rank_scores:
+                        chunk = chunks[idx]
+                        bm25_score = float(chunk.get("bm25_score", 0.0))
+                        semantic_score = float(chunk.get("semantic_score", 0.0))
+                    else:
+                        bm25_score = 0.0
+                        semantic_score = 0.0
+                    scored_entries.append(
+                        (float(score), bm25_score, semantic_score, -idx)
+                    )
 
         with profile_span("retrieval.path_candidate_sort_deduplication"):
-            scored.sort(
-                key=lambda item: (
-                    float(item.get("path_score", 0.0)),
-                    float(item.get("bm25_score", 0.0)),
-                    float(item.get("semantic_score", 0.0)),
-                ),
-                reverse=True,
-            )
-            result = self._deduplicate_candidates(scored, top_k)
-        profile_observe("retrieval.path_positive_candidates", len(scored))
+            scored_entries.sort(reverse=True)
+            selected_entries: List[tuple[float, int]] = []
+            counts: Dict[str, int] = {}
+            translated_slots: Dict[str, int] = {}
+            for path_score, _bm25, _sem, neg_idx in scored_entries:
+                idx = -neg_idx
+                file_path = chunk_file_path_lower[idx]
+                translated_family = chunk_translated_family[idx]
+                if translated_family in translated_slots:
+                    slot = translated_slots[translated_family]
+                    current_path = chunk_file_path_lower[selected_entries[slot][1]]
+                    if "/en/docs/" in file_path and "/en/docs/" not in current_path:
+                        selected_entries[slot] = (path_score, idx)
+                    continue
+                if len(selected_entries) >= top_k:
+                    continue
+                key = translated_family or file_path
+                limit = 1 if translated_family else 3
+                if counts.get(key, 0) >= limit:
+                    continue
+                counts[key] = counts.get(key, 0) + 1
+                selected_entries.append((path_score, idx))
+                if translated_family:
+                    translated_slots[translated_family] = len(selected_entries) - 1
+
+            result = []
+            for path_score, idx in selected_entries:
+                enriched = dict(chunks[idx])
+                enriched["path_score"] = path_score
+                result.append(enriched)
+
+        profile_observe("retrieval.path_positive_candidates", len(scored_entries))
         profile_observe("retrieval.path_candidates_after_deduplication", len(result))
         return result
 
@@ -3260,6 +3617,10 @@ Follow-up question:
         self.repo_chunks[repo.id] = serialized
         self.indexing_progress.pop(repo.id, None)
         with profile_span("cache.bm25_reconstruction"):
+            self._repo_path_indexes[repo.id] = (
+                len(serialized),
+                self._build_path_index(serialized),
+            )
             self.hybrid_search.build_for_repository(repo.id, serialized)
         profile_duration_ms(
             "cache.hydration",

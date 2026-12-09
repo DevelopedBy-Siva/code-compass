@@ -1,43 +1,114 @@
+import io
 import json
+import os
+import random
 import time
 from typing import Callable, List, Optional
 
 import boto3
+import httpx
 import numpy as np
 from botocore.config import Config as BotoConfig
 
 
+class _HttpEndpointRuntime:
+    """Minimal SageMaker-compatible HTTP transport for local/split-process GPU inference."""
+
+    def __init__(self, endpoint_url: str, *, timeout_seconds: float = 180.0):
+        base = endpoint_url.rstrip("/")
+        self.invocations_url = (
+            base if base.endswith("/invocations") else f"{base}/invocations"
+        )
+        self._client = httpx.Client(
+            timeout=httpx.Timeout(timeout_seconds, connect=10.0),
+            limits=httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        )
+
+    def invoke_endpoint(
+        self,
+        *,
+        EndpointName: str,
+        ContentType: str,
+        Accept: str,
+        Body: bytes,
+    ) -> dict:
+        response = self._client.post(
+            self.invocations_url,
+            content=Body,
+            headers={"Content-Type": ContentType, "Accept": Accept},
+        )
+        if response.status_code >= 400:
+            err = RuntimeError(
+                f"Inference endpoint returned HTTP {response.status_code}: "
+                f"{response.text[:300]}"
+            )
+            err.status_code = response.status_code
+            raise err
+        return {"Body": io.BytesIO(response.content)}
+
+    def close(self) -> None:
+        self._client.close()
+
+
 class SageMakerInferenceClient:
-    """CPU-side client for the private SageMaker embedding/reranking endpoint."""
+    """CPU-side client for the private SageMaker or local HTTP inference endpoint."""
 
     MAX_REQUEST_BYTES = 5_000_000
+    MAX_RETRYABLE_ATTEMPTS = 5
+    # Both Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B truncate at 8,192 tokens,
+    # so clamping texts above 200,000 characters avoids HTTP 413 rejections on
+    # dense/minified chunks without discarding tokens the models could process.
+    MAX_TEXT_CHARS = 200_000
 
     def __init__(
         self,
-        endpoint_name: str,
-        region: str,
+        endpoint_name: Optional[str] = None,
+        region: Optional[str] = None,
         *,
+        endpoint_url: Optional[str] = None,
         runtime_client=None,
-        embedding_batch_size: int = 8,
-        rerank_batch_size: int = 16,
+        embedding_batch_size: Optional[int] = None,
+        rerank_batch_size: Optional[int] = None,
     ):
-        if not endpoint_name:
+        if not endpoint_url and not endpoint_name:
             raise ValueError("A SageMaker inference endpoint name is required")
-        self.endpoint_name = endpoint_name
-        self.embedding_batch_size = max(1, embedding_batch_size)
-        self.rerank_batch_size = max(1, rerank_batch_size)
-        self.runtime_client = runtime_client or boto3.client(
-            "sagemaker-runtime",
-            region_name=region,
-            config=BotoConfig(
-                connect_timeout=10,
-                read_timeout=180,
-                max_pool_connections=4,
-                retries={"max_attempts": 2, "mode": "standard"},
-            ),
+        self.endpoint_name = endpoint_name or "local-http-inference"
+        self.endpoint_url = endpoint_url
+        default_embed_batch = max(1, int(os.getenv("QWEN_EMBEDDING_BATCH_SIZE", "8")))
+        default_rerank_batch = max(1, min(32, int(os.getenv("REMOTE_RERANK_BATCH_SIZE", "16"))))
+        self.embedding_batch_size = max(
+            1,
+            embedding_batch_size if embedding_batch_size is not None else default_embed_batch,
         )
+        self.rerank_batch_size = max(
+            1,
+            rerank_batch_size if rerank_batch_size is not None else default_rerank_batch,
+        )
+        self._owns_runtime_client = False
+        if runtime_client is not None:
+            self.runtime_client = runtime_client
+        elif endpoint_url:
+            self.runtime_client = _HttpEndpointRuntime(endpoint_url)
+            self._owns_runtime_client = True
+        else:
+            self.runtime_client = boto3.client(
+                "sagemaker-runtime",
+                region_name=region,
+                config=BotoConfig(
+                    connect_timeout=10,
+                    read_timeout=180,
+                    max_pool_connections=16,
+                    retries={"max_attempts": 2, "mode": "standard"},
+                ),
+            )
         self.embedding_dim: Optional[int] = None
         self.last_profile = {}
+
+    def close(self) -> None:
+        if self._owns_runtime_client:
+            close = getattr(self.runtime_client, "close", None)
+            if close:
+                close()
 
     def get_embedding_dim(self) -> int:
         if self.embedding_dim is None:
@@ -55,8 +126,14 @@ class SageMakerInferenceClient:
             self.embedding_dim = embedding_dim
         return self.embedding_dim
 
+    def _clamp_text(self, text: str) -> str:
+        if len(text) <= self.MAX_TEXT_CHARS:
+            return text
+        stripped = text.strip()
+        return stripped[: self.MAX_TEXT_CHARS] if stripped else text[: self.MAX_TEXT_CHARS]
+
     def embed_text(self, text: str) -> np.ndarray:
-        result = self._invoke("embed_text", {"text": text})
+        result = self._invoke("embed_text", {"text": self._clamp_text(text)})
         return self._embedding_array(result, expected_count=1)[0]
 
     def embed_batch(
@@ -69,14 +146,15 @@ class SageMakerInferenceClient:
             return np.array([], dtype="float32")
 
         effective_batch_size = max(1, batch_size or self.embedding_batch_size)
+        clamped_texts = [self._clamp_text(text) for text in texts]
         embeddings = []
         profiles = []
         started_at = time.perf_counter()
-        total = len(texts)
+        total = len(clamped_texts)
         for batch in self._iter_text_batches(
             "embed_batch",
             "texts",
-            texts,
+            clamped_texts,
             effective_batch_size,
             {},
         ):
@@ -101,16 +179,18 @@ class SageMakerInferenceClient:
 
     def score_relevance_batch(self, query: str, documents: List[str]) -> List[float]:
         scores = []
+        clamped_query = query[:4_000] if len(query) > 4_000 else query
+        clamped_docs = [self._clamp_text(doc) for doc in documents]
         for batch in self._iter_text_batches(
             "score_relevance_batch",
             "documents",
-            documents,
+            clamped_docs,
             self.rerank_batch_size,
-            {"query": query},
+            {"query": clamped_query},
         ):
             result = self._invoke(
                 "score_relevance_batch",
-                {"query": query, "documents": batch},
+                {"query": clamped_query, "documents": batch},
             )
             batch_scores = result.get("scores")
             if (
@@ -132,14 +212,50 @@ class SageMakerInferenceClient:
             raise RuntimeError("Inference endpoint returned an out-of-range reranking score")
         return scores
 
+    @staticmethod
+    def _is_retryable_error(exc: Exception) -> bool:
+        status_code = getattr(exc, "status_code", None)
+        if status_code in {429, 502, 503, 504}:
+            return True
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict):
+            meta_status = response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            err_code = response.get("Error", {}).get("Code", "")
+            if meta_status in {429, 502, 503, 504} or err_code in {
+                "ServiceUnavailable",
+                "ModelNotReadyException",
+                "ThrottlingException",
+            }:
+                return True
+        if isinstance(exc, (httpx.ConnectError, httpx.ReadTimeout, httpx.PoolTimeout)):
+            return True
+        return False
+
     def _invoke(self, action: str, payload: dict) -> dict:
         body = self._encode_request(action, payload)
-        response = self.runtime_client.invoke_endpoint(
-            EndpointName=self.endpoint_name,
-            ContentType="application/json",
-            Accept="application/json",
-            Body=body,
-        )
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.MAX_RETRYABLE_ATTEMPTS):
+            try:
+                response = self.runtime_client.invoke_endpoint(
+                    EndpointName=self.endpoint_name,
+                    ContentType="application/json",
+                    Accept="application/json",
+                    Body=body,
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                if (
+                    attempt + 1 >= self.MAX_RETRYABLE_ATTEMPTS
+                    or not self._is_retryable_error(exc)
+                ):
+                    raise
+                delay = min(1.0, 0.05 * (2**attempt)) + random.uniform(0.0, 0.05)
+                time.sleep(delay)
+        else:  # pragma: no cover
+            assert last_exc is not None
+            raise last_exc
+
         raw_body = response["Body"].read()
         try:
             result = json.loads(raw_body)

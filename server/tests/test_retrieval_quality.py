@@ -306,6 +306,79 @@ class RetrievalModelTests(unittest.TestCase):
             [[0, 1, 1, 1, 1, 1, 1], [1, 1, 1, 1, 1, 1, 1]],
         )
 
+    def test_fast_bm25_index_preserves_top_k_ties_and_scores(self):
+        from src.hybrid_search import FastBM25Index, tokenize
+
+        corpus = [
+            "def authenticate_user(token): return True",
+            "class Router: pass",
+            "def authenticate_user(token): return False",
+            "async def solve_dependencies(req): pass",
+            "class HealthCheck: pass",
+        ]
+        index = FastBM25Index([tokenize(text) for text in corpus])
+        query = tokenize("authenticate_user token")
+        top_indices, scores = index.top_k_indices(query, top_k=3)
+        self.assertEqual(top_indices, [0, 2, 1])
+        self.assertGreater(float(scores[0]), 0.0)
+        self.assertAlmostEqual(float(scores[0]), float(scores[2]), places=12)
+        self.assertEqual(float(scores[1]), 0.0)
+
+    def test_length_sorted_reranker_restores_original_candidate_order(self):
+        engine = HybridSearchEngine.__new__(HybridSearchEngine)
+        engine.inference_client = None
+        engine.rerank_batch_size = 2
+        engine.reranker_logits_mode = "last_token_logits"
+        engine.device = "cpu"
+        engine._no_token_id = 1
+        engine._yes_token_id = 2
+        seen_batch_lengths = []
+
+        class OrderSensitiveReranker(_FakeReranker):
+            def __call__(self, signal, logits_to_keep=0):
+                seen_batch_lengths.append([round(float(v), 2) for v in signal.tolist()])
+                return super().__call__(signal, logits_to_keep=logits_to_keep)
+
+        engine.reranker = OrderSensitiveReranker()
+        engine._prepare_rerank_inputs = lambda query, docs: {
+            "signal": torch.tensor([float(len(d)) * 0.02 for d in docs])
+        }
+
+        docs = ["x" * 100, "x" * 5, "x" * 50, "x" * 10]
+        scores = engine._score_relevance_batch("q", docs)
+        self.assertEqual(seen_batch_lengths, [[0.1, 0.2], [1.0, 2.0]])
+        self.assertGreater(scores[0], scores[2])
+        self.assertGreater(scores[2], scores[3])
+        self.assertGreater(scores[3], scores[1])
+
+    def test_length_sorted_embedding_batch_restores_original_order(self):
+        gen = EmbeddingGenerator.__new__(EmbeddingGenerator)
+        gen.batch_size = 2
+        gen.embedding_dim = 2
+        gen.device = "cpu"
+        gen.model_device = "cpu"
+        gen.enable_profiling = False
+
+        def fake_encode(batch):
+            arr = np.array([[float(len(t)), 1.0] for t in batch], dtype="float32")
+            return arr, {
+                "tokenize_seconds": 0.0,
+                "transfer_seconds": 0.0,
+                "inference_seconds": 0.01,
+                "postprocess_seconds": 0.0,
+                "total_seconds": 0.01,
+                "chunks_per_second": len(batch) / 0.01,
+                "input_tokens": sum(len(t) for t in batch),
+                "input_tokens_per_second": 100.0,
+            }
+
+        gen._encode_with_profile = fake_encode
+        vectors = gen.embed_batch(["x" * 30, "x" * 5, "x" * 20, "x" * 8])
+        np.testing.assert_array_equal(
+            vectors[:, 0],
+            np.array([30.0, 5.0, 20.0, 8.0], dtype="float32"),
+        )
+
 
 class RetrievalPipelineTests(unittest.TestCase):
     def test_translated_document_families_do_not_flood_candidates(self):
@@ -442,6 +515,42 @@ class RetrievalPipelineTests(unittest.TestCase):
         query_code_terms.assert_called_once()
         query_path_fragments.assert_called_once()
         domain_path_hints.assert_called_once()
+
+    def test_path_scoring_preserves_original_order_on_ties_across_files(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        chunks = [
+            {
+                "id": "first_a",
+                "file_path": "src/a.py",
+                "symbol_name": "alpha",
+                "signature": "def alpha():",
+                "content": "router handler",
+                "symbol_type": "function",
+            },
+            {
+                "id": "b_tie",
+                "file_path": "src/b.py",
+                "symbol_name": "beta",
+                "signature": "def beta():",
+                "content": "router handler",
+                "symbol_type": "function",
+            },
+            {
+                "id": "second_a",
+                "file_path": "src/a.py",
+                "symbol_name": "alpha2",
+                "signature": "def alpha2():",
+                "content": "router handler",
+                "symbol_type": "function",
+            },
+        ]
+        results = system._path_intent_search(
+            chunks,
+            "Where is the router handler?",
+            "Where is the router handler?",
+            top_k=3,
+        )
+        self.assertEqual([item["id"] for item in results], ["first_a", "b_tie", "second_a"])
 
     def test_unicode_before_symbol_does_not_corrupt_symbol_name(self):
         with tempfile.TemporaryDirectory() as directory:

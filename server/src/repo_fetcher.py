@@ -253,32 +253,34 @@ class RepoFetcher:
             "skipped_unsupported_type": 0,
             "skipped_oversized": 0,
         }
-        for file_path in root.rglob("*"):
-            if not file_path.is_file():
-                continue
-            counts["files_scanned"] += 1
-            relative_parts = file_path.relative_to(root).parts
-            if any(part in IGNORED_DIRS for part in relative_parts):
-                counts["files_skipped"] += 1
-                counts["skipped_ignored_directory"] += 1
-                continue
-            if file_path.name in IGNORED_FILENAMES:
-                counts["files_skipped"] += 1
-                counts["skipped_ignored_filename"] += 1
-                continue
-            if (
-                file_path.suffix.lower() not in SUPPORTED_EXTENSIONS
-                and file_path.suffix.lower() not in SUPPORTED_TEMPLATE_SUFFIXES
-                and file_path.name not in SUPPORTED_FILENAMES
-            ):
-                counts["files_skipped"] += 1
-                counts["skipped_unsupported_type"] += 1
-                continue
-            if file_path.stat().st_size > MAX_FILE_SIZE_BYTES:
-                counts["files_skipped"] += 1
-                counts["skipped_oversized"] += 1
-                continue
-            counts["files_included"] += 1
-            yield file_path
+        for dirpath, dirnames, filenames in os.walk(root):
+            pruned = [d for d in dirnames if d in IGNORED_DIRS]
+            if pruned:
+                dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+                counts["files_scanned"] += len(pruned)
+                counts["files_skipped"] += len(pruned)
+                counts["skipped_ignored_directory"] += len(pruned)
+            for filename in filenames:
+                file_path = Path(dirpath) / filename
+                counts["files_scanned"] += 1
+                if filename in IGNORED_FILENAMES:
+                    counts["files_skipped"] += 1
+                    counts["skipped_ignored_filename"] += 1
+                    continue
+                suffix = file_path.suffix.lower()
+                if (
+                    suffix not in SUPPORTED_EXTENSIONS
+                    and suffix not in SUPPORTED_TEMPLATE_SUFFIXES
+                    and filename not in SUPPORTED_FILENAMES
+                ):
+                    counts["files_skipped"] += 1
+                    counts["skipped_unsupported_type"] += 1
+                    continue
+                if file_path.stat().st_size > MAX_FILE_SIZE_BYTES:
+                    counts["files_skipped"] += 1
+                    counts["skipped_oversized"] += 1
+                    continue
+                counts["files_included"] += 1
+                yield file_path
         if profile is not None:
             profile.update(counts)

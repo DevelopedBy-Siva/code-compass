@@ -1,39 +1,39 @@
 # Architecture
 
-Code Compass supports both the existing monolithic runtime and a split CPU/GPU runtime. The split path keeps repository orchestration, Qdrant, BM25, and Bedrock calls in a CPU FastAPI service, while a SageMaker endpoint serves embeddings and reranking on one GPU.
+Code Compass supports a monolithic runtime (`INFERENCE_MODE=local`) and a split CPU/GPU runtime (`INFERENCE_MODE=sagemaker` for AWS or `INFERENCE_MODE=http` for local two-process development). The split path keeps repository orchestration, Qdrant, BM25/path retrieval, and Bedrock calls in a torch-free CPU FastAPI service (`server_app:app`), while `inference_app:app` serves Qwen3 embedding and reranking on one GPU.
 
 ```text
 Browser
   -> React on Vercel
   -> Vercel API adapter (OIDC credentials, SigV4)
   -> API Gateway (AWS_IAM; private integration)
-  -> ECS Fargate / FastAPI orchestration
+  -> ECS Fargate / FastAPI orchestration (server_app:app)
        -> Qdrant (repository chunks and vectors)
-       -> SageMaker GPU endpoint (embedding + reranking)
-       -> Bedrock (rewrite and answer generation)
+       -> SageMaker GPU endpoint or local HTTP GPU service (inference_app:app)
+            └── Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B
+       -> Amazon Bedrock (rewrite and answer generation)
 ```
 
-The code path is selected with `INFERENCE_MODE=sagemaker` and `SAGEMAKER_INFERENCE_ENDPOINT_NAME`. The default `INFERENCE_MODE=local` preserves local development and evaluation. `SERVICE=cpu` builds the torch-free orchestration image; `SERVICE=inference` builds the GPU image with `inference_app:app`; the default `SERVICE=legacy` remains the current monolithic SageMaker image. The Vercel adapter switches to the IAM-signed API Gateway path only when `CODE_COMPASS_API_URL` is configured, so the existing direct SageMaker route remains available for rollback.
+`INFERENCE_MODE` selects the inference backend:
+- `local`: in-process `EmbeddingGenerator` and `HybridSearchEngine` reranker (default for local single-process runs and evaluations).
+- `http`: CPU `SageMakerInferenceClient` sends `/invocations` JSON requests over pooled `httpx` to `INFERENCE_SERVICE_URL` (for separate native CPU and GPU Python processes).
+- `sagemaker`: CPU `SageMakerInferenceClient` invokes `SAGEMAKER_INFERENCE_ENDPOINT_NAME` via `sagemaker-runtime`.
 
-The split runtime and request contract are implemented, but no ECS, API Gateway, or new SageMaker resources have been provisioned. The current deployment remains the legacy monolithic endpoint until the new resources, production GPU, IAM policies, and smoke tests are validated.
+Container builds select `SERVICE=cpu` (torch-free `requirements-cpu.txt` + `server_app:app`), `SERVICE=inference` (`inference_app:app`), or default `SERVICE=legacy` (monolithic SageMaker rollback image). The Vercel adapter switches to the IAM-signed API Gateway path only when `CODE_COMPASS_API_URL` is configured, keeping the legacy direct SageMaker route intact for rollback.
 
 ## Indexing
 
-`POST /api/repos/index` creates or reuses process-local repository metadata and schedules work through FastAPI `BackgroundTasks`. The indexer clones a public GitHub repository, parses supported files into symbol-aware chunks, embeds them in batches, and writes a new Qdrant generation. It activates the generation only after the write succeeds, then hydrates the in-memory chunk list and BM25 index. A failed replacement leaves the previous Qdrant generation available.
+`POST /api/repos/index` reuses cached Qdrant generations by default or schedules `_index_repository` via FastAPI `BackgroundTasks`. The indexer performs a shallow `git clone` (`RepoFetcher`), prunes ignored directories via `os.walk`, parses supported files with Tree-sitter (`CodeParser`) into symbol-aware chunks, and streams 256-chunk length-sorted windows through `embedder.embed_batch` and `QdrantVectorStore.add_embeddings`. It activates the new Qdrant generation only after all windows succeed, then builds the in-memory `FastBM25Index` and `_RepoPathIndex` (`HybridSearchEngine` / `CodebaseRAGSystem`). A failed re-index cleans up the staged generation and preserves any prior cached generation.
 
 ## Query
 
-The API resolves conversational context, obtains the standalone-query embedding from the configured inference backend, and combines dense Qdrant results with BM25, path, and intent signals. Reciprocal Rank Fusion merges candidates before the configured reranker scores them. Evidence selection builds a bounded prompt for Bedrock; citation references are checked against the selected sources before the response is returned.
+`answer_question` resolves conversational follow-ups, embeds the retrieval query, and executes Qdrant dense vector search concurrently with the CPU-side `FastBM25Index` and precomputed `_RepoPathIndex` scoring. Candidates are deduplicated per file and translation family, merged via Reciprocal Rank Fusion plus supporting path scores, and reranked using length-sorted token-budgeted batches (`last_token_logits` or rollback `full_logits`). Evidence selection constructs bounded prompts via `GenerationContextBuilder` for Amazon Bedrock and validates inline `[n]` citations against selected sources.
 
-## State and design boundaries
+## GPU Concurrency & Boundaries
 
-- Qdrant is persistent storage for vectors, chunks, and repository cache generations.
-- Sessions, repository IDs, indexing progress, locks, chunk lists, and BM25 indexes are process-local. The reference deployment therefore uses one backend worker; a restart loses active sessions and jobs.
-- Indexing is an in-process background task, not a durable queue. It can be interrupted by process or instance failure.
-- The browser's session ID scopes requests but is not user authentication.
-- The GPU inference service has a simple bounded semaphore (one concurrent request by default) and rejects overflow with HTTP 503; it does not implement a custom scheduler.
-- API Gateway IAM authentication and the Fargate private integration are deployment requirements, not resources created by this repository yet.
-- Redis caching and durable asynchronous/incremental indexing are not implemented.
-- Only public GitHub repositories are supported. The indexer uses bounded file sizes and ignored-directory rules; repository-wide size quotas and a durable job owner are not implemented.
+- `inference_app:app` protects GPU execution with a `BoundedSemaphore(GPU_MAX_CONCURRENT_REQUESTS)` (default `1`, max `4`) fronted by a bounded priority queue (`_InferenceGate`, capped at `GPU_MAX_QUEUED_REQUESTS`, timeout `GPU_QUEUE_WAIT_SECONDS`). Interactive requests (`metadata`, `embed_text`, `score_relevance_batch`) preempt queued batch indexing (`embed_batch`) so background indexing does not starve interactive queries.
+- Overflow or queue timeouts return HTTP `503` with `Retry-After: 1`; `SageMakerInferenceClient` performs bounded exponential-backoff retries on transient 503/connection errors and clamps inputs to `200,000` characters (well beyond the 8,192-token model limit) to prevent HTTP `413` errors on dense files.
+- Qdrant stores persistent vectors, chunks, and cache generations; session metadata, job locks, `FastBM25Index`, and `_RepoPathIndex` remain process-local (`--workers 1`).
+- Redis caching, durable asynchronous/incremental indexing, and ECS/API Gateway provisioning remain out of scope for the current GPU milestone and are left for subsequent infrastructure work.
 
-See [deployment and operations](deployment.md) for the service boundary and [evaluation](evaluation.md) for the pinned corpus and reproducibility controls.
+See [deployment and operations](deployment.md) for configuration and [performance](performance.md) for measured A100 benchmarks.

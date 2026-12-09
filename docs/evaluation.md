@@ -16,14 +16,15 @@ The corpus manifest in [`server/evals/fixtures/phase2c_corpus_manifest.json`](..
 
 Relevance is binary: an indexed path is relevant when it matches an expected file exactly or is under an expected directory. Hit@1/5/8 reports whether a relevant result appears in that prefix. MRR@8 is the reciprocal rank of the first relevant result within eight, or zero when no relevant result appears there.
 
-The controlled Phase 2C results were:
+The controlled A100 Phase 2C baseline and optimized V2 results are:
 
 | Variant | Hit@1 | Hit@5 | Hit@8 | MRR@8 |
 |---|---:|---:|---:|---:|
 | `full_logits`, batch 4 (baseline) | 0.6083 | 0.8250 | 0.8917 | 0.7024 |
-| `last_token_logits`, batch 4 (candidate) | 0.6083 | 0.8250 | 0.8917 | 0.7024 |
+| `last_token_logits`, batch 4 | 0.6083 | 0.8250 | 0.8917 | 0.7024 |
+| `last_token_logits`, batch 8 (length-sorted, 16k budget) | 0.6083 | 0.8250 | 0.8917 | 0.7022 |
 
-The batch-4 candidate also matched the baseline's observed rankings, selected evidence, and shared reranker scores in this run. It remains experimental because a separate 8,192-token numerical-parity case exceeded the strict score tolerance and the target GPU has not been validated. Batch sizes 8 and 16 changed rankings/evidence in some cases. The later path-feature optimization retained exact per-query rankings, selected evidence, and candidate scores across all variants; see [performance results and limitations](performance.md).
+`last_token_logits` batch 4 matched the baseline's rankings, selected evidence, and Hit@K across all 120 queries while reducing peak reserved GPU memory from 38.06 GB to 10.84 GB. Adding length-sorted token-budgeted batching at batch size 8 preserved Hit@1/5/8 (`0.6083 / 0.8250 / 0.8917`), cut retrieval P50 to 0.680 s and P95 to 1.281 s, further reduced peak reserved GPU memory to 7.94 GB, and shifted one query (`documenso-auth-package`) from rank 7 to 8. See [performance results and limitations](performance.md). Historical Phase 1/2A/2B microbenchmark scripts are archived in Git history (`0f4b2fa`).
 
 Earlier README figures (Hit@1 0.708, Hit@5 0.883, Hit@8 0.925, MRR@8 0.78) came from an evaluation without pinned repository commits and are not directly comparable to the controlled run. They are not used as the current baseline.
 

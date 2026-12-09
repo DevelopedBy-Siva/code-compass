@@ -19,16 +19,14 @@ Code Compass indexes public repositories, retrieves and reranks relevant code, a
 
 ## Pinned retrieval evaluation
 
-The controlled 120-query evaluation uses 40 questions each for Documenso, FastAPI, and Django, with immutable repository commits and a pinned dataset hash. The current baseline is the production-default `full_logits` reranker at batch size 4. The `last_token_logits` batch-4 candidate matched its retrieval metrics and selected evidence, but remains unpromoted pending target-GPU validation and numerical-parity review.
+The controlled 120-query evaluation uses 40 questions each for Documenso, FastAPI, and Django, with immutable repository commits and a pinned dataset hash. The current production default remains `full_logits` at batch size 4 pending target-GPU (`ml.g5.xlarge` A10G) validation. On an A100, combining the NumPy inverted BM25 index, precomputed path/intent scoring, parallel Qdrant + lexical execution, and length-sorted `last_token_logits` batching (batch size 8, 16,384-token budget) reduced retrieval P50 from 2.10 s to 0.68 s (-67.6%), P95 from 3.97 s to 1.28 s (-67.7%), and peak reserved GPU memory from 38.06 GB to 7.94 GB (-79.1%), while preserving Hit@1/5/8.
 
-| Metric | Baseline | Candidate |
-|---|---:|---:|
-| Hit@1 | 60.8% | 60.8% |
-| Hit@5 | 82.5% | 82.5% |
-| Hit@8 | 89.2% | 89.2% |
-| MRR@8 | 0.7024 | 0.7024 |
+| Configuration | Hit@1 | Hit@5 | Hit@8 | MRR@8 | Retrieval P50 / P95 |
+|---|---:|---:|---:|---:|---:|
+| Baseline (`full_logits`, batch 4) | 60.8% | 82.5% | 89.2% | 0.7024 | 2.10 / 3.97 s |
+| Optimized (`last_token_logits`, batch 8, length-sorted) | 60.8% | 82.5% | 89.2% | 0.7022 | 0.68 / 1.28 s |
 
-Hit@K measures whether a relevant file appears in the first K results. MRR@8 is the mean reciprocal rank of the first relevant result within the first eight. These are retrieval results, not answer-quality or production load scores. Reusing path features reduced production-default retrieval P50 from 12.11 s to 2.08 s and P95 from 28.15 s to 4.65 s, with identical query rankings, selected evidence, and candidate scores across the pinned corpus. The optimized run used an A100; production GPU validation remains outstanding. See the [evaluation methodology](docs/evaluation.md) and [performance findings and limitations](docs/performance.md).
+Hit@K measures whether a relevant file appears in the first K results. MRR@8 is the mean reciprocal rank of the first relevant result within the first eight. These are retrieval results on an A100 against the pinned read-only corpus, not answer-quality or A10G production capacity scores. See the [evaluation methodology](docs/evaluation.md) and [performance findings and limitations](docs/performance.md).
 
 ## How it works
 
@@ -59,7 +57,7 @@ API Gateway (AWS_IAM) ──► ECS Fargate / CPU FastAPI
 
 The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. The generation step receives selected evidence and returns citations linked to retrieved sources. Qdrant keeps repository indexes available across sessions.
 
-The application supports a split runtime: set `INFERENCE_MODE=sagemaker` on the CPU app to call a dedicated embedding/reranking endpoint. `SERVICE=cpu` and `SERVICE=inference` build separate images; the default `SERVICE=legacy` retains the previous monolithic image for rollback. The Vercel adapter supports SigV4-authenticated API Gateway requests through `CODE_COMPASS_API_URL`, while leaving the existing direct SageMaker route available until migration.
+The application supports a split runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app to call a dedicated embedding/reranking service. `SERVICE=cpu` and `SERVICE=inference` build separate images; the default `SERVICE=legacy` retains the previous monolithic image for rollback. The Vercel adapter supports SigV4-authenticated API Gateway requests through `CODE_COMPASS_API_URL`, while leaving the existing direct SageMaker route available until migration.
 
 The split runtime and proxy path are implemented and tested locally, but the ECS/API Gateway resources have not been provisioned and no production migration or target-GPU validation has run. The existing SageMaker monolith remains the production rollback path. GitHub Actions production deployment is still explicit and manual. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
 

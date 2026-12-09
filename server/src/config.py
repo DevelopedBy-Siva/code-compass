@@ -59,7 +59,9 @@ class Settings:
     reranker_model_id: str
     sagemaker_endpoint_name: Optional[str]
     session_ttl_minutes: int
+    embedding_batch_size: int = 8
     enable_profiling: bool = False
+    inference_service_url: Optional[str] = None
 
     @classmethod
     def from_env(cls, *, require_external_services: bool = True) -> "Settings":
@@ -71,10 +73,13 @@ class Settings:
             raise RuntimeError("QDRANT_URL is required")
 
         inference_mode = os.getenv("INFERENCE_MODE", "local").strip().lower()
-        if inference_mode not in {"local", "sagemaker"}:
-            raise RuntimeError("INFERENCE_MODE must be 'local' or 'sagemaker'")
+        if inference_mode not in {"local", "sagemaker", "http"}:
+            raise RuntimeError("INFERENCE_MODE must be 'local', 'sagemaker', or 'http'")
         sagemaker_endpoint_name = (
             os.getenv("SAGEMAKER_INFERENCE_ENDPOINT_NAME", "").strip() or None
+        )
+        inference_service_url = (
+            os.getenv("INFERENCE_SERVICE_URL", "").strip() or None
         )
         if (
             require_external_services
@@ -85,6 +90,15 @@ class Settings:
                 "SAGEMAKER_INFERENCE_ENDPOINT_NAME is required when "
                 "INFERENCE_MODE=sagemaker"
             )
+        if require_external_services and inference_mode == "http":
+            if not inference_service_url:
+                raise RuntimeError(
+                    "INFERENCE_SERVICE_URL is required when INFERENCE_MODE=http"
+                )
+            if not inference_service_url.startswith(("http://", "https://")):
+                raise RuntimeError(
+                    "INFERENCE_SERVICE_URL must start with http:// or https://"
+                )
 
         api_key = os.getenv("QDRANT_API_KEY", "").strip() or None
         secret_arn = os.getenv("QDRANT_API_KEY_SECRET_ARN", "").strip()
@@ -106,10 +120,12 @@ class Settings:
                 "BEDROCK_MODEL_ID", "qwen.qwen3-coder-next"
             ).strip(),
             cors_origins=origins,
+            embedding_batch_size=_positive_int("QWEN_EMBEDDING_BATCH_SIZE", 8),
             embedding_model_id=os.getenv(
                 "EMBEDDING_MODEL_ID", "Qwen/Qwen3-Embedding-0.6B"
             ).strip(),
             inference_mode=inference_mode,
+            inference_service_url=inference_service_url,
             enable_profiling=os.getenv("ENABLE_PROFILING", "false").strip().lower()
             in {"1", "true", "yes", "on"},
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),

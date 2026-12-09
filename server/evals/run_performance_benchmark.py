@@ -31,7 +31,6 @@ MEASURED_PACKAGES = (
     "fastapi",
     "numpy",
     "qdrant-client",
-    "rank-bm25",
     "torch",
     "transformers",
     "tree-sitter",
@@ -270,9 +269,9 @@ def _prepare_repositories(
                             if state
                             else "repository disappeared"
                         )
-                    raise RuntimeError(
-                        f"Indexing {definition['id']} failed: {detail}"
-                    )
+                        raise RuntimeError(
+                            f"Indexing {definition['id']} failed: {detail}"
+                        )
                     repo_id = repo.id
 
         repo = rag_system.repositories[repo_id]
