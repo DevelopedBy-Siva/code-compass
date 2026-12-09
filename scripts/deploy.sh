@@ -54,15 +54,15 @@ case "$service" in
         --arg max_concurrent "${GPU_MAX_CONCURRENT_REQUESTS:-1}" \
         --arg max_queued "${GPU_MAX_QUEUED_REQUESTS:-32}" \
         --arg queue_wait "${GPU_QUEUE_WAIT_SECONDS:-15.0}" \
-        --arg logits_mode "${RERANKER_LOGITS_MODE:-full_logits}" \
-        --arg embedding_batch "${QWEN_EMBEDDING_BATCH_SIZE:-8}" \
+        --arg logits_mode "${RERANKER_LOGITS_MODE:-last_token_logits}" \
+        --arg embedding_batch "${QWEN_EMBEDDING_BATCH_SIZE:-16}" \
         --arg embedding_tokens "${QWEN_EMBEDDING_MAX_BATCH_TOKENS:-16384}" \
-        --arg rerank_batch "${RAG_RERANK_BATCH_SIZE:-4}" \
+        --arg rerank_batch "${RAG_RERANK_BATCH_SIZE:-8}" \
         --arg rerank_tokens "${RAG_RERANK_MAX_BATCH_TOKENS:-16384}" \
         --arg embedding_model "${EMBEDDING_MODEL_ID:-Qwen/Qwen3-Embedding-0.6B}" \
         --arg reranker_model "${RERANKER_MODEL_ID:-Qwen/Qwen3-Reranker-0.6B}" \
-        --arg embedding_rev "${EMBEDDING_MODEL_REVISION:-}" \
-        --arg reranker_rev "${RERANKER_MODEL_REVISION:-}" \
+        --arg embedding_rev "${EMBEDDING_MODEL_REVISION:-97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3}" \
+        --arg reranker_rev "${RERANKER_MODEL_REVISION:-e61197ed45024b0ed8a2d74b80b4d909f1255473}" \
         '{ENABLE_PROFILING:$enable_profiling,LOG_LEVEL:$log_level,REQUIRE_CUDA:$require_cuda,GPU_MAX_CONCURRENT_REQUESTS:$max_concurrent,GPU_MAX_QUEUED_REQUESTS:$max_queued,GPU_QUEUE_WAIT_SECONDS:$queue_wait,RERANKER_LOGITS_MODE:$logits_mode,QWEN_EMBEDDING_BATCH_SIZE:$embedding_batch,QWEN_EMBEDDING_MAX_BATCH_TOKENS:$embedding_tokens,RAG_RERANK_BATCH_SIZE:$rerank_batch,RAG_RERANK_MAX_BATCH_TOKENS:$rerank_tokens,EMBEDDING_MODEL_ID:$embedding_model,RERANKER_MODEL_ID:$reranker_model}
          + (if $embedding_rev != "" then {EMBEDDING_MODEL_REVISION:$embedding_rev} else {} end)
          + (if $reranker_rev != "" then {RERANKER_MODEL_REVISION:$reranker_rev} else {} end)'
@@ -153,10 +153,24 @@ if endpoint_description="$(aws sagemaker describe-endpoint \
 
     current_config="$(jq -r '.EndpointConfigName' <<<"$endpoint_description")"
     if [[ "$current_config" != "$endpoint_config_name" ]]; then
-      aws sagemaker update-endpoint \
-        --region "$AWS_REGION" \
-        --endpoint-name "$endpoint_name" \
-        --endpoint-config-name "$endpoint_config_name" >/dev/null
+      if [[ "${SAGEMAKER_RECREATE_ON_UPDATE:-1}" == "1" && "$instance_count" == "1" ]]; then
+        # When ml.g5.xlarge endpoint quota is 1, an in-place update cannot launch
+        # a replacement instance alongside the active one. Delete first, then create.
+        printf 'Recreating SageMaker endpoint %s (quota-safe 1-instance replacement)\n' \
+          "$endpoint_name"
+        aws sagemaker delete-endpoint \
+          --region "$AWS_REGION" \
+          --endpoint-name "$endpoint_name"
+        aws sagemaker wait endpoint-deleted \
+          --region "$AWS_REGION" \
+          --endpoint-name "$endpoint_name"
+        create_endpoint
+      else
+        aws sagemaker update-endpoint \
+          --region "$AWS_REGION" \
+          --endpoint-name "$endpoint_name" \
+          --endpoint-config-name "$endpoint_config_name" >/dev/null
+      fi
     fi
   fi
 else

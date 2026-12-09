@@ -2091,9 +2091,12 @@ Explain this question from the implementation:
         }
 
     def _configure_llm(self):
+        bedrock_region = (
+            getattr(self.settings, "bedrock_region", None) or self.settings.aws_region
+        )
         self.llm_client = boto3.client(
             "bedrock-runtime",
-            region_name=self.settings.aws_region,
+            region_name=bedrock_region,
             config=BotoConfig(
                 connect_timeout=5,
                 read_timeout=70,

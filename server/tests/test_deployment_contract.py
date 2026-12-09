@@ -40,6 +40,34 @@ class DeploymentContractTests(unittest.TestCase):
         )
         self.assertIn("deploy_sagemaker_inference:", workflow)
         self.assertIn("./scripts/deploy-ecs.sh", workflow)
+        self.assertIn("Validate CloudFormation template YAML", workflow)
+
+    def test_cloudformation_defines_ecs_redis_sidecar_and_single_task_limits(self):
+        cfn = (REPOSITORY_ROOT / "infra/code-compass-infra.yaml").read_text(
+            encoding="utf-8"
+        )
+        ecs_deploy = (REPOSITORY_ROOT / "scripts/deploy-ecs.sh").read_text(
+            encoding="utf-8"
+        )
+        teardown = (REPOSITORY_ROOT / "scripts/teardown.sh").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertIn('Default: "8192"', cfn)
+        self.assertIn('Default: "2048"', cfn)
+        self.assertIn("MinimumHealthyPercent: 0", cfn)
+        self.assertIn("MaximumPercent: 100", cfn)
+        self.assertIn("- Name: redis", cfn)
+        self.assertIn("Memory: 512", cfn)
+        self.assertIn("--maxmemory", cfn)
+        self.assertIn("256mb", cfn)
+        self.assertIn("allkeys-lru", cfn)
+        self.assertIn("redis-cli -h 127.0.0.1 -p 6379 ping", cfn)
+        self.assertIn("Value: redis://127.0.0.1:6379/0", cfn)
+        self.assertIn("Condition: HEALTHY", cfn)
+        self.assertNotIn("RedisUrlSecret", cfn)
+        self.assertIn('select(.name == "redis")', ecs_deploy)
+        self.assertIn("CONFIRM_TEARDOWN", teardown)
 
     def test_cuda_requirement_is_scoped_to_sagemaker_deployment(self):
         dockerfile = (SERVER_ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -141,6 +169,8 @@ import server_app
                 "QDRANT_URL": "https://qdrant.example",
                 "CORS_ORIGINS": "https://demo.example,https://preview.example",
                 "BEDROCK_MODEL_ID": "provider.model-v1",
+                "BEDROCK_REGION": "us-east-2",
+                "AWS_REGION": "us-east-1",
                 "RERANKER_LOGITS_MODE": "last_token_logits",
                 "RAG_RERANK_BATCH_SIZE": "16",
             },
@@ -149,6 +179,8 @@ import server_app
             settings = Settings.from_env()
         self.assertEqual(settings.qdrant_url, "https://qdrant.example")
         self.assertEqual(settings.bedrock_model_id, "provider.model-v1")
+        self.assertEqual(settings.bedrock_region, "us-east-2")
+        self.assertEqual(settings.aws_region, "us-east-1")
         self.assertEqual(settings.reranker_logits_mode, "last_token_logits")
         self.assertEqual(settings.rerank_batch_size, 16)
         self.assertEqual(len(settings.cors_origins), 2)

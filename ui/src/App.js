@@ -48,6 +48,10 @@ function App() {
   const [asking, setAsking] = useState(false);
   const [formError, setFormError] = useState("");
   const [stage, setStage] = useState("landing");
+  const [demoAuthState, setDemoAuthState] = useState(() => (API_URL ? "unlocked" : "checking"));
+  const [demoPasscode, setDemoPasscode] = useState("");
+  const [demoAuthError, setDemoAuthError] = useState("");
+  const [demoUnlocking, setDemoUnlocking] = useState(false);
   const sessionHeaders = useMemo(() => getSessionHeaders(sessionId), [sessionId]);
 
   const selectedRepo = useMemo(
@@ -71,6 +75,7 @@ function App() {
   );
 
   const refreshRepos = useCallback(async (preserveSelection = true) => {
+    if (demoAuthState !== "unlocked") return;
     const requestSessionId = sessionId;
     setLoadingRepos(true);
     try {
@@ -87,19 +92,66 @@ function App() {
         }
         return currentRepoId;
       });
-    } catch {
+    } catch (error) {
       if (activeSessionIdRef.current !== requestSessionId) return;
+      if (error?.response?.status === 401 && error?.response?.data?.auth_required) {
+        setDemoAuthState("locked");
+        return;
+      }
       setFormError("Unable to load repositories right now.");
     } finally {
       if (activeSessionIdRef.current === requestSessionId) {
         setLoadingRepos(false);
       }
     }
-  }, [sessionHeaders, sessionId]);
+  }, [demoAuthState, sessionHeaders, sessionId]);
 
   useEffect(() => {
-    refreshRepos(false);
-  }, [refreshRepos]);
+    if (API_URL) {
+      setDemoAuthState("unlocked");
+      return;
+    }
+    let cancelled = false;
+    axios
+      .get("/api/auth")
+      .then(({ data }) => {
+        if (cancelled) return;
+        setDemoAuthState(!data?.required || data?.authenticated ? "unlocked" : "locked");
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDemoAuthState("unlocked");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (demoAuthState === "unlocked") {
+      refreshRepos(false);
+    }
+  }, [demoAuthState, refreshRepos]);
+
+  const unlockDemo = async (event) => {
+    event.preventDefault();
+    if (!demoPasscode.trim()) {
+      setDemoAuthError("Enter the demo access passcode.");
+      return;
+    }
+    setDemoUnlocking(true);
+    setDemoAuthError("");
+    try {
+      await axios.post("/api/auth", { passcode: demoPasscode.trim() });
+      setDemoPasscode("");
+      setDemoAuthState("unlocked");
+    } catch (error) {
+      setDemoAuthError(error?.response?.data?.detail || "Invalid demo passcode.");
+    } finally {
+      setDemoUnlocking(false);
+    }
+  };
 
   useEffect(() => {
     if (stage === "landing" && !indexing && !selectedRepoId) {
@@ -279,6 +331,29 @@ function App() {
       .catch(() => null);
   };
 
+  if (demoAuthState === "checking") {
+    return (
+      <div className="min-h-screen bg-[#080c14] text-slate-100 flex items-center justify-center px-4">
+        <div className="flex items-center gap-3 text-sm text-slate-400">
+          <Compass className="h-5 w-5 text-sky-400 animate-spin" />
+          <span>Checking demo access…</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (demoAuthState === "locked") {
+    return (
+      <DemoGateScreen
+        error={demoAuthError}
+        passcode={demoPasscode}
+        setPasscode={setDemoPasscode}
+        unlocking={demoUnlocking}
+        onSubmit={unlockDemo}
+      />
+    );
+  }
+
   if (stage === "landing") {
     return (
       <LandingScreen
@@ -311,6 +386,44 @@ function App() {
       setQuestion={setQuestion}
       switchRepository={switchRepository}
     />
+  );
+}
+
+function DemoGateScreen({ error, passcode, setPasscode, unlocking, onSubmit }) {
+  return (
+    <div className="min-h-screen bg-[#080c14] text-slate-100 flex items-center justify-center px-4">
+      <form
+        onSubmit={onSubmit}
+        className="w-full max-w-md rounded-2xl border border-slate-800/80 bg-[#0d1320] p-6 shadow-2xl"
+      >
+        <div className="flex items-center gap-2.5 text-sky-400 mb-3">
+          <Compass className="h-5 w-5" />
+          <span className="text-sm font-semibold tracking-wide uppercase">Code Compass</span>
+        </div>
+        <h1 className="text-xl font-semibold text-white">Private Demo Access</h1>
+        <p className="mt-1.5 text-sm text-slate-400">
+          Enter the demo passcode to access the backend orchestration and inference endpoints.
+        </p>
+        <input
+          type="password"
+          value={passcode}
+          onChange={(e) => setPasscode(e.target.value)}
+          placeholder="Demo access passcode"
+          autoFocus
+          className="mt-4 w-full rounded-xl border border-slate-700/80 bg-[#080c14] px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+        />
+        {error ? (
+          <p className="mt-2.5 text-xs text-rose-400">{error}</p>
+        ) : null}
+        <button
+          type="submit"
+          disabled={unlocking}
+          className="mt-4 w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-medium text-slate-950 transition hover:bg-sky-400 disabled:opacity-60"
+        >
+          {unlocking ? "Verifying…" : "Unlock Demo"}
+        </button>
+      </form>
+    </div>
   );
 }
 

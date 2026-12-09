@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Code Compass V2 Production Infrastructure:
-  ALB (HTTPS/ACM) -> ECS Fargate CPU (single-task) -> SageMaker GPU Inference + Qdrant Cloud + Redis Cloud + Bedrock.
-  Excludes API Gateway, VPC Link, Cloud Map, ElastiCache, and NAT Gateways.
+  Code Compass V2 Temporary Portfolio Deployment:
+  ALB (HTTPS/ACM) -> ECS Fargate (FastAPI CPU + Redis Sidecar) -> SageMaker ml.g5.xlarge + Qdrant Cloud + Bedrock.
+  Excludes API Gateway, VPC Link, Cloud Map, ElastiCache, Redis Cloud, and NAT Gateways.
 
 Parameters:
   EnvironmentName:
@@ -12,7 +12,7 @@ Parameters:
 
   VpcId:
     Type: AWS::EC2::VPC::Id
-    Description: Existing VPC ID (e.g., default VPC) with an attached Internet Gateway.
+    Description: Default VPC ID (or existing VPC with an attached Internet Gateway).
 
   PublicSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
@@ -22,8 +22,8 @@ Parameters:
     Type: String
     Default: 0.0.0.0/0
     Description: >
-      CIDR allowed to reach ALB port 443. Vercel Hobby/Pro uses dynamic egress IPs so 0.0.0.0/0
-      with X-Proxy-Secret enforcement on ECS is standard; restrict if using static egress IPs.
+      CIDR allowed to reach ALB port 443. Vercel Hobby uses dynamic egress IPs so 0.0.0.0/0
+      with X-Proxy-Secret enforcement on ECS is used; restrict if testing directly from a fixed IP.
 
   BackendDomainName:
     Type: String
@@ -49,8 +49,8 @@ Parameters:
 
   LegacyEcrRepositoryName:
     Type: String
-    Default: code-compass
-    Description: Existing legacy ECR repository retained for rollback.
+    Default: code-compass-legacy
+    Description: Optional legacy ECR repository name for rollback IAM permissions.
 
   CreateEcrRepositories:
     Type: String
@@ -70,13 +70,18 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: >
-      Keep false during initial bootstrap until Secrets Manager values are populated and
-      initial container images are pushed to ECR. Set true to create/run the ECS Fargate service.
+      Keep false during bootstrap until Secrets Manager values are populated and
+      initial container images are pushed to ECR. Set true to start the ECS Fargate service.
 
   CpuImageUri:
     Type: String
     Default: public.ecr.aws/docker/library/python:3.11-slim
     Description: Immutable CPU ECR image URI (e.g., <account>.dkr.ecr.<region>.amazonaws.com/code-compass-cpu@sha256:...).
+
+  RedisImageUri:
+    Type: String
+    Default: public.ecr.aws/docker/library/redis:7.4.8-alpine@sha256:7aec734b2bb298a1d769fd8729f13b8514a41bf90fcdd1f38ec52267fbaa8ee6
+    Description: Pinned Redis sidecar image URI (AWS Public ECR multi-arch OCI index).
 
   EcsTaskCpu:
     Type: String
@@ -85,8 +90,8 @@ Parameters:
 
   EcsTaskMemory:
     Type: String
-    Default: "4096"
-    AllowedValues: ["2048", "4096", "8192"]
+    Default: "8192"
+    AllowedValues: ["4096", "8192", "16384"]
 
   SageMakerInferenceEndpointName:
     Type: String
@@ -94,7 +99,13 @@ Parameters:
 
   BedrockModelId:
     Type: String
-    Default: qwen.qwen3-coder-next
+    Default: qwen.qwen3-coder-30b-a3b-v1:0
+    Description: Bedrock model active in deployment region (e.g., qwen.qwen3-coder-30b-a3b-v1:0 in us-east-2).
+
+  BedrockRegion:
+    Type: String
+    Default: ""
+    Description: Optional override for Bedrock region (defaults to stack AWS::Region).
 
   CorsOrigins:
     Type: String
@@ -113,11 +124,6 @@ Parameters:
     Default: ""
     Description: Optional existing Secrets Manager ARN storing QDRANT_API_KEY.
 
-  ExistingRedisSecretArn:
-    Type: String
-    Default: ""
-    Description: Optional existing Secrets Manager ARN storing Redis Cloud rediss:// REDIS_URL.
-
   GitHubRepository:
     Type: String
     Description: GitHub owner/repo allowed to assume the CI/CD OIDC deployment role (e.g., user/code-compass).
@@ -125,7 +131,7 @@ Parameters:
   ExistingGitHubOidcProviderArn:
     Type: String
     Default: ""
-    Description: Existing IAM OIDC provider ARN for token.actions.githubusercontent.com (leave empty to create).
+    Description: Existing IAM OIDC provider ARN for token.actions.githubusercontent.com (leave empty on a fresh account).
 
   AlertEmail:
     Type: String
@@ -134,12 +140,12 @@ Parameters:
 
   MonthlyBudgetLimitUsd:
     Type: Number
-    Default: 75
+    Default: 50
     MinValue: 1
 
   LogRetentionDays:
     Type: Number
-    Default: 30
+    Default: 14
     AllowedValues: [7, 14, 30, 60, 90]
 
 Conditions:
@@ -147,14 +153,14 @@ Conditions:
   HasHostedZone: !Not [!Equals [!Ref Route53HostedZoneId, ""]]
   ShouldCreateEcr: !Equals [!Ref CreateEcrRepositories, "true"]
   ShouldCreateQdrantSecret: !Equals [!Ref ExistingQdrantSecretArn, ""]
-  ShouldCreateRedisSecret: !Equals [!Ref ExistingRedisSecretArn, ""]
   ShouldCreateGitHubOidc: !Equals [!Ref ExistingGitHubOidcProviderArn, ""]
   ShouldDeployEcs: !Equals [!Ref DeployEcsService, "true"]
   HasAlertEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasCustomBedrockRegion: !Not [!Equals [!Ref BedrockRegion, ""]]
 
 Resources:
   # ---------------------------------------------------------------------------
-  # Security Groups (ALB internet-facing 443 -> ECS 8000 only; no NAT Gateway)
+  # Security Groups (ALB internet-facing 443 -> ECS 8000 only; Redis local only)
   # ---------------------------------------------------------------------------
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -174,14 +180,14 @@ Resources:
   EcsSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Code Compass ECS Fargate ingress restricted to ALB only
+      GroupDescription: Code Compass ECS Fargate ingress restricted to ALB port 8000 only
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 8000
           ToPort: 8000
           SourceSecurityGroupId: !Ref AlbSecurityGroup
-          Description: FastAPI backend traffic from ALB only
+          Description: FastAPI backend traffic from ALB only (Redis 6379 is localhost-only)
       SecurityGroupEgress:
         - IpProtocol: tcp
           FromPort: 443
@@ -193,11 +199,6 @@ Resources:
           ToPort: 6334
           CidrIp: 0.0.0.0/0
           Description: Qdrant Cloud TLS REST/gRPC port
-        - IpProtocol: tcp
-          FromPort: 10000
-          ToPort: 19999
-          CidrIp: 0.0.0.0/0
-          Description: Redis Cloud managed TLS endpoints (rediss://)
       Tags:
         - Key: Name
           Value: !Sub code-compass-${EnvironmentName}-ecs-sg
@@ -268,24 +269,14 @@ Resources:
           }
 
   # ---------------------------------------------------------------------------
-  # Secrets Manager (populate Qdrant & Redis secrets out-of-band after stack create)
+  # Secrets Manager (Qdrant API key, Vercel->ECS Proxy Secret, Metrics Token)
   # ---------------------------------------------------------------------------
   QdrantApiKeySecret:
     Type: AWS::SecretsManager::Secret
     Condition: ShouldCreateQdrantSecret
     Properties:
       Name: !Sub code-compass/${EnvironmentName}/qdrant-api-key
-      Description: Qdrant Cloud API key for Code Compass (replace placeholder out-of-band)
-      GenerateSecretString:
-        PasswordLength: 32
-        ExcludePunctuation: true
-
-  RedisUrlSecret:
-    Type: AWS::SecretsManager::Secret
-    Condition: ShouldCreateRedisSecret
-    Properties:
-      Name: !Sub code-compass/${EnvironmentName}/redis-url
-      Description: Redis Cloud rediss:// connection URL for Code Compass (replace placeholder out-of-band)
+      Description: Qdrant Cloud API key for Code Compass (populate out-of-band before DeployEcsService=true)
       GenerateSecretString:
         PasswordLength: 32
         ExcludePunctuation: true
@@ -428,7 +419,6 @@ Resources:
                 Action: secretsmanager:GetSecretValue
                 Resource:
                   - !If [ShouldCreateQdrantSecret, !Ref QdrantApiKeySecret, !Ref ExistingQdrantSecretArn]
-                  - !If [ShouldCreateRedisSecret, !Ref RedisUrlSecret, !Ref ExistingRedisSecretArn]
                   - !Ref ProxySharedSecret
                   - !Ref MetricsApiTokenSecret
 
@@ -456,8 +446,12 @@ Resources:
                   - bedrock:InvokeModel
                   - bedrock:InvokeModelWithResponseStream
                 Resource:
-                  - !Sub arn:aws:bedrock:${AWS::Region}::foundation-model/*
-                  - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/*
+                  - !Sub
+                    - arn:aws:bedrock:${TargetRegion}::foundation-model/*
+                    - TargetRegion: !If [HasCustomBedrockRegion, !Ref BedrockRegion, !Ref AWS::Region]
+                  - !Sub
+                    - arn:aws:bedrock:${TargetRegion}:${AWS::AccountId}:inference-profile/*
+                    - TargetRegion: !If [HasCustomBedrockRegion, !Ref BedrockRegion, !Ref AWS::Region]
 
   SageMakerExecutionRole:
     Type: AWS::IAM::Role
@@ -597,7 +591,7 @@ Resources:
                   - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/sagemaker/Endpoints/*
 
   # ---------------------------------------------------------------------------
-  # ECS Fargate Cluster, Single-Task Definition & Service
+  # ECS Fargate Cluster, Single-Task Definition (FastAPI + Redis Sidecar) & Service
   # ---------------------------------------------------------------------------
   EcsCluster:
     Type: AWS::ECS::Cluster
@@ -619,10 +613,53 @@ Resources:
       ExecutionRoleArn: !GetAtt EcsTaskExecutionRole.Arn
       TaskRoleArn: !GetAtt EcsTaskRole.Arn
       ContainerDefinitions:
+        # Sidecar Redis container: localhost-only, bounded 256MB LRU cache,
+        # persistence disabled, and non-essential at runtime so crashes fail open.
+        - Name: redis
+          Image: !Ref RedisImageUri
+          Essential: false
+          Memory: 512
+          MemoryReservation: 256
+          StopTimeout: 15
+          Command:
+            - redis-server
+            - --bind
+            - 127.0.0.1
+            - --port
+            - "6379"
+            - --maxmemory
+            - 256mb
+            - --maxmemory-policy
+            - allkeys-lru
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+            - --protected-mode
+            - "yes"
+          HealthCheck:
+            Command:
+              - CMD-SHELL
+              - redis-cli -h 127.0.0.1 -p 6379 ping | grep -q PONG
+            Interval: 10
+            Timeout: 3
+            Retries: 5
+            StartPeriod: 5
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref EcsLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: redis
+
         - Name: !Ref EcsServiceName
           Image: !Ref CpuImageUri
           Essential: true
+          MemoryReservation: 4096
           StopTimeout: 45
+          DependsOn:
+            - ContainerName: redis
+              Condition: HEALTHY
           PortMappings:
             - ContainerPort: 8000
               Protocol: tcp
@@ -637,6 +674,8 @@ Resources:
               Value: "false"
             - Name: AWS_REGION
               Value: !Ref AWS::Region
+            - Name: BEDROCK_REGION
+              Value: !If [HasCustomBedrockRegion, !Ref BedrockRegion, !Ref AWS::Region]
             - Name: BEDROCK_MODEL_ID
               Value: !Ref BedrockModelId
             - Name: INFERENCE_MODE
@@ -651,6 +690,10 @@ Resources:
               Value: !Ref CorsOrigins
             - Name: REPO_CACHE_DIR
               Value: /opt/codecompass/repos
+            - Name: REDIS_URL
+              Value: redis://127.0.0.1:6379/0
+            - Name: REDIS_KEY_PREFIX
+              Value: cc:v2
             - Name: GRACEFUL_SHUTDOWN_SECONDS
               Value: "30"
             - Name: MAX_CONCURRENT_INDEX_JOBS
@@ -668,8 +711,6 @@ Resources:
           Secrets:
             - Name: QDRANT_API_KEY
               ValueFrom: !If [ShouldCreateQdrantSecret, !Ref QdrantApiKeySecret, !Ref ExistingQdrantSecretArn]
-            - Name: REDIS_URL
-              ValueFrom: !If [ShouldCreateRedisSecret, !Ref RedisUrlSecret, !Ref ExistingRedisSecretArn]
             - Name: PROXY_SHARED_SECRET
               ValueFrom: !Ref ProxySharedSecret
             - Name: METRICS_API_TOKEN
@@ -687,7 +728,7 @@ Resources:
             Options:
               awslogs-group: !Ref EcsLogGroup
               awslogs-region: !Ref AWS::Region
-              awslogs-stream-prefix: ecs
+              awslogs-stream-prefix: api
 
   EcsService:
     Type: AWS::ECS::Service
@@ -824,8 +865,6 @@ Outputs:
     Value: !GetAtt GitHubDeployRole.Arn
   QdrantApiKeySecretArn:
     Value: !If [ShouldCreateQdrantSecret, !Ref QdrantApiKeySecret, !Ref ExistingQdrantSecretArn]
-  RedisUrlSecretArn:
-    Value: !If [ShouldCreateRedisSecret, !Ref RedisUrlSecret, !Ref ExistingRedisSecretArn]
   ProxySharedSecretArn:
     Value: !Ref ProxySharedSecret
   MetricsApiTokenSecretArn:

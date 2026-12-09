@@ -79,6 +79,7 @@ class Settings:
     reranker_model_id: str
     sagemaker_endpoint_name: Optional[str]
     session_ttl_minutes: int
+    bedrock_region: Optional[str] = None
     embedding_batch_size: int = 8
     enable_profiling: bool = False
     inference_service_url: Optional[str] = None
@@ -173,6 +174,7 @@ class Settings:
             bedrock_model_id=os.getenv(
                 "BEDROCK_MODEL_ID", "qwen.qwen3-coder-next"
             ).strip(),
+            bedrock_region=os.getenv("BEDROCK_REGION", "").strip() or region,
             cors_origins=origins,
             embedding_batch_size=_positive_int("QWEN_EMBEDDING_BATCH_SIZE", 8),
             embedding_model_id=os.getenv(

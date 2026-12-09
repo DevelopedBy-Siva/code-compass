@@ -1,14 +1,15 @@
 [
   { "ParameterKey": "EnvironmentName", "ParameterValue": "prod" },
-  { "ParameterKey": "VpcId", "ParameterValue": "vpc-xxxxxxxx" },
-  { "ParameterKey": "PublicSubnetIds", "ParameterValue": "subnet-xxxxxxxx,subnet-yyyyyyyy" },
+  { "ParameterKey": "VpcId", "ParameterValue": "vpc-055ec1a79925e409f" },
+  { "ParameterKey": "PublicSubnetIds", "ParameterValue": "subnet-098ab2d13ff8c5d70,subnet-0d4371b686b526ad7" },
   { "ParameterKey": "BackendDomainName", "ParameterValue": "api.your-domain.com" },
   { "ParameterKey": "ExistingCertificateArn", "ParameterValue": "" },
   { "ParameterKey": "Route53HostedZoneId", "ParameterValue": "" },
+  { "ParameterKey": "BedrockModelId", "ParameterValue": "qwen.qwen3-coder-30b-a3b-v1:0" },
   { "ParameterKey": "CorsOrigins", "ParameterValue": "https://your-app.vercel.app" },
   { "ParameterKey": "QdrantUrl", "ParameterValue": "https://your-cluster.us-east.aws.cloud.qdrant.io:6333" },
   { "ParameterKey": "GitHubRepository", "ParameterValue": "your-github-user/code-compass" },
-  { "ParameterKey": "ExistingGitHubOidcProviderArn", "ParameterValue": "arn:aws:iam::621481810922:oidc-provider/token.actions.githubusercontent.com" },
+  { "ParameterKey": "ExistingGitHubOidcProviderArn", "ParameterValue": "" },
   { "ParameterKey": "AlertEmail", "ParameterValue": "you@example.com" },
   { "ParameterKey": "DeployEcsService", "ParameterValue": "false" }
 ]

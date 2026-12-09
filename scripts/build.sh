@@ -43,8 +43,8 @@ if [[ "$service" != "cpu" ]]; then
     --build-arg "PRELOAD_MODELS=${PRELOAD_MODELS:-1}"
     --build-arg "EMBEDDING_MODEL_ID=${EMBEDDING_MODEL_ID:-Qwen/Qwen3-Embedding-0.6B}"
     --build-arg "RERANKER_MODEL_ID=${RERANKER_MODEL_ID:-Qwen/Qwen3-Reranker-0.6B}"
-    --build-arg "EMBEDDING_MODEL_REVISION=${EMBEDDING_MODEL_REVISION:-}"
-    --build-arg "RERANKER_MODEL_REVISION=${RERANKER_MODEL_REVISION:-}"
+    --build-arg "EMBEDDING_MODEL_REVISION=${EMBEDDING_MODEL_REVISION:-97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3}"
+    --build-arg "RERANKER_MODEL_REVISION=${RERANKER_MODEL_REVISION:-e61197ed45024b0ed8a2d74b80b4d909f1255473}"
   )
 fi
 

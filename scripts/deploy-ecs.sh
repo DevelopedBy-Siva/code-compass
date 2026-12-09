@@ -50,6 +50,14 @@ aws ecs describe-task-definition \
         )
     ' > "$tmp_task_def"
 
+jq -e --arg name "$container_name" '
+  ([.containerDefinitions[] | select(.name == $name)] | length) == 1
+  and ([.containerDefinitions[] | select(.name == "redis")] | length) == 1
+' "$tmp_task_def" >/dev/null || {
+  printf 'Task definition must contain both %s and redis sidecar containers\n' "$container_name" >&2
+  exit 1
+}
+
 new_task_def_arn="$(aws ecs register-task-definition \
   --region "$AWS_REGION" \
   --cli-input-json "file://${tmp_task_def}" \
