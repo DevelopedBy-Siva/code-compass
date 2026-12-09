@@ -7,6 +7,7 @@ FROM pytorch/pytorch:2.5.1-cuda11.8-cudnn9-runtime
 ARG PRELOAD_MODELS=1
 ARG EMBEDDING_MODEL_ID=Qwen/Qwen3-Embedding-0.6B
 ARG RERANKER_MODEL_ID=Qwen/Qwen3-Reranker-0.6B
+ARG APP_MODULE=server_app:app
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
@@ -16,6 +17,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PORT=8080 \
     HF_HOME=/opt/ml/model-cache \
     REPO_CACHE_DIR=/opt/ml/codecompass/repos \
+    APP_MODULE=${APP_MODULE} \
     EMBEDDING_MODEL_ID=${EMBEDDING_MODEL_ID} \
     RERANKER_MODEL_ID=${RERANKER_MODEL_ID}
 

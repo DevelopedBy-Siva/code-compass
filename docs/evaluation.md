@@ -1,64 +1,60 @@
-# Retrieval evaluation
+# Evaluation
 
-The benchmark in [`server/evals/sample_eval_set.json`](../server/evals/sample_eval_set.json) contains 120 hand-written repository questions: 40 each for Documenso, FastAPI, and Django. Each case includes a reference answer (`ground_truth`) and one or more expected source files or directories (`expected_sources`). Relevance is binary: a result is relevant when its indexed file path matches an expected file exactly or lies under an expected directory. The same rule is used for both retrieval methods and every metric.
+## Pinned retrieval corpus
 
-## Metrics
+`server/evals/sample_eval_set.json` contains 120 hand-written repository questions: 40 each for Documenso, FastAPI, and Django. Its SHA-256 is `1d01790a0fc3e6041e71dba159db6c95d24a05717954da4ab031deae97587b33`. The commit pins and verified expected-path counts are in [`server/evals/phase2c_corpus_pins.json`](../server/evals/phase2c_corpus_pins.json):
 
-- **Hit@1**, **Hit@5**, and **Hit@8** are 1 when at least one relevant file appears within the corresponding prefix of the ranking, otherwise 0. Reported values are the mean across queries.
-- **MRR@8** is the mean reciprocal rank of the first relevant file, with results after rank 8 treated as zero.
+| Repository | Commit | Expected paths |
+|---|---|---:|
+| Documenso | `17e302a100de3316c796c695c25382371cd573c2` | 34 |
+| FastAPI | `0124309edd2a59c8413716739e267c4f4e6e2d14` | 39 |
+| Django | `81cf005f834a2c3fecadd11797749894838f2570` | 47 |
 
-The reported, previously verified 120-query results are:
+The corpus manifest in [`server/evals/fixtures/phase2c_corpus_manifest.json`](../server/evals/fixtures/phase2c_corpus_manifest.json) records the verified source revisions, cache generations, Qdrant collection, and chunk counts. Do not substitute branch-head indexes when comparing retrieval quality.
 
-| Metric | Vector-only | Hybrid + reranking |
-|---|---:|---:|
-| Hit@1 | 52.5% | 70.8% |
-| Hit@5 | 78.3% | 88.3% |
-| Hit@8 | 85.8% | 92.5% |
-| MRR@8 | 0.63 | 0.78 |
+## Metrics and measured results
 
-These values are provided evaluation results, not values embedded in the scoring code. Each generated JSON report includes the actual ranking and per-query metric values used to form its aggregate.
+Relevance is binary: an indexed path is relevant when it matches an expected file exactly or is under an expected directory. Hit@1/5/8 reports whether a relevant result appears in that prefix. MRR@8 is the reciprocal rank of the first relevant result within eight, or zero when no relevant result appears there.
 
-## Compared retrieval methods
+The controlled Phase 2C results were:
 
-Both methods run against the same evaluation index during a run:
+| Variant | Hit@1 | Hit@5 | Hit@8 | MRR@8 |
+|---|---:|---:|---:|---:|
+| `full_logits`, batch 4 (baseline) | 0.6083 | 0.8250 | 0.8917 | 0.7024 |
+| `last_token_logits`, batch 4 (candidate) | 0.6083 | 0.8250 | 0.8917 | 0.7024 |
 
-1. The production retrieval pipeline in retrieval-only mode resolves any follow-up question and builds one normalized retrieval query without calling a language model.
-2. **Vector-only** embeds that same query and searches Qdrant directly for eight results. It skips lexical search, path and intent signals, fusion, and reranking.
-3. **Hybrid + reranking** uses the same normalized query to combine semantic and BM25 candidates with path and intent signals, fuse and rerank candidates, then return up to eight selected sources. Answer generation is disabled, so Bedrock generation does not influence retrieval metrics.
+The batch-4 candidate also matched the baseline's observed rankings, selected evidence, and shared reranker scores in this run. It remains experimental because a separate 8,192-token numerical-parity case exceeded the strict score tolerance and the target GPU has not been validated. Batch sizes 8 and 16 changed rankings/evidence in some cases. The later path-feature optimization retained exact per-query rankings, selected evidence, and candidate scores across all variants; see [performance results and limitations](performance.md).
 
-Both methods use the same normalized query, `expected_sources`, repository index, embedding model, and top-eight evaluation window. The report records the normalized query, evaluation collection, model identifiers, batch sizes, repository branch, cache generation, and whether an index was reused.
+Earlier README figures (Hit@1 0.708, Hit@5 0.883, Hit@8 0.925, MRR@8 0.78) came from an evaluation without pinned repository commits and are not directly comparable to the controlled run. They are not used as the current baseline.
 
-## Reproduce
+## Reproduce the pinned comparison
 
-Prerequisites: Python dependencies from `server/requirements.txt`, access to Qdrant, and enough local resources to load the configured embedding and reranking models. Configure `QDRANT_URL` and, if needed, `QDRANT_API_KEY` in `server/.env` or the environment.
+Configure `QDRANT_URL` and credentials in the local environment without printing them. `QDRANT_EVAL_COLLECTION` must identify an isolated evaluation collection distinct from `QDRANT_COLLECTION`.
 
-From the repository root:
-
-```bash
-CODEBASE_RAG_REINDEX=1 \
-CODEBASE_RAG_EVAL_OUTPUT=server/evals/results/retrieval.json \
-python server/evals/run_eval.py
-```
-
-`CODEBASE_RAG_REINDEX=1` rebuilds the evaluation indexes before scoring. Use `CODEBASE_RAG_REINDEX=0` to reuse cached indexes; the runner indexes any missing repository. Set `CODEBASE_RAG_EVAL_REPOS=fastapi` to run a subset while iterating. Valid IDs are `documenso`, `fastapi`, and `django`. A subset is useful for iteration, but it is not the full 120-query benchmark. `CODEBASE_RAG_EVAL_SET` can point to a compatible JSON set, and `CODEBASE_RAG_EVAL_OUTPUT` writes the full report while JSON is also printed to stdout.
-
-The runner selects the isolated collection named by `QDRANT_EVAL_COLLECTION` (default: `code_compass_eval_qwen3_embedding_0_6b_last_token_cache_v2`) so evaluation indexing does not replace the application's collection. Keep the same evaluation-set file, repository index generation, model IDs, and indexing configuration when comparing runs. Repository sources currently follow their configured GitHub default branch; the dataset does not pin source commit hashes, so rebuilding at a later date can index changed upstream code.
-
-## Separate RAG and answer-quality evaluation
-
-Run the optional answer-quality evaluation separately when Bedrock generation is available:
+The read-only comparison uses the existing verified collection and manifest:
 
 ```bash
-CODEBASE_RAG_REINDEX=0 \
-CODEBASE_RAG_ENABLE_FAITHFULNESS=1 \
-CODEBASE_RAG_RAG_EVAL_OUTPUT=server/evals/results/rag_quality.json \
-python server/evals/run_rag_eval.py
+python server/evals/run_phase2c_retrieval_validation.py \
+  --run \
+  --corpus-manifest server/evals/fixtures/phase2c_corpus_manifest.json \
+  --output server/evals/results/phase2c_retrieval_results.json
 ```
 
-This runner reports citation presence, expected-source retrieval, a grounded-answer proxy (expected source retrieved, citations present, and at least one configured `must_include_any` keyword matched), optional model-judged faithfulness, and latency. The faithfulness judge uses the same Bedrock model family as generation, so treat it as a regression signal rather than an independent quality measure. Set `CODEBASE_RAG_ENABLE_FAITHFULNESS=0` to skip the extra judge call.
+Indexing or replacing evaluation data is a separate operation that requires explicit authorization and must target only the isolated evaluation collection:
 
-Stage-level Hit and MRR scores, candidate coverage, retrieval rank traces, and the conversation trace appear under `diagnostics_summary` and each case's `diagnostics` field. They are debugging evidence and do not contribute to the primary benchmark summary. This report has a separate output path and separate `answer_quality` summary.
+```bash
+python server/evals/run_phase2c_retrieval_validation.py \
+  --prepare-corpus \
+  --authorize-eval-collection-write \
+  --corpus-manifest server/evals/fixtures/phase2c_corpus_manifest.json
+```
 
-The answer-quality run should reuse the evaluation collection and cache generation from the retrieval run (`CODEBASE_RAG_REINDEX=0`). Its retrieval traces are useful for diagnosis but are not a second primary benchmark result. Both reports record repository branches and cache generations so the compared index can be checked.
+The runner verifies the evaluation-set hash, commit pins, expected source paths, cache generations, and collection separation. It does not call Bedrock during retrieval-only comparisons. A result containing query errors is not a valid quality comparison.
 
-The evaluation uses binary expected-source relevance rather than graded judgments and does not report statistical uncertainty.
+## Answer quality and general performance
+
+Answer-quality indicators are separate from retrieval metrics. The optional `server/evals/run_rag_eval.py` reports citation presence, expected-source retrieval, a keyword groundedness proxy, latency, and optional model-judged faithfulness. The judge shares the generation model family, so it is a regression signal rather than an independent evaluation.
+
+Use `server/evals/run_performance_benchmark.py` for warm/cold retrieval, embedding, reranking, indexing, mock generation, and in-process concurrency measurements. Cold/indexing and mixed workloads require `--allow-indexing`; real Bedrock generation additionally requires the explicit `--allow-paid-bedrock` flag. The generic runner uses configured repository URLs, so it is not a replacement for the pinned Phase 2C quality comparison. Its thread-based concurrency is not an HTTP or production load test.
+
+All reported aggregate values are computed from query-level rankings or request-level measurements; they are not hard-coded scoring outputs. Do not remove difficult or clarification-only queries to improve metrics.

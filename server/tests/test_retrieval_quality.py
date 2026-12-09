@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
-from qdrant_client import QdrantClient
+from qdrant_client import QdrantClient, models
 
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
@@ -17,16 +17,23 @@ if str(SERVER_ROOT) not in sys.path:
 from src.code_parser import CodeParser
 from src.embeddings import EmbeddingGenerator, RETRIEVAL_INSTRUCTION
 from src.hybrid_search import HybridSearchEngine, RERANK_SUFFIX
+from src.performance import capture_performance
 from src.rag_system import CodebaseRAGSystem
 from src.vector_store import QdrantVectorStore
 
 
 class _FakeReranker:
-    def __call__(self, signal):
+    def __init__(self):
+        self.logits_to_keep = []
+
+    def __call__(self, signal, logits_to_keep=0):
+        self.logits_to_keep.append(logits_to_keep)
         batch_size = signal.shape[0]
-        logits = torch.zeros((batch_size, 1, 4), dtype=torch.float32)
+        logits = torch.zeros((batch_size, 3, 4), dtype=torch.float32)
         logits[:, -1, 1] = -signal
         logits[:, -1, 2] = signal
+        if logits_to_keep:
+            logits = logits[:, -logits_to_keep:, :]
         return SimpleNamespace(logits=logits)
 
 
@@ -51,7 +58,9 @@ class RetrievalModelTests(unittest.TestCase):
 
     def test_reranker_scores_yes_probability_and_varies_by_document(self):
         engine = HybridSearchEngine.__new__(HybridSearchEngine)
+        engine.inference_client = None
         engine.rerank_batch_size = 2
+        engine.reranker_logits_mode = "full_logits"
         engine.device = "cpu"
         engine._no_token_id = 1
         engine._yes_token_id = 2
@@ -69,6 +78,192 @@ class RetrievalModelTests(unittest.TestCase):
         self.assertGreater(scores[0], scores[1])
         self.assertTrue(RERANK_SUFFIX.endswith("</think>\n\n"))
 
+    def test_benchmark_profile_records_reranker_stages_and_logits_metadata(self):
+        engine = HybridSearchEngine.__new__(HybridSearchEngine)
+        engine.inference_client = None
+        engine.rerank_batch_size = 2
+        engine.reranker_logits_mode = "full_logits"
+        engine.device = "cpu"
+        engine._no_token_id = 1
+        engine._yes_token_id = 2
+        engine.reranker = _FakeReranker()
+        engine._prepare_rerank_inputs = lambda query, docs: {
+            "signal": torch.tensor(
+                [
+                    2.0 if document.startswith("relevant/") else -2.0
+                    for document in docs
+                ]
+            )
+        }
+
+        candidates = [
+            {"file_path": "unrelated/file.py", "content": "other"},
+            {"file_path": "relevant/file.py", "content": "evidence"},
+        ]
+        with capture_performance(benchmark_mode=True) as profile:
+            ranked = engine.rerank("query", candidates)
+
+        self.assertEqual(ranked[0]["file_path"], "relevant/file.py")
+        payload = profile.as_dict()
+        expected_spans = {
+            "reranker.total_wall",
+            "reranker.prompt_formatting",
+            "reranker.model_forward_cpu_wall",
+            "reranker.final_token_extraction",
+            "reranker.yes_no_logit_extraction",
+            "reranker.logits_dtype_conversion",
+            "reranker.probability_calculation",
+            "reranker.gpu_to_cpu_score_transfer",
+            "reranker.python_score_construction",
+            "reranker.result_construction",
+            "reranker.python_sorting",
+        }
+        self.assertTrue(expected_spans.issubset(payload["durations"]))
+        self.assertEqual(payload["values"]["reranker.logits_mode"], "full_logits")
+        self.assertEqual(payload["values"]["reranker.logits_output_shape"], [2, 3, 4])
+        self.assertEqual(
+            payload["values"]["reranker.logits_output_dtype"],
+            "torch.float32",
+        )
+        self.assertEqual(payload["values"]["reranker.logits_output_bytes"], 96)
+        self.assertEqual(
+            payload["values"]["reranker.logits_output_sequence_length"],
+            [3.0],
+        )
+
+    def test_last_token_logits_passes_keep_one_and_preserves_scores(self):
+        def make_engine(mode):
+            engine = HybridSearchEngine.__new__(HybridSearchEngine)
+            engine.inference_client = None
+            engine.rerank_batch_size = 2
+            engine.reranker_logits_mode = mode
+            engine.device = "cpu"
+            engine._no_token_id = 1
+            engine._yes_token_id = 2
+            engine.reranker = _FakeReranker()
+            engine._prepare_rerank_inputs = lambda query, docs: {
+                "signal": torch.tensor([2.0, -2.0][: len(docs)])
+            }
+            return engine
+
+        documents = ["relevant", "unrelated"]
+        full_engine = make_engine("full_logits")
+        optimized_engine = make_engine("last_token_logits")
+        full_scores = full_engine._score_relevance_batch("query", documents)
+        with capture_performance(benchmark_mode=True) as profile:
+            optimized_scores = optimized_engine._score_relevance_batch(
+                "query",
+                documents,
+            )
+
+        self.assertEqual(full_engine.reranker.logits_to_keep, [0])
+        self.assertEqual(optimized_engine.reranker.logits_to_keep, [1])
+        self.assertEqual(full_scores, optimized_scores)
+        payload = profile.as_dict()
+        self.assertEqual(payload["values"]["reranker.logits_mode"], "last_token_logits")
+        self.assertEqual(
+            payload["values"]["reranker.logits_output_shape"],
+            [2, 1, 4],
+        )
+
+    def test_last_token_logits_does_not_silently_fall_back(self):
+        class BaselineOnlyModel:
+            def __call__(self, signal):
+                return _FakeReranker()(signal)
+
+        engine = HybridSearchEngine.__new__(HybridSearchEngine)
+        engine.inference_client = None
+        engine.rerank_batch_size = 2
+        engine.reranker_logits_mode = "last_token_logits"
+        engine.device = "cpu"
+        engine._no_token_id = 1
+        engine._yes_token_id = 2
+        engine.reranker = BaselineOnlyModel()
+        engine._prepare_rerank_inputs = lambda query, docs: {
+            "signal": torch.tensor([1.0] * len(docs))
+        }
+
+        with self.assertRaisesRegex(TypeError, "logits_to_keep"):
+            engine._score_relevance_batch("query", ["candidate"])
+
+    def test_reranker_batch_sizes_preserve_partial_batches_and_output_order(self):
+        class BatchRecordingReranker(_FakeReranker):
+            def __init__(self):
+                super().__init__()
+                self.batch_sizes = []
+
+            def __call__(self, signal, logits_to_keep=0):
+                self.batch_sizes.append(signal.shape[0])
+                return super().__call__(signal, logits_to_keep)
+
+        candidates = [
+            {
+                "file_path": f"src/file_{index}.py",
+                "content": f"score={index}",
+                "benchmark_index": index,
+            }
+            for index in range(7)
+        ]
+        expected_order = [item["file_path"] for item in reversed(candidates)]
+
+        for batch_size in (1, 2, 4, 8, 16, 32):
+            engine = HybridSearchEngine.__new__(HybridSearchEngine)
+            engine.inference_client = None
+            engine.rerank_batch_size = batch_size
+            engine.reranker_logits_mode = "full_logits"
+            engine.device = "cpu"
+            engine._no_token_id = 1
+            engine._yes_token_id = 2
+            engine.reranker = BatchRecordingReranker()
+            engine._prepare_rerank_inputs = lambda query, docs: {
+                "signal": torch.tensor(
+                    [
+                        float(document.rsplit("score=", 1)[1])
+                        for document in docs
+                    ]
+                )
+            }
+
+            ranked = engine.rerank("query", candidates)
+            expected_batch_sizes = [
+                min(batch_size, len(candidates) - start)
+                for start in range(0, len(candidates), batch_size)
+            ]
+
+            self.assertEqual(
+                [item["file_path"] for item in ranked],
+                expected_order,
+            )
+            self.assertEqual(
+                engine.reranker.batch_sizes,
+                expected_batch_sizes,
+            )
+            self.assertEqual(
+                engine.reranker.logits_to_keep,
+                [0] * len(expected_batch_sizes),
+            )
+
+    def test_invalid_logits_mode_fails_before_model_initialization(self):
+        with self.assertRaisesRegex(ValueError, "RERANKER_LOGITS_MODE"):
+            HybridSearchEngine(logits_mode="unknown")
+
+    def test_remote_reranker_scores_candidates_without_loading_local_model(self):
+        class FakeInferenceClient:
+            def score_relevance_batch(self, query, documents):
+                return [0.1 if "unrelated" in document else 0.9 for document in documents]
+
+        engine = HybridSearchEngine(inference_client=FakeInferenceClient())
+        ranked = engine.rerank(
+            "question",
+            [
+                {"file_path": "other.py", "content": "unrelated"},
+                {"file_path": "answer.py", "content": "evidence"},
+            ],
+        )
+
+        self.assertEqual(engine.device, "remote")
+        self.assertEqual([item["file_path"] for item in ranked], ["answer.py", "other.py"])
+
     def test_reranker_uses_fast_batch_tokenization_and_preserves_suffix(self):
         class FakeTokenizer:
             pad_token_id = 0
@@ -84,14 +279,24 @@ class RetrievalModelTests(unittest.TestCase):
                 }
 
         engine = HybridSearchEngine.__new__(HybridSearchEngine)
+        engine.inference_client = None
         engine.device = "cpu"
         engine.reranker_tokenizer = FakeTokenizer()
         engine._prefix_token_ids = [1, 2]
         engine._suffix_token_ids = [3, 4]
 
-        inputs = engine._prepare_rerank_inputs("query", ["short", "longer"])
+        with capture_performance(benchmark_mode=True) as profile:
+            inputs = engine._prepare_rerank_inputs("query", ["short", "longer"])
 
         self.assertTrue(engine.reranker_tokenizer.call_kwargs["padding"])
+        self.assertTrue(
+            {
+                "reranker.prompt_pair_formatting",
+                "reranker.tokenization_cpu_wall",
+                "reranker.padding_attention_mask_construction",
+                "reranker.cpu_to_gpu_transfer",
+            }.issubset(profile.as_dict()["durations"])
+        )
         self.assertEqual(
             inputs["input_ids"].tolist(),
             [[0, 1, 2, 11, 12, 3, 4], [1, 2, 21, 22, 23, 3, 4]],
@@ -184,6 +389,60 @@ class RetrievalPipelineTests(unittest.TestCase):
         merged = system._merge_ranked_candidates(fused, path, top_k=2)
         self.assertEqual(merged[0]["id"], "dual")
 
+    def test_path_scoring_reuses_query_features_and_preserves_scores(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        chunks = [
+            {
+                "id": str(index),
+                "file_path": f"src/auth/session_{index}.py",
+                "symbol_name": "create_session",
+                "signature": "def create_session(token):",
+                "content": "Authentication creates and validates a session token.",
+                "symbol_type": "function",
+            }
+            for index in range(8)
+        ]
+        query = "Where is the authentication session flow implemented?"
+        retrieval_query = "How does authentication establish and validate sessions?"
+
+        with (
+            patch.object(
+                system,
+                "_question_intent",
+                wraps=system._question_intent,
+            ) as question_intent,
+            patch.object(
+                system,
+                "_query_code_terms",
+                wraps=system._query_code_terms,
+            ) as query_code_terms,
+            patch.object(
+                system,
+                "_query_path_fragments",
+                wraps=system._query_path_fragments,
+            ) as query_path_fragments,
+            patch.object(
+                system,
+                "_domain_path_hints",
+                wraps=system._domain_path_hints,
+            ) as domain_path_hints,
+        ):
+            results = system._path_intent_search(
+                chunks,
+                query,
+                retrieval_query,
+                top_k=8,
+            )
+
+        self.assertEqual(
+            [(item["id"], item["path_score"]) for item in results],
+            [(str(index), 36.0) for index in range(8)],
+        )
+        question_intent.assert_called_once()
+        query_code_terms.assert_called_once()
+        query_path_fragments.assert_called_once()
+        domain_path_hints.assert_called_once()
+
     def test_unicode_before_symbol_does_not_corrupt_symbol_name(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "sample.py"
@@ -203,6 +462,34 @@ class RetrievalPipelineTests(unittest.TestCase):
 
 
 class QdrantVectorStoreTests(unittest.TestCase):
+    def test_read_only_store_skips_index_creation_and_rejects_writes(self):
+        client = QdrantClient(location=":memory:")
+        client.create_collection(
+            collection_name="readonly_code_compass",
+            vectors_config=models.VectorParams(
+                size=3,
+                distance=models.Distance.COSINE,
+            ),
+        )
+
+        store = QdrantVectorStore(
+            embedding_dim=3,
+            client=client,
+            collection_name="readonly_code_compass",
+            read_only=True,
+        )
+
+        self.assertEqual(
+            client.get_collection("readonly_code_compass").payload_schema,
+            {},
+        )
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            store.add_embeddings(np.array([[1.0, 0.0, 0.0]]), [{}])
+        with self.assertRaisesRegex(RuntimeError, "read-only"):
+            store.clear()
+        self.assertEqual(store.get_stats()["total_vectors"], 0)
+        store.close()
+
     def test_repository_cache_generation_is_replaced_only_after_activation(self):
         client = QdrantClient(location=":memory:")
         store = QdrantVectorStore(

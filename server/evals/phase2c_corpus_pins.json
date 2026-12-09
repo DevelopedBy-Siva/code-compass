@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "evaluation_set": "server/evals/sample_eval_set.json",
+  "evaluation_set_sha256": "1d01790a0fc3e6041e71dba159db6c95d24a05717954da4ab031deae97587b33",
+  "repositories": {
+    "documenso": {
+      "github_url": "https://github.com/documenso/documenso.git",
+      "commit": "17e302a100de3316c796c695c25382371cd573c2",
+      "expected_path_count": 34,
+      "paths_verified_at_commit": true
+    },
+    "fastapi": {
+      "github_url": "https://github.com/fastapi/fastapi.git",
+      "commit": "0124309edd2a59c8413716739e267c4f4e6e2d14",
+      "expected_path_count": 39,
+      "paths_verified_at_commit": true
+    },
+    "django": {
+      "github_url": "https://github.com/django/django.git",
+      "commit": "81cf005f834a2c3fecadd11797749894838f2570",
+      "expected_path_count": 47,
+      "paths_verified_at_commit": true
+    }
+  },
+  "path_verification": {
+    "method": "GitHub recursive commit trees",
+    "checked_at": "2026-12-08",
+    "missing_expected_paths": 0,
+    "tree_responses_truncated": false
+  }
+}

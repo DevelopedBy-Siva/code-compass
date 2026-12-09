@@ -2,21 +2,41 @@
 set -euo pipefail
 
 : "${AWS_REGION:?Set AWS_REGION}"
-: "${ECR_REPOSITORY:?Set ECR_REPOSITORY}"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-image_name="${IMAGE_NAME:-code-compass-backend}"
+service="${SERVICE:-legacy}"
 image_tag="${IMAGE_TAG:-$(git -C "$repo_root" rev-parse --short=12 HEAD 2>/dev/null || printf 'local')}"
 account_id="${AWS_ACCOUNT_ID:-$(aws sts get-caller-identity --query Account --output text)}"
 registry="$account_id.dkr.ecr.$AWS_REGION.amazonaws.com"
-remote_image="$registry/$ECR_REPOSITORY:$image_tag"
+
+case "$service" in
+  legacy)
+    ecr_repository="${ECR_REPOSITORY:?Set ECR_REPOSITORY}"
+    image_default="code-compass-backend"
+    ;;
+  inference)
+    ecr_repository="${ECR_INFERENCE_REPOSITORY:?Set ECR_INFERENCE_REPOSITORY}"
+    image_default="code-compass-inference"
+    ;;
+  cpu)
+    ecr_repository="${ECR_CPU_REPOSITORY:?Set ECR_CPU_REPOSITORY}"
+    image_default="code-compass-cpu"
+    ;;
+  *)
+    printf 'SERVICE must be one of: legacy, inference, cpu\n' >&2
+    exit 1
+    ;;
+esac
+
+image_name="${IMAGE_NAME:-$image_default}"
+remote_image="$registry/$ecr_repository:$image_tag"
 
 if ! aws ecr describe-repositories \
   --region "$AWS_REGION" \
-  --repository-names "$ECR_REPOSITORY" >/dev/null 2>&1; then
+  --repository-names "$ecr_repository" >/dev/null 2>&1; then
   aws ecr create-repository \
     --region "$AWS_REGION" \
-    --repository-name "$ECR_REPOSITORY" \
+    --repository-name "$ecr_repository" \
     --image-scanning-configuration scanOnPush=true >/dev/null
 fi
 

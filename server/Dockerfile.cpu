@@ -1,0 +1,37 @@
+FROM python:3.11-slim
+
+ARG APP_MODULE=server_app:app
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PORT=8080 \
+    APP_MODULE=${APP_MODULE} \
+    REPO_CACHE_DIR=/opt/codecompass/repos
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 app \
+    && useradd --uid 10001 --gid app --create-home --shell /usr/sbin/nologin app
+
+WORKDIR /app
+COPY requirements-cpu.txt /app/requirements-cpu.txt
+RUN pip install -r /app/requirements-cpu.txt
+
+COPY --chown=app:app . /app
+RUN chmod +x /app/entrypoint.sh \
+    && mkdir -p /opt/codecompass/repos \
+    && chown -R app:app /opt/codecompass
+
+USER app
+
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=4)" || exit 1
+
+ENTRYPOINT ["/app/entrypoint.sh"]

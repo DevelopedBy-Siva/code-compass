@@ -46,6 +46,7 @@ class Settings:
     bedrock_model_id: str
     cors_origins: tuple[str, ...]
     embedding_model_id: str
+    inference_mode: str
     log_level: str
     qdrant_api_key: Optional[str]
     qdrant_collection: str
@@ -54,7 +55,9 @@ class Settings:
     qdrant_url: str
     repo_cache_dir: str
     rerank_batch_size: int
+    reranker_logits_mode: str
     reranker_model_id: str
+    sagemaker_endpoint_name: Optional[str]
     session_ttl_minutes: int
     enable_profiling: bool = False
 
@@ -66,6 +69,22 @@ class Settings:
         qdrant_url = os.getenv("QDRANT_URL", "").strip()
         if require_external_services and not qdrant_url:
             raise RuntimeError("QDRANT_URL is required")
+
+        inference_mode = os.getenv("INFERENCE_MODE", "local").strip().lower()
+        if inference_mode not in {"local", "sagemaker"}:
+            raise RuntimeError("INFERENCE_MODE must be 'local' or 'sagemaker'")
+        sagemaker_endpoint_name = (
+            os.getenv("SAGEMAKER_INFERENCE_ENDPOINT_NAME", "").strip() or None
+        )
+        if (
+            require_external_services
+            and inference_mode == "sagemaker"
+            and not sagemaker_endpoint_name
+        ):
+            raise RuntimeError(
+                "SAGEMAKER_INFERENCE_ENDPOINT_NAME is required when "
+                "INFERENCE_MODE=sagemaker"
+            )
 
         api_key = os.getenv("QDRANT_API_KEY", "").strip() or None
         secret_arn = os.getenv("QDRANT_API_KEY_SECRET_ARN", "").strip()
@@ -90,6 +109,7 @@ class Settings:
             embedding_model_id=os.getenv(
                 "EMBEDDING_MODEL_ID", "Qwen/Qwen3-Embedding-0.6B"
             ).strip(),
+            inference_mode=inference_mode,
             enable_profiling=os.getenv("ENABLE_PROFILING", "false").strip().lower()
             in {"1", "true", "yes", "on"},
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -103,9 +123,13 @@ class Settings:
             qdrant_url=qdrant_url,
             repo_cache_dir=os.getenv("REPO_CACHE_DIR", "/opt/ml/codecompass/repos"),
             rerank_batch_size=_positive_int("RAG_RERANK_BATCH_SIZE", 4),
+            reranker_logits_mode=os.getenv(
+                "RERANKER_LOGITS_MODE", "full_logits"
+            ).strip(),
             reranker_model_id=os.getenv(
                 "RERANKER_MODEL_ID", "Qwen/Qwen3-Reranker-0.6B"
             ).strip(),
+            sagemaker_endpoint_name=sagemaker_endpoint_name,
             session_ttl_minutes=_positive_int("SESSION_TTL_MINUTES", 120),
         )
 

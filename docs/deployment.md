@@ -1,22 +1,6 @@
 # Deployment & Operations Guide
 
-This document covers evaluation, API usage, runtime configuration, the SageMaker serving contract, AWS resources and IAM, deployment workflows, and operational constraints.
-
-## Retrieval Pipeline
-
-The backend shallow-clones public repositories, excludes generated and dependency directories, and chunks supported files around functions, classes, methods, declarations, and containers. Large classes and source files also receive overview chunks, while plain-text and unsupported-language files use bounded fallback chunking. Clones are deleted after indexing.
-
-Qdrant is both the vector store and persistent repository cache. A canonical repository-and-branch key lets a new session reuse an index. Re-indexing uploads a hidden generation, activates it only after every vector is stored, then removes the previous generation. A failed rebuild leaves the working cache intact.
-
-Each question uses Qwen3 semantic retrieval, BM25, path and intent signals, and Reciprocal Rank Fusion. Candidates are deduplicated, reranked with Qwen3-Reranker-0.6B, and selected using relevance, source quality, and diversity signals.
-
-## Conversation Layer
-
-Before retrieval, the conversation layer routes social messages, rewrites contextual follow-ups into standalone repository questions, and asks for clarification when a reference has no reliable antecedent. Debug responses can include a `conversation_trace` with the original query, standalone rewrite, retrieval query, and final Bedrock prompt. The answer prompt requires concrete files and symbols, evidence/inference separation, inline citations, and an explicit acknowledgement when evidence is insufficient. Citation numbers are validated before the response is returned.
-
-## Evaluation
-
-The retrieval benchmark compares vector-only search with hybrid retrieval and reranking over 120 questions. See the [evaluation guide](evaluation.md) for metric definitions, verified results, reproducibility details, and commands.
+This document covers API usage, runtime configuration, the SageMaker serving contract, AWS resources and IAM, deployment workflows, and operational constraints. See [architecture](architecture.md) for indexing/query flows and [evaluation](evaluation.md) for corpus pins, quality metrics, and reproduction commands.
 
 ## API
 
@@ -68,11 +52,13 @@ curl -X POST http://localhost:8000/api/query \
 | `ENABLE_PROFILING` | `false` | Retain detailed timing data in process without emitting it to CloudWatch |
 | `PORT` | `8080` | Direct container/listener port |
 | `BEDROCK_MODEL_ID` | `qwen.qwen3-coder-next` | Bedrock model or inference profile |
+| `INFERENCE_MODE` | `local` | `local` for development/evaluation; `sagemaker` for CPU-to-GPU inference |
+| `SAGEMAKER_INFERENCE_ENDPOINT_NAME` | none | Private embedding/reranking endpoint used when `INFERENCE_MODE=sagemaker` |
 | `QDRANT_URL` | required | Qdrant REST endpoint |
 | `QDRANT_API_KEY` | none | Cloud key; omit only for an unsecured local instance |
 | `QDRANT_API_KEY_SECRET_ARN` | none | Preferred AWS key source when direct key is absent |
 | `QDRANT_COLLECTION` | versioned default | Application collection override |
-| `QDRANT_EVAL_COLLECTION` | versioned eval default | Isolated evaluation collection |
+| `QDRANT_EVAL_COLLECTION` | `code_compass_eval_qwen3_embedding_0_6b_last_token_cache_v2` | Isolated evaluation collection; must differ from production |
 | `QDRANT_UPSERT_BATCH_SIZE` | `64` | Indexing batch size |
 | `QDRANT_TIMEOUT_SECONDS` | `60` | Client request timeout |
 | `CORS_ORIGINS` | `http://localhost:3000` | Comma-separated allowed origins |
@@ -81,12 +67,15 @@ curl -X POST http://localhost:8000/api/query \
 | `EMBEDDING_MODEL_ID` | `Qwen/Qwen3-Embedding-0.6B` | Local embedding model |
 | `QWEN_EMBEDDING_BATCH_SIZE` | `8` | Embedding batch size |
 | `RERANKER_MODEL_ID` | `Qwen/Qwen3-Reranker-0.6B` | Local reranking model |
+| `RERANKER_LOGITS_MODE` | `full_logits` | Baseline reranker path; `last_token_logits` remains experimental |
 | `RAG_RERANK_BATCH_SIZE` | `4` | Reranker batch size |
+| `GPU_MAX_CONCURRENT_REQUESTS` | `1` | Inference endpoint concurrency cap; keep at one until target-GPU load validation |
+| `REQUIRE_CUDA` | deployment `1`, local `0` | Require CUDA at startup |
 | `RAG_FINAL_SOURCE_LIMIT` | request `top_k` | Maximum sources sent to generation |
 | `RAG_SEARCH_MULTIPLIER` | `4` | Candidate depth for shallow questions |
 | `RAG_DEEP_SEARCH_MULTIPLIER` | `8` | Candidate depth for implementation questions |
 
-## SageMaker serving architecture
+## Current legacy deployment path
 
 ```text
 Browser
@@ -111,6 +100,34 @@ SageMaker endpoints are AWS APIs, not public general-purpose web servers. `ui/ap
 
 The container listens on `0.0.0.0:8080`, responds to `/ping`, accepts `/invocations`, handles SageMaker's `serve` argument, and exits cleanly on `SIGTERM`. It reports healthy only after both local models and Qdrant are ready.
 
+## Split CPU/GPU runtime
+
+The application code supports a CPU orchestration image and a separate model-only SageMaker image:
+
+```text
+Browser -> Vercel adapter (SigV4) -> API Gateway (AWS_IAM)
+       -> private VPC Link / load balancer -> ECS Fargate CPU API
+       -> SageMaker Runtime InvokeEndpoint -> single-GPU inference service
+       -> Qdrant + Bedrock
+```
+
+`ui/api/proxy.js` uses `CODE_COMPASS_API_URL` for the SigV4-signed API Gateway path. Without it, the adapter continues using the existing direct SageMaker invocation as a rollback path. The ECS task role must be allowed to invoke only the dedicated SageMaker inference endpoint; the Vercel role needs `execute-api:Invoke` on the API Gateway route. Keep the CPU service private behind API Gateway and a private load-balancer integration.
+
+Build the images separately with `SERVICE=cpu ./scripts/build.sh` and `SERVICE=inference ./scripts/build.sh`. The default `SERVICE=legacy` preserves the old full application image. The CPU image installs `requirements-cpu.txt` and does not include PyTorch or Transformers; the GPU image uses `inference_app:app`, exposes `/ping` and `/invocations`, and accepts only metadata, embedding, and reranking actions. The inference service defaults to one active request and rejects concurrent overflow with HTTP 503.
+
+The inference endpoint can be created or updated independently, preserving the legacy endpoint:
+
+```bash
+SERVICE=inference ./scripts/build.sh
+SERVICE=inference ./scripts/push.sh
+SERVICE=inference ./scripts/deploy.sh
+./scripts/test-inference-endpoint.sh
+```
+
+Set `ECR_INFERENCE_REPOSITORY`, `SAGEMAKER_INFERENCE_ENDPOINT_NAME`, `SAGEMAKER_EXECUTION_ROLE_ARN`, and `SAGEMAKER_INSTANCE_TYPE` as needed. The inference deploy path enforces exactly one GPU instance and defaults to `REQUIRE_CUDA=1`; do not promote it until the target GPU has passed memory, latency, quality, concurrency, and smoke validation. `SERVICE=cpu` can build and push the orchestration image, but ECS service and API Gateway infrastructure deployment is not yet automated.
+
+The split image and API contract have local tests, but deployment automation and the ECS/API Gateway infrastructure are not yet provisioned. No cloud resources have been changed, and production traffic should remain on the existing endpoint until IAM, network ingress, target-GPU memory/latency, smoke tests, and rollback are validated.
+
 ## Required AWS resources
 
 - An ECR repository; `scripts/push.sh` creates it with scan-on-push if missing.
@@ -122,12 +139,14 @@ The container listens on `0.0.0.0:8080`, responds to `/ping`, accepts `/invocati
 
 ### SageMaker execution role
 
-The runtime role needs:
+For the legacy monolithic endpoint, the runtime role needs:
 
 - ECR pull: `ecr:GetAuthorizationToken`, `ecr:BatchCheckLayerAvailability`, `ecr:GetDownloadUrlForLayer`, and `ecr:BatchGetImage`;
 - logging: `logs:CreateLogGroup`, `logs:CreateLogStream`, `logs:PutLogEvents`, `logs:DescribeLogStreams`, and `cloudwatch:PutMetricData`;
 - generation: `bedrock:InvokeModel` on the chosen model or inference-profile ARN;
 - optional secret loading: `secretsmanager:GetSecretValue` on the Qdrant secret ARN.
+
+For the split inference endpoint, the SageMaker role needs only ECR image pull and CloudWatch logging permissions. The CPU ECS task role needs `sagemaker:InvokeEndpoint` scoped to the dedicated inference endpoint, `bedrock:InvokeModel` for the configured model, and optional `secretsmanager:GetSecretValue` for the Qdrant key.
 
 ### GitHub deployment role
 
@@ -137,7 +156,7 @@ Restrict the GitHub OIDC `sub` claim to this repository, `main`, and the protect
 
 ### Vercel runtime role
 
-The role needs only `sagemaker:InvokeEndpoint` on this endpoint. Restrict its OIDC trust policy to the production Vercel project and environment.
+For the legacy path, the role needs `sagemaker:InvokeEndpoint` on the current monolithic endpoint. For the split path, it instead needs `execute-api:Invoke` scoped to the API Gateway route; the ECS task role, not Vercel, invokes SageMaker. Restrict the OIDC trust policy to the production Vercel project and environment.
 
 ## Deploy from a workstation
 
@@ -167,7 +186,7 @@ Old models and endpoint configurations are retained for rollback; delete unused 
 
 ## GitHub Actions CI/CD
 
-`.github/workflows/deploy-sagemaker.yml` runs unit and container-parity validation on every push and pull request. Main-branch pushes and manual runs also push the verified image and deploy it to SageMaker. Deployment jobs request `id-token: write` and use GitHub OIDC; no AWS access keys are stored.
+`.github/workflows/deploy-sagemaker.yml` runs backend tests, the frontend build, API-adapter syntax checks, and container-parity validation on every push and pull request. Production deployment is manual: dispatch the workflow from `main`, set `deploy` to `true`, and pass the protected `production` environment. The ECR push, SageMaker update, and smoke test run only after CI/parity succeed. Deployment jobs request `id-token: write` and use GitHub OIDC; no AWS access keys are stored.
 
 Create a protected GitHub environment named `production` with these secrets:
 
@@ -180,7 +199,8 @@ Create a protected GitHub environment named `production` with these secrets:
 | `SAGEMAKER_EXECUTION_ROLE_ARN` | Runtime role passed to SageMaker |
 | `SAGEMAKER_INSTANCE_TYPE` | Normally `ml.g5.xlarge` |
 | `QDRANT_URL` | Qdrant Cloud HTTPS endpoint |
-| `QDRANT_API_KEY` | Qdrant key used by the workflow |
+| `QDRANT_API_KEY` | Optional direct Qdrant key; use only when not using Secrets Manager |
+| `QDRANT_API_KEY_SECRET_ARN` | Preferred Secrets Manager ARN for the Qdrant key |
 | `CORS_ORIGINS` | Production Vercel origin |
 | `BEDROCK_MODEL_ID` | Bedrock model or inference profile |
 
@@ -188,7 +208,7 @@ All values use GitHub's `secrets` context. Environment protection and required r
 
 The direct Qdrant key is convenient for a personal deployment, but places it in the SageMaker model's container environment. AWS advises against sensitive values in `CreateModel` environment fields. For shared or long-lived deployments, set `QDRANT_API_KEY_SECRET_ARN`; the container retrieves it on startup and the execution role must allow `secretsmanager:GetSecretValue` on that ARN.
 
-For Vercel, set `AWS_ROLE_ARN`, `SAGEMAKER_AWS_REGION`, and `SAGEMAKER_ENDPOINT_NAME`. Enable OIDC and configure the trust policy. Leave `REACT_APP_API_URL` unset in production so the UI uses the same-origin adapter; set it to `http://localhost:8000` locally.
+For the legacy Vercel path, set `AWS_ROLE_ARN`, `SAGEMAKER_AWS_REGION`, and `SAGEMAKER_ENDPOINT_NAME`. For the split path, set `CODE_COMPASS_API_URL` to the HTTPS API Gateway `/invocations` URL, configure the same Vercel OIDC role for `execute-api:Invoke`, and set the ECS task role for SageMaker endpoint invocation. Enable OIDC and scope the trust policy to the production Vercel project. Leave `REACT_APP_API_URL` unset in production so the UI uses the same-origin adapter; set it to `http://localhost:8000` locally.
 
 ## Known Operational Constraints
 
@@ -197,6 +217,7 @@ For Vercel, set `AWS_ROLE_ARN`, `SAGEMAKER_AWS_REGION`, and `SAGEMAKER_ENDPOINT_
 - Indexing runs as an in-process background task and is interrupted by deployment or instance failure.
 - Real-time invocations have a 60-second response window.
 - Session IDs scope data but are not user authentication.
+- FastAPI does not authenticate session IDs. The split path depends on API Gateway IAM and private networking; do not expose the Fargate service directly.
 - GitHub cloning, Qdrant, and Bedrock require network egress.
 - Large repositories take time to parse and embed.
 - Both local models benefit substantially from CUDA acceleration.

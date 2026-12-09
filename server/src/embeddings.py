@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer
 
 from src.app_logging import get_logger, profiling_enabled
+from src.performance import profile_increment, profile_observe, profile_span
 
 
 startup_logger = get_logger("startup")
@@ -102,6 +103,7 @@ class EmbeddingGenerator:
                 progress_callback(completed, total)
 
         total_seconds = sum(item["total_seconds"] for item in batch_profiles)
+        total_input_tokens = sum(item["input_tokens"] for item in batch_profiles)
         throughputs = [item["chunks_per_second"] for item in batch_profiles]
         latencies = [item["total_seconds"] for item in batch_profiles]
         worst_index = max(range(len(latencies)), key=latencies.__getitem__)
@@ -133,9 +135,13 @@ class EmbeddingGenerator:
             "batch_size": effective_batch_size,
             "batches": len(batch_profiles),
             "chunks": total,
+            "input_tokens": total_input_tokens,
             "total_seconds": total_seconds,
             "average_batch_seconds": statistics.mean(latencies),
             "average_chunks_per_second": total / total_seconds if total_seconds else 0.0,
+            "input_tokens_per_second": (
+                total_input_tokens / total_seconds if total_seconds else 0.0
+            ),
             "median_chunks_per_second": statistics.median(throughputs),
             "worst_batch": batch_profiles[worst_index],
             "best_batch": batch_profiles[best_index],
@@ -153,14 +159,18 @@ class EmbeddingGenerator:
     def _encode_with_profile(self, texts: List[str]) -> tuple[np.ndarray, dict]:
         total_started_at = time.perf_counter()
         tokenize_started_at = time.perf_counter()
-        inputs = self.tokenizer(
-            texts,
-            padding=True,
-            truncation=True,
-            max_length=8192,
-            return_tensors="pt",
-        )
+        with profile_span("embedding.tokenization"):
+            inputs = self.tokenizer(
+                texts,
+                padding=True,
+                truncation=True,
+                max_length=8192,
+                return_tensors="pt",
+            )
         tokenize_seconds = time.perf_counter() - tokenize_started_at
+        input_tokens = int(inputs["attention_mask"].sum().item())
+        profile_increment("embedding.input_text_count", len(texts))
+        profile_increment("embedding.input_tokens", input_tokens)
 
         transfer_started_at = time.perf_counter()
         inputs = inputs.to(self.device)
@@ -170,13 +180,14 @@ class EmbeddingGenerator:
         transfer_seconds = time.perf_counter() - transfer_started_at
 
         inference_started_at = time.perf_counter()
-        with torch.inference_mode():
-            outputs = self.model(**inputs)
-            embeddings = self._last_token_pool(
-                outputs.last_hidden_state,
-                inputs["attention_mask"],
-            ).float()
-            embeddings = F.normalize(embeddings, p=2, dim=1)
+        with profile_span("embedding.inference"):
+            with torch.inference_mode():
+                outputs = self.model(**inputs)
+                embeddings = self._last_token_pool(
+                    outputs.last_hidden_state,
+                    inputs["attention_mask"],
+                ).float()
+                embeddings = F.normalize(embeddings, p=2, dim=1)
         if self.device == "cuda":
             torch.cuda.synchronize()
         inference_seconds = time.perf_counter() - inference_started_at
@@ -193,7 +204,14 @@ class EmbeddingGenerator:
             "postprocess_seconds": postprocess_seconds,
             "total_seconds": total_seconds,
             "chunks_per_second": len(texts) / total_seconds if total_seconds else 0.0,
+            "input_tokens": input_tokens,
+            "input_tokens_per_second": (
+                input_tokens / inference_seconds if inference_seconds else 0.0
+            ),
         }
+        profile_observe("embedding.device", self.device)
+        profile_observe("embedding.batch_size", len(texts))
+        profile_observe("embedding.input_tokens", input_tokens)
         if self.enable_profiling:
             profile.update(self._gpu_stats())
         return embeddings, profile

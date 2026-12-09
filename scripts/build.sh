@@ -2,17 +2,51 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-image_name="${IMAGE_NAME:-code-compass-backend}"
+service="${SERVICE:-legacy}"
 image_tag="${IMAGE_TAG:-$(git -C "$repo_root" rev-parse --short=12 HEAD 2>/dev/null || printf 'local')}"
 docker_platform="${DOCKER_PLATFORM:-linux/amd64}"
-preload_models="${PRELOAD_MODELS:-1}"
+
+case "$service" in
+  legacy)
+    dockerfile="Dockerfile"
+    image_default="code-compass-backend"
+    app_module="server_app:app"
+    ;;
+  inference)
+    dockerfile="Dockerfile"
+    image_default="code-compass-inference"
+    app_module="inference_app:app"
+    ;;
+  cpu)
+    dockerfile="Dockerfile.cpu"
+    image_default="code-compass-cpu"
+    app_module="server_app:app"
+    ;;
+  *)
+    printf 'SERVICE must be one of: legacy, inference, cpu\n' >&2
+    exit 1
+    ;;
+esac
+
+image_name="${IMAGE_NAME:-$image_default}"
+build_args=(
+  --platform "$docker_platform"
+  --build-arg "APP_MODULE=$app_module"
+)
+
+if [[ "$service" != "cpu" ]]; then
+  build_args+=(
+    --build-arg "PRELOAD_MODELS=${PRELOAD_MODELS:-1}"
+    --build-arg "EMBEDDING_MODEL_ID=${EMBEDDING_MODEL_ID:-Qwen/Qwen3-Embedding-0.6B}"
+    --build-arg "RERANKER_MODEL_ID=${RERANKER_MODEL_ID:-Qwen/Qwen3-Reranker-0.6B}"
+  )
+fi
 
 docker build \
-  --platform "$docker_platform" \
-  --build-arg "PRELOAD_MODELS=$preload_models" \
-  --build-arg "EMBEDDING_MODEL_ID=${EMBEDDING_MODEL_ID:-Qwen/Qwen3-Embedding-0.6B}" \
-  --build-arg "RERANKER_MODEL_ID=${RERANKER_MODEL_ID:-Qwen/Qwen3-Reranker-0.6B}" \
+  "${build_args[@]}" \
+  --file "$repo_root/server/$dockerfile" \
   --tag "$image_name:$image_tag" \
   "$repo_root/server"
 
-printf 'Built %s:%s for %s\n' "$image_name" "$image_tag" "$docker_platform"
+printf 'Built %s:%s (%s) for %s\n' \
+  "$image_name" "$image_tag" "$service" "$docker_platform"

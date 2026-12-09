@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, HttpUrl, ValidationError
 from src import __version__
 from src.app_logging import RequestIdMiddleware, configure_logging, fields, get_logger
 from src.config import Settings
+from src.performance import capture_performance, profile_duration_ms, profile_span
 from src.rag_system import CodebaseRAGSystem
 
 load_dotenv(Path(__file__).with_name(".env"))
@@ -83,6 +84,45 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @application.middleware("http")
+    async def measure_query_request(request: Request, call_next):
+        if request.url.path not in {"/api/query", "/api/repos/index"}:
+            return await call_next(request)
+
+        enabled = any(
+            os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+            for name in (
+                "ENABLE_PROFILING",
+                "PERFORMANCE_BENCHMARK_MODE",
+            )
+        )
+        benchmark_mode = (
+            os.getenv("PERFORMANCE_BENCHMARK_MODE", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        started_at = time.perf_counter()
+        with capture_performance(
+            enabled=enabled,
+            benchmark_mode=benchmark_mode,
+        ) as profile:
+            try:
+                return await call_next(request)
+            finally:
+                profile_duration_ms(
+                    "api.request.total",
+                    (time.perf_counter() - started_at) * 1000,
+                )
+                if enabled:
+                    query_logger.info(
+                        "%s",
+                        fields(
+                            operation="request_performance",
+                            path=request.url.path,
+                            metrics=json.dumps(profile.as_dict(), sort_keys=True),
+                        ),
+                    )
+
     return application
 
 
@@ -184,13 +224,14 @@ async def query_repository(
     question = body.question.strip()
     query_logger.info("question=%s", json.dumps(question, ensure_ascii=False))
     try:
-        response = rag_system.answer_question(
-            repo_id=body.repo_id,
-            session_key=session_id,
-            question=question,
-            top_k=body.top_k,
-            history=body.history,
-        )
+        with profile_span("api.query_handler"):
+            response = rag_system.answer_question(
+                repo_id=body.repo_id,
+                session_key=session_id,
+                question=question,
+                top_k=body.top_k,
+                history=body.history,
+            )
         query_logger.info(
             "%s",
             fields(

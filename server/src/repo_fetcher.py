@@ -133,38 +133,92 @@ class RepoFetcher:
         if target_dir.exists():
             shutil.rmtree(target_dir)
 
-        clone_cmd = [
-            "git",
-            "clone",
-            "--depth",
-            "1",
-            "--branch",
-            info["branch"],
-            github_url,
-            str(target_dir),
-        ]
+        if re.fullmatch(r"[0-9a-f]{40}", info["branch"], flags=re.IGNORECASE):
+            target_dir.mkdir(parents=True)
+            commands = (
+                ["git", "-C", str(target_dir), "init"],
+                [
+                    "git",
+                    "-C",
+                    str(target_dir),
+                    "remote",
+                    "add",
+                    "origin",
+                    info["repo_url"],
+                ],
+                [
+                    "git",
+                    "-C",
+                    str(target_dir),
+                    "fetch",
+                    "--depth",
+                    "1",
+                    "origin",
+                    info["branch"],
+                ],
+                [
+                    "git",
+                    "-C",
+                    str(target_dir),
+                    "checkout",
+                    "--detach",
+                    "FETCH_HEAD",
+                ],
+            )
+            for command in commands:
+                result = subprocess.run(command, capture_output=True, text=True)
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        result.stderr.strip() or "Failed to fetch pinned commit"
+                    )
+        else:
+            clone_cmd = [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                info["branch"],
+                info["repo_url"],
+                str(target_dir),
+            ]
 
-        clone_cmd[6] = info["repo_url"]
-
-        result = subprocess.run(clone_cmd, capture_output=True, text=True)
-        if result.returncode != 0 and info["branch"] != "main":
-            info["branch"] = "main"
-            clone_cmd[5] = "main"
             result = subprocess.run(clone_cmd, capture_output=True, text=True)
-
-        if result.returncode != 0:
-            default_branch = self._resolve_default_branch(info["repo_url"])
-            if default_branch and default_branch != info["branch"]:
-                info["branch"] = default_branch
-                clone_cmd[5] = default_branch
+            if result.returncode != 0 and info["branch"] != "main":
+                info["branch"] = "main"
+                clone_cmd[5] = "main"
                 result = subprocess.run(clone_cmd, capture_output=True, text=True)
 
-        if result.returncode != 0:
-            raise RuntimeError(result.stderr.strip() or "Failed to clone repository")
+            if result.returncode != 0:
+                default_branch = self._resolve_default_branch(info["repo_url"])
+                if default_branch and default_branch != info["branch"]:
+                    info["branch"] = default_branch
+                    clone_cmd[5] = default_branch
+                    result = subprocess.run(clone_cmd, capture_output=True, text=True)
 
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.strip() or "Failed to clone repository")
+
+        revision_result = subprocess.run(
+            ["git", "-C", str(target_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+        )
+        source_revision = (
+            revision_result.stdout.strip()
+            if revision_result.returncode == 0
+            else None
+        )
+        if (
+            re.fullmatch(r"[0-9a-f]{40}", info["branch"], flags=re.IGNORECASE)
+            and source_revision
+            and source_revision.lower() != info["branch"].lower()
+        ):
+            raise RuntimeError("Checked out revision does not match pinned commit")
         return {
             **info,
             "local_path": str(target_dir),
+            "source_revision": source_revision,
         }
 
     def _resolve_default_branch(self, github_url: str) -> str | None:

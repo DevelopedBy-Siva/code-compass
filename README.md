@@ -17,18 +17,18 @@ Code Compass indexes public repositories, retrieves and reranks relevant code, a
   </tr>
 </table>
 
-## Retrieval evaluation
+## Pinned retrieval evaluation
 
-The verified 120-query benchmark compares dense vector retrieval with hybrid retrieval and reranking across FastAPI, Django, and Documenso (40 queries per repository). Both methods use the same indexed repository data, queries, ground truth, and cutoff.
+The controlled 120-query evaluation uses 40 questions each for Documenso, FastAPI, and Django, with immutable repository commits and a pinned dataset hash. The current baseline is the production-default `full_logits` reranker at batch size 4. The `last_token_logits` batch-4 candidate matched its retrieval metrics and selected evidence, but remains unpromoted pending target-GPU validation and numerical-parity review.
 
-| Metric | Vector-only | Hybrid + reranking |
+| Metric | Baseline | Candidate |
 |---|---:|---:|
-| Hit@1 | 52.5% | **70.8%** |
-| Hit@5 | 78.3% | **88.3%** |
-| Hit@8 | 85.8% | **92.5%** |
-| MRR@8 | 0.63 | **0.78** |
+| Hit@1 | 60.8% | 60.8% |
+| Hit@5 | 82.5% | 82.5% |
+| Hit@8 | 89.2% | 89.2% |
+| MRR@8 | 0.7024 | 0.7024 |
 
-Hit@K measures whether a relevant file appears in the first K results. MRR@8 is the mean reciprocal rank of the first relevant result within the first eight. Relevance is defined by the evaluation set’s expected file paths and directories. The benchmark implementation calculates these metrics from retrieval rankings; it does not encode the table values. Answer-quality scores and stage-level retrieval diagnostics use a separate report and do not affect these headline metrics. See [evaluation methodology and reproduction](docs/evaluation.md).
+Hit@K measures whether a relevant file appears in the first K results. MRR@8 is the mean reciprocal rank of the first relevant result within the first eight. These are retrieval results, not answer-quality or production load scores. Reusing path features reduced production-default retrieval P50 from 12.11 s to 2.08 s and P95 from 28.15 s to 4.65 s, with identical query rankings, selected evidence, and candidate scores across the pinned corpus. The optimized run used an A100; production GPU validation remains outstanding. See the [evaluation methodology](docs/evaluation.md) and [performance findings and limitations](docs/performance.md).
 
 ## How it works
 
@@ -45,30 +45,23 @@ Developer question
     │
     ▼
 React app on Vercel
-    │  OIDC-authenticated InvokeEndpoint
+    │  Vercel OIDC + SigV4
     ▼
-SageMaker endpoint ──► FastAPI service
-                            │
-                            ├──► Qdrant semantic search
-                            ├──► BM25 + path and intent signals
-                            ▼
-                      Fusion + reranking
-                            │
-                            ▼
-                    Evidence selection
-                            │
-                            ▼
-                 Amazon Bedrock generation
-                            │
-                            ▼
-             Answer with validated citations
+API Gateway (AWS_IAM) ──► ECS Fargate / CPU FastAPI
+                              │
+                              ├──► Qdrant semantic + lexical search
+                              ├──► BM25 + path and intent signals
+                              ├──► SageMaker GPU inference endpoint
+                              │      └── embeddings + reranking
+                              └──► Amazon Bedrock generation
+                                     └── answer with source citations
 ```
 
-The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. The generation step receives selected evidence and returns validated citations. Qdrant keeps branch-aware repository indexes available across sessions.
+The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. The generation step receives selected evidence and returns citations linked to retrieved sources. Qdrant keeps repository indexes available across sessions.
 
-Index rebuilds are written as a new Qdrant generation and activated after indexing completes, preserving the previous working cache if a rebuild fails. Session metadata and the BM25 index stay in process memory, so the reference service uses one backend worker. The embedding and reranking models run locally on the SageMaker GPU endpoint; Bedrock handles answer generation.
+The application supports a split runtime: set `INFERENCE_MODE=sagemaker` on the CPU app to call a dedicated embedding/reranking endpoint. `SERVICE=cpu` and `SERVICE=inference` build separate images; the default `SERVICE=legacy` retains the previous monolithic image for rollback. The Vercel adapter supports SigV4-authenticated API Gateway requests through `CODE_COMPASS_API_URL`, while leaving the existing direct SageMaker route available until migration.
 
-Vercel serves the React app and a same-origin API adapter; GitHub Actions validates the container and deploys through OIDC. The deployment guide covers [architecture, CI/CD, AWS setup, and operations](docs/deployment.md).
+The split runtime and proxy path are implemented and tested locally, but the ECS/API Gateway resources have not been provisioned and no production migration or target-GPU validation has run. The existing SageMaker monolith remains the production rollback path. GitHub Actions production deployment is still explicit and manual. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
 
 ### Deployment evidence
 
@@ -109,13 +102,16 @@ Open `http://localhost:3000`. Local UI configuration points to the backend at `h
 ## Limitations
 
 - Only public GitHub repositories are supported.
-- Session metadata and BM25 state are process-local; the reference service uses one backend worker.
-- Indexing is on demand, and large repositories take longer to parse and embed.
+- Session metadata, progress, and BM25 state are process-local; the reference service uses one backend worker.
+- Indexing is on demand through an in-process background task; large repositories take longer to parse and embed.
+- Session IDs scope requests but do not authenticate users. IAM authentication is enforced only when the API Gateway path is provisioned and enabled; Redis caching and incremental indexing remain unimplemented.
 - The system does not construct a call graph or dependency graph.
 
 ## Project documentation
 
 - [Evaluation methodology and commands](docs/evaluation.md)
+- [Architecture and design decisions](docs/architecture.md)
+- [Measured performance and trade-offs](docs/performance.md)
 - [Deployment and operations guide](docs/deployment.md)
 - [Backend configuration example](server/.env.example)
 - [Frontend configuration example](ui/.env.example)

@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,19 +19,96 @@ from src.repo_fetcher import RepoFetcher
 
 
 class DeploymentContractTests(unittest.TestCase):
+    def test_ci_runs_tests_and_production_deployment_is_explicit(self):
+        workflow = (REPOSITORY_ROOT / ".github/workflows/deploy-sagemaker.yml").read_text(
+            encoding="utf-8"
+        )
+
+        self.assertNotIn('BUILD_ONLY: "true"', workflow)
+        self.assertIn("  pull_request:", workflow)
+        self.assertIn("  unit-tests:", workflow)
+        self.assertIn("  frontend-build:", workflow)
+        self.assertIn("    needs: [unit-tests, frontend-build]", workflow)
+        self.assertIn("        type: boolean", workflow)
+        self.assertIn(
+            "github.event_name == 'workflow_dispatch' && inputs.deploy && "
+            "github.ref == 'refs/heads/main'",
+            workflow,
+        )
+        self.assertIn(
+            "QDRANT_API_KEY_SECRET_ARN: ${{ secrets.QDRANT_API_KEY_SECRET_ARN }}",
+            workflow,
+        )
+
     def test_cuda_requirement_is_scoped_to_sagemaker_deployment(self):
         dockerfile = (SERVER_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        cpu_dockerfile = (SERVER_ROOT / "Dockerfile.cpu").read_text(encoding="utf-8")
+        cpu_requirements = (SERVER_ROOT / "requirements-cpu.txt").read_text(
+            encoding="utf-8"
+        )
         local_test = (REPOSITORY_ROOT / "scripts/test-local-sagemaker.sh").read_text(
             encoding="utf-8"
         )
         deploy_script = (REPOSITORY_ROOT / "scripts/deploy.sh").read_text(
             encoding="utf-8"
         )
-
         self.assertNotIn("REQUIRE_CUDA=1", dockerfile)
         self.assertIn('REQUIRE_CUDA="${REQUIRE_CUDA:-0}"', local_test)
         self.assertIn('require_cuda "${REQUIRE_CUDA:-1}"', deploy_script)
         self.assertIn("REQUIRE_CUDA:$require_cuda", deploy_script)
+        self.assertIn("requirements-cpu.txt", cpu_dockerfile)
+        self.assertNotIn("torch==", cpu_requirements)
+        self.assertNotIn("transformers==", cpu_requirements)
+
+    def test_cpu_and_inference_service_entrypoints_are_available(self):
+        cpu_dockerfile = (SERVER_ROOT / "Dockerfile.cpu").read_text(encoding="utf-8")
+        gpu_dockerfile = (SERVER_ROOT / "Dockerfile").read_text(encoding="utf-8")
+        build_script = (REPOSITORY_ROOT / "scripts/build.sh").read_text(
+            encoding="utf-8"
+        )
+        push_script = (REPOSITORY_ROOT / "scripts/push.sh").read_text(
+            encoding="utf-8"
+        )
+        deploy_script = (REPOSITORY_ROOT / "scripts/deploy.sh").read_text(
+            encoding="utf-8"
+        )
+        inference_smoke = (
+            REPOSITORY_ROOT / "scripts/test-inference-endpoint.sh"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("APP_MODULE=server_app:app", cpu_dockerfile)
+        self.assertIn("ARG APP_MODULE=server_app:app", gpu_dockerfile)
+        self.assertIn("inference_app:app", build_script)
+        self.assertIn("SERVICE must be one of: legacy, inference, cpu", build_script)
+        self.assertIn("ECR_INFERENCE_REPOSITORY", push_script)
+        self.assertIn("SAGEMAKER_INFERENCE_ENDPOINT_NAME", deploy_script)
+        self.assertIn("must use exactly one GPU instance", deploy_script)
+        self.assertIn('"action":"metadata"', inference_smoke)
+        self.assertIn('action:"embed_text"', inference_smoke)
+        self.assertIn('action:"score_relevance_batch"', inference_smoke)
+
+    def test_cpu_app_import_does_not_load_gpu_libraries(self):
+        script = """
+import builtins
+original_import = builtins.__import__
+def guarded_import(name, *args, **kwargs):
+    if name.split(".", 1)[0] in {"torch", "transformers"}:
+        raise AssertionError(f"GPU library imported by CPU app: {name}")
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = guarded_import
+import server_app
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=SERVER_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_production_image_excludes_evaluation_suite(self):
+        dockerignore = (SERVER_ROOT / ".dockerignore").read_text(encoding="utf-8")
+        self.assertIn("evals/", dockerignore)
 
     def test_sagemaker_routes_are_registered(self):
         routes = {(route.path, method) for route in app.routes for method in route.methods}
@@ -62,13 +140,57 @@ class DeploymentContractTests(unittest.TestCase):
                 "QDRANT_URL": "https://qdrant.example",
                 "CORS_ORIGINS": "https://demo.example,https://preview.example",
                 "BEDROCK_MODEL_ID": "provider.model-v1",
+                "RERANKER_LOGITS_MODE": "last_token_logits",
+                "RAG_RERANK_BATCH_SIZE": "16",
             },
             clear=True,
         ):
             settings = Settings.from_env()
         self.assertEqual(settings.qdrant_url, "https://qdrant.example")
         self.assertEqual(settings.bedrock_model_id, "provider.model-v1")
+        self.assertEqual(settings.reranker_logits_mode, "last_token_logits")
+        self.assertEqual(settings.rerank_batch_size, 16)
         self.assertEqual(len(settings.cors_origins), 2)
+
+    def test_remote_inference_requires_an_endpoint_name(self):
+        with patch.dict(
+            os.environ,
+            {
+                "QDRANT_URL": "https://qdrant.example",
+                "INFERENCE_MODE": "sagemaker",
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "SAGEMAKER_INFERENCE_ENDPOINT_NAME is required",
+            ):
+                Settings.from_env()
+
+        with patch.dict(
+            os.environ,
+            {
+                "QDRANT_URL": "https://qdrant.example",
+                "INFERENCE_MODE": "sagemaker",
+                "SAGEMAKER_INFERENCE_ENDPOINT_NAME": "code-compass-inference",
+            },
+            clear=True,
+        ):
+            settings = Settings.from_env()
+        self.assertEqual(settings.inference_mode, "sagemaker")
+        self.assertEqual(
+            settings.sagemaker_endpoint_name,
+            "code-compass-inference",
+        )
+
+    def test_reranker_logits_mode_defaults_to_full_logits(self):
+        with patch.dict(
+            os.environ,
+            {"QDRANT_URL": "https://qdrant.example"},
+            clear=True,
+        ):
+            settings = Settings.from_env()
+        self.assertEqual(settings.reranker_logits_mode, "full_logits")
 
     def test_direct_qdrant_key_does_not_call_secrets_manager(self):
         with patch.dict(
@@ -91,6 +213,16 @@ class DeploymentContractTests(unittest.TestCase):
             fetcher = RepoFetcher(base_dir=str(cache_dir))
 
             def fake_clone(command, capture_output, text):
+                if command[:2] == ["git", "-C"]:
+                    self.assertEqual(
+                        command[2:],
+                        [str(cache_dir / "example-project"), "rev-parse", "HEAD"],
+                    )
+                    return SimpleNamespace(
+                        returncode=0,
+                        stderr="",
+                        stdout="0123456789abcdef\n",
+                    )
                 self.assertEqual(command[:3], ["git", "clone", "--depth"])
                 target_dir = Path(command[-1])
                 target_dir.mkdir(parents=True)
@@ -103,6 +235,7 @@ class DeploymentContractTests(unittest.TestCase):
             self.assertEqual(fetcher.base_dir, cache_dir)
             self.assertTrue((cache_dir / "example-project" / "README.md").exists())
             self.assertEqual(repository["local_path"], str(cache_dir / "example-project"))
+            self.assertEqual(repository["source_revision"], "0123456789abcdef")
 
     def test_repo_filtering_profile_counts_included_and_skipped_files(self):
         with tempfile.TemporaryDirectory() as directory:

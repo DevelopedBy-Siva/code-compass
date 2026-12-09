@@ -1,0 +1,12 @@
+fastapi==0.109.2
+uvicorn[standard]==0.27.1
+pydantic==2.6.1
+python-dotenv==1.0.1
+
+boto3==1.40.58
+httpx==0.28.1
+numpy==1.26.4
+rank-bm25==0.2.2
+qdrant-client==1.19.1
+tree-sitter==0.21.3
+tree-sitter-languages==1.10.2

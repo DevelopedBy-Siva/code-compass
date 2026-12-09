@@ -14,9 +14,14 @@ from botocore.config import Config as BotoConfig
 from src.app_logging import fields, get_logger
 from src.code_parser import CodeParser
 from src.config import Settings
-from src.embeddings import EmbeddingGenerator
 from src.generation_context import GenerationContextBuilder
 from src.hybrid_search import HybridSearchEngine
+from src.performance import (
+    profile_duration_ms,
+    profile_increment,
+    profile_observe,
+    profile_span,
+)
 from src.repo_fetcher import RepoFetcher
 from src.vector_store import QdrantVectorStore
 
@@ -24,6 +29,8 @@ BEDROCK_QWEN_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", "qwen.qwen3-coder-next")
 index_logger = get_logger("index")
 query_logger = get_logger("query")
 error_logger = get_logger("error")
+
+PathQueryFeatures = tuple[str, set[str], set[str], List[str]]
 
 
 class SessionCancelledError(RuntimeError):
@@ -50,6 +57,7 @@ class Repository:
     branch: str = "main"
     repository_key: str = ""
     cache_generation: Optional[str] = None
+    source_revision: Optional[str] = None
     cache_hit: bool = False
     reindex_requested: bool = False
     local_path: Optional[str] = None
@@ -68,14 +76,27 @@ class CodebaseRAGSystem:
         repo_dir: str = None,
         clear_existing_index: bool = False,
         settings: Settings = None,
+        read_only: bool = False,
     ):
         self.settings = settings or Settings.from_env()
         self.repo_fetcher = RepoFetcher(base_dir=repo_dir or self.settings.repo_cache_dir)
         self.parser = CodeParser()
-        self.embedder = EmbeddingGenerator(
-            model_name=self.settings.embedding_model_id,
-            enable_profiling=self.settings.enable_profiling,
-        )
+        if self.settings.inference_mode == "sagemaker":
+            from src.inference_client import SageMakerInferenceClient
+
+            self.inference_client = SageMakerInferenceClient(
+                endpoint_name=self.settings.sagemaker_endpoint_name,
+                region=self.settings.aws_region,
+            )
+            self.embedder = self.inference_client
+        else:
+            from src.embeddings import EmbeddingGenerator
+
+            self.inference_client = None
+            self.embedder = EmbeddingGenerator(
+                model_name=self.settings.embedding_model_id,
+                enable_profiling=self.settings.enable_profiling,
+            )
         self.vector_store = QdrantVectorStore(
             embedding_dim=self.embedder.get_embedding_dim(),
             collection_name=self.settings.qdrant_collection,
@@ -84,10 +105,13 @@ class CodebaseRAGSystem:
             timeout_seconds=self.settings.qdrant_timeout_seconds,
             upsert_batch_size=self.settings.qdrant_upsert_batch_size,
             enable_profiling=self.settings.enable_profiling,
+            read_only=read_only,
         )
         self.hybrid_search = HybridSearchEngine(
             model_name=self.settings.reranker_model_id,
             batch_size=self.settings.rerank_batch_size,
+            logits_mode=self.settings.reranker_logits_mode,
+            inference_client=self.inference_client,
         )
         self.app_env = self.settings.app_env
         self.llm_provider = "bedrock"
@@ -134,7 +158,7 @@ class CodebaseRAGSystem:
         cached_chunks = (
             []
             if reindex
-            else self.vector_store.get_repository_chunks(repository_key)
+            else self._load_cached_chunks(repository_key)
         )
         with self.repo_lock:
             self._cleanup_expired_sessions()
@@ -241,25 +265,37 @@ class CodebaseRAGSystem:
             self._set_progress(repo.id, phase="cloning", message="Cloning repository")
 
             stage_started_at = time.perf_counter()
-            clone_info = self.repo_fetcher.clone_repository(repo.source_url or repo.github_url)
+            with profile_span("index.clone"):
+                clone_info = self.repo_fetcher.clone_repository(
+                    repo.source_url or repo.github_url
+                )
             timings["repository_clone_seconds"] = time.perf_counter() - stage_started_at
             self._ensure_repo_not_cancelled(repo.id)
             with self.repo_lock:
                 self._ensure_repo_still_exists(repo.id)
                 repo.branch = clone_info["branch"]
+                repo.source_revision = clone_info.get("source_revision")
                 repo.local_path = None
                 self._mark_repo_updated(repo)
             stage_started_at = time.perf_counter()
-            source_files = list(
-                self.repo_fetcher.iter_source_files(
-                    clone_info["local_path"],
-                    profile=filtering_profile,
+            with profile_span("index.file_scanning"):
+                source_files = list(
+                    self.repo_fetcher.iter_source_files(
+                        clone_info["local_path"],
+                        profile=filtering_profile,
+                    )
                 )
-            )
             timings["repository_filtering_seconds"] = (
                 time.perf_counter() - stage_started_at
             )
             total_files = len(source_files)
+            profile_observe(
+                "index.files_scanned", filtering_profile.get("files_scanned", total_files)
+            )
+            profile_observe("index.files_included", len(source_files))
+            profile_observe(
+                "index.files_skipped", filtering_profile.get("files_skipped", 0)
+            )
             self._set_progress(
                 repo.id,
                 phase="parsing",
@@ -271,13 +307,15 @@ class CodebaseRAGSystem:
 
             chunk_payloads = []
             file_count = 0
+            parse_started_at = time.perf_counter()
             for index, file_path in enumerate(source_files, start=1):
                 file_profile = {}
-                file_chunks = self.parser.chunk_file(
-                    str(file_path),
-                    clone_info["local_path"],
-                    profile=file_profile,
-                )
+                with profile_span("index.file_parse_and_chunk"):
+                    file_chunks = self.parser.chunk_file(
+                        str(file_path),
+                        clone_info["local_path"],
+                        profile=file_profile,
+                    )
                 parsing_profile["files_parsed"] += 1
                 parsing_profile["file_read_seconds"] += file_profile.get(
                     "read_seconds", 0.0
@@ -310,6 +348,24 @@ class CodebaseRAGSystem:
                     discovered_chunks=len(chunk_payloads),
                 )
 
+            profile_duration_ms(
+                "index.tree_sitter_parse",
+                parsing_profile["tree_sitter_seconds"] * 1000,
+            )
+            profile_duration_ms(
+                "index.chunk_construction",
+                parsing_profile["chunk_generation_seconds"] * 1000,
+            )
+            profile_duration_ms(
+                "index.file_read",
+                parsing_profile["file_read_seconds"] * 1000,
+            )
+            profile_duration_ms(
+                "index.parse_and_chunk_wall",
+                (time.perf_counter() - parse_started_at) * 1000,
+            )
+            profile_observe("index.files_parsed", parsing_profile["files_parsed"])
+            profile_observe("index.chunks", len(chunk_payloads))
             if not chunk_payloads:
                 raise RuntimeError("No supported source-code chunks were found in this repository")
 
@@ -325,21 +381,39 @@ class CodebaseRAGSystem:
                 embedded_chunks=0,
             )
             stage_started_at = time.perf_counter()
-            embeddings = self.embedder.embed_batch(
-                searchable_texts,
-                progress_callback=lambda completed, total: self._set_progress(
-                    repo.id,
-                    phase="embedding",
-                    message=f"Embedding chunks ({completed}/{total})",
-                    total_files=total_files,
-                    processed_files=total_files,
-                    discovered_chunks=len(chunk_payloads),
-                    total_chunks=total,
-                    embedded_chunks=completed,
-                ),
-            )
+            with profile_span("index.embedding"):
+                embeddings = self.embedder.embed_batch(
+                    searchable_texts,
+                    progress_callback=lambda completed, total: self._set_progress(
+                        repo.id,
+                        phase="embedding",
+                        message=f"Embedding chunks ({completed}/{total})",
+                        total_files=total_files,
+                        processed_files=total_files,
+                        discovered_chunks=len(chunk_payloads),
+                        total_chunks=total,
+                        embedded_chunks=completed,
+                    ),
+                )
             timings["embedding_seconds"] = time.perf_counter() - stage_started_at
             self._ensure_repo_not_cancelled(repo.id)
+            embedding_profile = getattr(self.embedder, "last_profile", {})
+            profile_observe(
+                "index.embedding_input_tokens",
+                embedding_profile.get("input_tokens"),
+            )
+            profile_observe(
+                "index.embedding_chunks_per_second",
+                embedding_profile.get("average_chunks_per_second"),
+            )
+            profile_observe(
+                "index.embedding_tokens_per_second",
+                embedding_profile.get("input_tokens_per_second"),
+            )
+            profile_observe(
+                "index.embedding_peak_gpu_memory_bytes",
+                embedding_profile.get("gpu_memory_peak_bytes"),
+            )
 
             stage_started_at = time.perf_counter()
             indexed_at = datetime.utcnow()
@@ -356,6 +430,7 @@ class CodebaseRAGSystem:
                         "owner": repo.owner,
                         "repository_name": repo.name,
                         "branch": repo.branch,
+                        "source_revision": repo.source_revision,
                         "file_path": chunk["file_path"],
                         "language": chunk["language"],
                         "symbol_name": chunk["symbol_name"],
@@ -372,8 +447,26 @@ class CodebaseRAGSystem:
             )
 
             stage_started_at = time.perf_counter()
-            embedding_ids = self.vector_store.add_embeddings(embeddings, vector_metadata)
+            with profile_span("index.qdrant_upsert"):
+                embedding_ids = self.vector_store.add_embeddings(
+                    embeddings,
+                    vector_metadata,
+                )
             timings["qdrant_upserts_seconds"] = time.perf_counter() - stage_started_at
+            upsert_profile = getattr(self.vector_store, "last_upsert_profile", {})
+            profile_observe(
+                "index.qdrant_upsert_calls",
+                upsert_profile.get("upsert_calls"),
+            )
+            profile_observe(
+                "index.qdrant_upsert_points_per_second",
+                (
+                    upsert_profile.get("total_points", 0)
+                    / upsert_profile.get("total_upload_seconds", 1)
+                    if upsert_profile.get("total_upload_seconds", 0) > 0
+                    else None
+                ),
+            )
             self._set_progress(
                 repo.id,
                 phase="saving",
@@ -395,10 +488,11 @@ class CodebaseRAGSystem:
 
             serialized = [self._serialize_chunk(chunk) for chunk in created_rows]
             self._ensure_repo_not_cancelled(repo.id)
-            self.vector_store.activate_repository_generation(
-                repository_key,
-                staged_generation,
-            )
+            with profile_span("index.qdrant_activation"):
+                self.vector_store.activate_repository_generation(
+                    repository_key,
+                    staged_generation,
+                )
             generation_activated = True
             with self.repo_lock:
                 matching_repositories = [
@@ -475,7 +569,7 @@ class CodebaseRAGSystem:
             fallback_chunks = []
             if "repository_key" in locals():
                 try:
-                    fallback_chunks = self.vector_store.get_repository_chunks(repository_key)
+                    fallback_chunks = self._load_cached_chunks(repository_key)
                 except Exception:
                     fallback_chunks = []
             with self.repo_lock:
@@ -507,6 +601,11 @@ class CodebaseRAGSystem:
             # exposes the failure to clients; re-raising would make the ASGI
             # server emit the same traceback a second time.
             return
+        finally:
+            profile_duration_ms(
+                "index.total",
+                (time.perf_counter() - index_started_at) * 1000,
+            )
 
     def _log_index_summary(
         self,
@@ -532,7 +631,7 @@ class CodebaseRAGSystem:
     ) -> Optional[int]:
         info = self.repo_fetcher.parse_github_url(github_url)
         repository_key = self._build_repository_key(info)
-        chunks = self.vector_store.get_repository_chunks(repository_key)
+        chunks = self._load_cached_chunks(repository_key)
         if not chunks:
             return None
 
@@ -596,19 +695,23 @@ class CodebaseRAGSystem:
                 repo = None
             if repo is None:
                 raise ValueError("Repository not found")
-            repo_chunks = (
-                list(self.repo_chunks[repo_id])
-                if repo_id in self.repo_chunks
-                else None
-            )
+            with profile_span("query.repository_chunks_copy"):
+                repo_chunks = (
+                    list(self.repo_chunks[repo_id])
+                    if repo_id in self.repo_chunks
+                    else None
+                )
             self._touch_session(session_key)
 
-        normalized_history = self._normalize_history(history or [])
-        conversation_plan = self._plan_conversation(
-            question,
-            normalized_history,
-            allow_llm=not retrieval_only,
-        )
+        with profile_span("query.history_normalization"):
+            normalized_history = self._normalize_history(history or [])
+        with profile_span("query.conversation_planning"):
+            conversation_plan = self._plan_conversation(
+                question,
+                normalized_history,
+                allow_llm=not retrieval_only,
+            )
+        profile_observe("query.conversation_route", conversation_plan.route)
         if conversation_plan.rewritten_query != question:
             query_logger.info(
                 "rewritten=%s",
@@ -669,47 +772,66 @@ class CodebaseRAGSystem:
         # Conversation references have already been resolved in rewritten_query.
         # The retrieval query builder remains responsible only for search-oriented
         # intent expansion; the retrieval pipeline below is otherwise unchanged.
-        retrieval_query = self._build_retrieval_query(rewritten_query, [])
+        with profile_span("retrieval.query_processing"):
+            retrieval_query = self._build_retrieval_query(rewritten_query, [])
         trace["retrieval_query"] = retrieval_query
-        query_embedding = self.embedder.embed_text(retrieval_query)
+        with profile_span("query.embedding"):
+            query_embedding = self.embedder.embed_text(retrieval_query)
 
         semantic_hits = []
-        for score, meta in self.vector_store.search(
-            query_embedding,
-            k=fetch_depth,
-            repository_key=repo.repository_key,
-        ):
-            serialized = dict(meta)
-            serialized["semantic_score"] = score
-            semantic_hits.append(serialized)
-        semantic_hits = self._deduplicate_candidates(semantic_hits, search_depth)
+        with profile_span("retrieval.qdrant_dense"):
+            dense_results = self.vector_store.search(
+                query_embedding,
+                k=fetch_depth,
+                repository_key=repo.repository_key,
+            )
+        with profile_span("retrieval.dense_candidate_materialization"):
+            for score, meta in dense_results:
+                serialized = dict(meta)
+                serialized["semantic_score"] = score
+                semantic_hits.append(serialized)
+        with profile_span("retrieval.dense_candidate_deduplication"):
+            semantic_hits = self._deduplicate_candidates(semantic_hits, search_depth)
 
-        lexical_hits = self.hybrid_search.bm25_search(
-            repo_chunks,
-            retrieval_query,
-            top_k=fetch_depth,
-            repo_id=repo_id,
-        )
-        lexical_hits = self._deduplicate_candidates(lexical_hits, search_depth)
+        with profile_span("retrieval.bm25"):
+            lexical_hits = self.hybrid_search.bm25_search(
+                repo_chunks,
+                retrieval_query,
+                top_k=fetch_depth,
+                repo_id=repo_id,
+            )
+        with profile_span("retrieval.bm25_candidate_deduplication"):
+            lexical_hits = self._deduplicate_candidates(lexical_hits, search_depth)
 
-        semantic_hits = self.hybrid_search.normalize_semantic_results(semantic_hits)
-        semantic_ranks = self._rank_map(semantic_hits)
-        lexical_ranks = self._rank_map(lexical_hits)
+        with profile_span("retrieval.semantic_normalization"):
+            semantic_hits = self.hybrid_search.normalize_semantic_results(semantic_hits)
+        with profile_span("retrieval.initial_rank_maps"):
+            semantic_ranks = self._rank_map(semantic_hits)
+            lexical_ranks = self._rank_map(lexical_hits)
 
-        fused = self.hybrid_search.reciprocal_rank_fusion(
-            lexical_hits, semantic_hits, top_k=search_depth
-        )
-        fused_ranks = self._rank_map(fused)
+        with profile_span("retrieval.candidate_fusion"):
+            fused = self.hybrid_search.reciprocal_rank_fusion(
+                lexical_hits, semantic_hits, top_k=search_depth
+            )
+        with profile_span("retrieval.fused_rank_map"):
+            fused_ranks = self._rank_map(fused)
 
-        path_hits = self._path_intent_search(
-            repo_chunks,
-            rewritten_query,
-            retrieval_query,
-            top_k=search_depth,
-        )
-        path_ranks = self._rank_map(path_hits)
+        with profile_span("retrieval.path_intent"):
+            path_hits = self._path_intent_search(
+                repo_chunks,
+                rewritten_query,
+                retrieval_query,
+                top_k=search_depth,
+            )
+        with profile_span("retrieval.path_rank_map"):
+            path_ranks = self._rank_map(path_hits)
 
-        merged = self._merge_ranked_candidates(fused, path_hits, top_k=search_depth)
+        with profile_span("retrieval.fusion_merge"):
+            merged = self._merge_ranked_candidates(
+                fused,
+                path_hits,
+                top_k=search_depth,
+            )
 
         rerank_query = (
             retrieval_query
@@ -718,20 +840,40 @@ class CodebaseRAGSystem:
         )
 
         rerank_pool = min(len(merged), max(50, top_k * 8))
-        reranked = self.hybrid_search.rerank(rerank_query, merged, top_k=rerank_pool)
-        rerank_ranks = self._rank_map(reranked)
+        with profile_span("retrieval.reranking"):
+            reranked = self.hybrid_search.rerank(
+                rerank_query,
+                merged,
+                top_k=rerank_pool,
+            )
+        with profile_span("retrieval.reranked_rank_map"):
+            rerank_ranks = self._rank_map(reranked)
 
-        prioritized = self._prioritize_results(
-            rewritten_query, retrieval_query, reranked, top_k=rerank_pool
-        )
-        prioritized_ranks = self._rank_map(prioritized)
+        with profile_span("retrieval.evidence_prioritization"):
+            prioritized = self._prioritize_results(
+                rewritten_query,
+                retrieval_query,
+                reranked,
+                top_k=rerank_pool,
+            )
+        with profile_span("retrieval.prioritized_rank_map"):
+            prioritized_ranks = self._rank_map(prioritized)
 
         configured_source_limit = int(os.getenv("RAG_FINAL_SOURCE_LIMIT", str(top_k)))
         final_top_k = max(1, min(top_k, configured_source_limit))
-        final_sources = self._select_answer_sources(
-            rewritten_query, prioritized, top_k=final_top_k
-        )
-        final_ranks = self._rank_map(final_sources)
+        with profile_span("retrieval.evidence_selection"):
+            final_sources = self._select_answer_sources(
+                rewritten_query,
+                prioritized,
+                top_k=final_top_k,
+            )
+        with profile_span("retrieval.final_rank_map"):
+            final_ranks = self._rank_map(final_sources)
+        profile_observe("retrieval.candidates_dense", len(semantic_hits))
+        profile_observe("retrieval.candidates_bm25", len(lexical_hits))
+        profile_observe("retrieval.candidates_fused", len(fused))
+        profile_observe("retrieval.candidates_reranked", len(reranked))
+        profile_observe("retrieval.candidates_selected", len(final_sources))
 
         retrieval_debug = []
         if debug_retrieval:
@@ -812,6 +954,7 @@ class CodebaseRAGSystem:
         rewritten_query: Optional[str] = None,
         trace: Optional[dict] = None,
     ) -> dict:
+        prompt_started_at = time.perf_counter()
         standalone_question = rewritten_query or question
         answer_mode = self._answer_mode(standalone_question)
         if not sources:
@@ -915,6 +1058,10 @@ Explain this question from the implementation:
 {question}
 """
 
+        profile_duration_ms(
+            "generation.prompt_construction",
+            (time.perf_counter() - prompt_started_at) * 1000,
+        )
         answer_text, finish_reason = self._generate_markdown_response(
             system_prompt,
             user_prompt,
@@ -922,14 +1069,21 @@ Explain this question from the implementation:
         )
 
         if self._looks_incomplete(answer_text, finish_reason):
+            profile_increment("generation.answer_repair_invocations")
+            repair_started_at = time.perf_counter()
             answer_text, _ = self._generate_markdown_response(
                 system_prompt,
                 f"{user_prompt.strip()}\n\nRewrite the answer more concisely so it is complete.",
                 trace=trace,
             )
+            profile_duration_ms(
+                "generation.answer_repair",
+                (time.perf_counter() - repair_started_at) * 1000,
+            )
 
         answer_text = self._finalize_answer(answer_text)
-        answer_text, citations = self._attach_citations(answer_text, sources)
+        with profile_span("generation.citation_validation"):
+            answer_text, citations = self._attach_citations(answer_text, sources)
         implementation_snippets = self._select_implementation_snippets(
             standalone_question,
             sources,
@@ -1005,19 +1159,29 @@ Explain this question from the implementation:
                 system_prompt,
                 user_prompt,
             )
-        response = self.llm_client.converse(
-            modelId=self.llm_model,
-            system=[{"text": system_prompt.strip()}],
-            messages=[
-                {
-                    "role": "user",
-                    "content": [{"text": user_prompt.strip()}],
-                }
-            ],
-            inferenceConfig={
-                "temperature": 0.1,
-                "maxTokens": 2200,
-            },
+        with profile_span("generation.bedrock"):
+            response = self.llm_client.converse(
+                modelId=self.llm_model,
+                system=[{"text": system_prompt.strip()}],
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [{"text": user_prompt.strip()}],
+                    }
+                ],
+                inferenceConfig={
+                    "temperature": 0.1,
+                    "maxTokens": 2200,
+                },
+            )
+        usage = response.get("usage", {})
+        profile_increment(
+            "generation.bedrock_input_tokens",
+            usage.get("inputTokens", 0) or 0,
+        )
+        profile_increment(
+            "generation.bedrock_output_tokens",
+            usage.get("outputTokens", 0) or 0,
         )
         content_blocks = (
             response.get("output", {})
@@ -1585,16 +1749,27 @@ Follow-up question:
         )
 
         try:
-            response = self.llm_client.converse(
-                modelId=self.llm_model,
-                system=[{"text": rewrite_system_prompt.strip()}],
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [{"text": rewrite_user_prompt.strip()}],
-                    }
-                ],
-                inferenceConfig={"temperature": 0.0, "maxTokens": 350},
+            profile_increment("query.rewrite.invocations")
+            with profile_span("query.rewrite"):
+                response = self.llm_client.converse(
+                    modelId=self.llm_model,
+                    system=[{"text": rewrite_system_prompt.strip()}],
+                    messages=[
+                        {
+                            "role": "user",
+                            "content": [{"text": rewrite_user_prompt.strip()}],
+                        }
+                    ],
+                    inferenceConfig={"temperature": 0.0, "maxTokens": 350},
+                )
+            rewrite_usage = response.get("usage", {})
+            profile_increment(
+                "query.rewrite_input_tokens",
+                rewrite_usage.get("inputTokens", 0) or 0,
+            )
+            profile_increment(
+                "query.rewrite_output_tokens",
+                rewrite_usage.get("outputTokens", 0) or 0,
             )
             content_blocks = (
                 response.get("output", {})
@@ -1887,7 +2062,8 @@ Follow-up question:
 
     @staticmethod
     def _rank_map(items: List[dict]) -> Dict[str, int]:
-        return {item["id"]: rank for rank, item in enumerate(items, start=1)}
+        with profile_span("retrieval.rank_map"):
+            return {item["id"]: rank for rank, item in enumerate(items, start=1)}
 
     @staticmethod
     def _minmax(values: List[float]) -> List[float]:
@@ -1992,57 +2168,68 @@ Follow-up question:
             return []
 
         combined_query = f"{question}\n{retrieval_query}"
-        path_hints = self._domain_path_hints(combined_query)
-        code_terms = self._query_code_terms(combined_query)
+        with profile_span("retrieval.path_query_processing"):
+            path_hints = self._domain_path_hints(combined_query)
+            code_terms = self._query_code_terms(combined_query)
+            intent = self._question_intent(combined_query)
         if not path_hints and not code_terms:
             return []
+        profile_observe("retrieval.path_chunks_scanned", len(chunks))
+        profile_increment("retrieval.path_chunk_text_materializations", len(chunks))
+        with profile_span("retrieval.path_fragment_processing"):
+            path_fragments = self._query_path_fragments(combined_query)
+        query_features = (intent, code_terms, path_fragments, path_hints)
 
         scored = []
-        path_fragments = self._query_path_fragments(combined_query)
-        for item in chunks:
-            score = 0
-            file_path = (item.get("file_path") or "").lower()
-            text = " ".join(
-                [
-                    file_path,
-                    str(item.get("symbol_name") or "").lower(),
-                    str(item.get("signature") or "").lower(),
-                    str(item.get("content") or "")[:500].lower(),
-                ]
+        with profile_span("retrieval.path_corpus_scoring"):
+            for item in chunks:
+                score = 0
+                file_path = (item.get("file_path") or "").lower()
+                text = " ".join(
+                    [
+                        file_path,
+                        str(item.get("symbol_name") or "").lower(),
+                        str(item.get("signature") or "").lower(),
+                        str(item.get("content") or "")[:500].lower(),
+                    ]
+                )
+
+                for fragment in path_fragments:
+                    if file_path == fragment or file_path.endswith(f"/{fragment}") or fragment in file_path:
+                        score += 12
+
+                for hint in path_hints:
+                    normalized_hint = hint.rstrip("/").lower()
+                    if file_path == normalized_hint or file_path.startswith(normalized_hint + "/"):
+                        score += 10
+                    elif normalized_hint in file_path:
+                        score += 6
+
+                if code_terms:
+                    score += min(sum(1 for term in code_terms if term in text), 8)
+
+                if score <= 0:
+                    continue
+
+                score += max(self._canonical_path_priority(item, query_features), 0)
+
+                enriched = dict(item)
+                enriched["path_score"] = float(score)
+                scored.append(enriched)
+
+        with profile_span("retrieval.path_candidate_sort_deduplication"):
+            scored.sort(
+                key=lambda item: (
+                    float(item.get("path_score", 0.0)),
+                    float(item.get("bm25_score", 0.0)),
+                    float(item.get("semantic_score", 0.0)),
+                ),
+                reverse=True,
             )
-
-            for fragment in path_fragments:
-                if file_path == fragment or file_path.endswith(f"/{fragment}") or fragment in file_path:
-                    score += 12
-
-            for hint in path_hints:
-                normalized_hint = hint.rstrip("/").lower()
-                if file_path == normalized_hint or file_path.startswith(normalized_hint + "/"):
-                    score += 10
-                elif normalized_hint in file_path:
-                    score += 6
-
-            if code_terms:
-                score += min(sum(1 for term in code_terms if term in text), 8)
-
-            if score <= 0:
-                continue
-
-            score += max(self._canonical_path_priority(item, combined_query), 0)
-
-            enriched = dict(item)
-            enriched["path_score"] = float(score)
-            scored.append(enriched)
-
-        scored.sort(
-            key=lambda item: (
-                float(item.get("path_score", 0.0)),
-                float(item.get("bm25_score", 0.0)),
-                float(item.get("semantic_score", 0.0)),
-            ),
-            reverse=True,
-        )
-        return self._deduplicate_candidates(scored, top_k)
+            result = self._deduplicate_candidates(scored, top_k)
+        profile_observe("retrieval.path_positive_candidates", len(scored))
+        profile_observe("retrieval.path_candidates_after_deduplication", len(result))
+        return result
 
     def _prioritize_results(
         self,
@@ -2068,11 +2255,20 @@ Follow-up question:
             question
         ) or self._is_repo_overview_question(retrieval_query)
 
+        canonical_path_features = (
+            self._question_intent(combined_query),
+            self._query_code_terms(combined_query),
+            self._query_path_fragments(combined_query),
+            self._domain_path_hints(combined_query),
+        )
         rerank_norm = self._minmax([float(item.get("rerank_score", 0.0)) for item in results])
         rrf_norm = self._minmax([float(item.get("rrf_score", 0.0)) for item in results])
         path_norm = self._minmax([float(item.get("path_score", 0.0)) for item in results])
         canonical_norm = self._minmax(
-            [float(self._canonical_path_priority(item, combined_query)) for item in results]
+            [
+                float(self._canonical_path_priority(item, canonical_path_features))
+                for item in results
+            ]
         )
 
         scored = []
@@ -2782,7 +2978,11 @@ Follow-up question:
 
         return list(dict.fromkeys(hints))
 
-    def _canonical_path_priority(self, item: dict, question: str) -> int:
+    def _canonical_path_priority(
+        self,
+        item: dict,
+        query_features: PathQueryFeatures,
+    ) -> int:
         file_path = (item.get("file_path") or "").lower()
         source_text = " ".join(
             [
@@ -2795,10 +2995,7 @@ Follow-up question:
         stem = basename.rsplit(".", 1)[0]
         symbol_name = str(item.get("symbol_name") or "").lower()
         signature = str(item.get("signature") or "").lower()
-        intent = self._question_intent(question)
-        code_terms = self._query_code_terms(question)
-        path_fragments = self._query_path_fragments(question)
-        path_hints = self._domain_path_hints(question)
+        intent, code_terms, path_fragments, path_hints = query_features
         score = 0
 
         for fragment in path_fragments:
@@ -3043,6 +3240,7 @@ Follow-up question:
         chunks: List[dict],
         cache_hit: bool,
     ) -> None:
+        started_at = time.perf_counter()
         serialized = [self._serialize_chunk(chunk) for chunk in chunks]
         first = chunks[0]
         repo.status = "indexed"
@@ -3056,11 +3254,28 @@ Follow-up question:
         repo.cache_hit = cache_hit
         repo.reindex_requested = False
         repo.branch = str(first.get("branch") or repo.branch)
+        repo.source_revision = first.get("source_revision") or repo.source_revision
         repo.session_expires_at = self._session_expiry()
         self._mark_repo_updated(repo)
         self.repo_chunks[repo.id] = serialized
         self.indexing_progress.pop(repo.id, None)
-        self.hybrid_search.build_for_repository(repo.id, serialized)
+        with profile_span("cache.bm25_reconstruction"):
+            self.hybrid_search.build_for_repository(repo.id, serialized)
+        profile_duration_ms(
+            "cache.hydration",
+            (time.perf_counter() - started_at) * 1000,
+        )
+
+    def _load_cached_chunks(self, repository_key: str) -> List[dict]:
+        started_at = time.perf_counter()
+        with profile_span("cache.qdrant_load"):
+            chunks = self.vector_store.get_repository_chunks(repository_key)
+        profile_duration_ms(
+            "cache.qdrant_load_total",
+            (time.perf_counter() - started_at) * 1000,
+        )
+        profile_observe("cache.chunks_loaded", len(chunks))
+        return chunks
 
     @staticmethod
     def _parse_cached_datetime(value) -> datetime:

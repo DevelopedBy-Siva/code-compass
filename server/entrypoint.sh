@@ -6,7 +6,7 @@ if [ "${1:-}" = "serve" ]; then
   shift
 fi
 
-exec uvicorn server_app:app \
+exec uvicorn "${APP_MODULE:-server_app:app}" \
   --host 0.0.0.0 \
   --port "${PORT:-8080}" \
   --workers 1 \

@@ -2,6 +2,9 @@ import {
   InvokeEndpointCommand,
   SageMakerRuntimeClient,
 } from "@aws-sdk/client-sagemaker-runtime";
+import { Sha256 } from "@aws-crypto/sha256-js";
+import { HttpRequest } from "@smithy/protocol-http";
+import { SignatureV4 } from "@smithy/signature-v4";
 import { awsCredentialsProvider } from "@vercel/oidc-aws-credentials-provider";
 
 const decoder = new TextDecoder();
@@ -19,7 +22,7 @@ function getClient() {
   const roleArn = process.env.AWS_ROLE_ARN;
   const region = process.env.SAGEMAKER_AWS_REGION || process.env.AWS_REGION;
   if (!roleArn || !region) {
-    throw new Error("AWS_ROLE_ARN and SAGEMAKER_AWS_REGION are required");
+    throw new Error("AWS_ROLE_ARN and AWS_REGION are required");
   }
   return new SageMakerRuntimeClient({
     region,
@@ -29,6 +32,68 @@ function getClient() {
       roleSessionName: "code-compass-vercel",
     }),
   });
+}
+
+function getCredentialsProvider(region) {
+  const roleArn = process.env.AWS_ROLE_ARN;
+  if (!roleArn || !region) {
+    throw new Error("AWS_ROLE_ARN and AWS_REGION are required");
+  }
+  return awsCredentialsProvider({
+    roleArn,
+    clientConfig: { region },
+    roleSessionName: "code-compass-vercel",
+  });
+}
+
+async function invokeApiGateway(invocation) {
+  const endpointUrl = process.env.CODE_COMPASS_API_URL;
+  const region = process.env.AWS_REGION || process.env.SAGEMAKER_AWS_REGION;
+  if (!endpointUrl || !region) {
+    throw new Error("CODE_COMPASS_API_URL and AWS_REGION are required");
+  }
+  const url = new URL(endpointUrl);
+  if (url.protocol !== "https:") {
+    throw new Error("CODE_COMPASS_API_URL must use HTTPS");
+  }
+
+  const body = JSON.stringify(invocation);
+  const request = new HttpRequest({
+    protocol: url.protocol,
+    hostname: url.hostname,
+    port: url.port ? Number(url.port) : undefined,
+    method: "POST",
+    path: `${url.pathname}${url.search}`,
+    headers: {
+      host: url.host,
+      "content-type": "application/json",
+      accept: "application/json",
+    },
+    body,
+  });
+  const signer = new SignatureV4({
+    credentials: getCredentialsProvider(region),
+    region,
+    service: "execute-api",
+    sha256: Sha256,
+  });
+  const signedRequest = await signer.sign(request);
+  const response = await fetch(url, {
+    method: "POST",
+    headers: signedRequest.headers,
+    body,
+  });
+  const responseText = await response.text();
+  let responseBody;
+  try {
+    responseBody = responseText ? JSON.parse(responseText) : {};
+  } catch {
+    return {
+      status: 502,
+      body: { detail: "Backend returned invalid JSON" },
+    };
+  }
+  return { status: response.status, body: responseBody };
 }
 
 function mapRequest(req) {
@@ -71,6 +136,11 @@ export default async function handler(req, res) {
   }
 
   try {
+    if (process.env.CODE_COMPASS_API_URL) {
+      const apiResponse = await invokeApiGateway(invocation);
+      return res.status(apiResponse.status).json(apiResponse.body);
+    }
+
     const endpointName = process.env.SAGEMAKER_ENDPOINT_NAME;
     if (!endpointName) {
       throw new Error("SAGEMAKER_ENDPOINT_NAME is required");
@@ -86,7 +156,7 @@ export default async function handler(req, res) {
     const body = decoder.decode(response.Body);
     return res.status(200).json(body ? JSON.parse(body) : {});
   } catch (error) {
-    console.error("SageMaker invocation failed", error);
+    console.error("Backend invocation failed", error);
     const status = Number(
       error?.OriginalStatusCode || error?.originalStatusCode || 502,
     );

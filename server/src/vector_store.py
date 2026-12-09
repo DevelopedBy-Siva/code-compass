@@ -8,6 +8,12 @@ import numpy as np
 from qdrant_client import QdrantClient, models
 
 from src.app_logging import get_logger, profiling_enabled
+from src.performance import (
+    profile_increment,
+    profile_observe,
+    profile_sample,
+    profile_span,
+)
 
 
 startup_logger = get_logger("startup")
@@ -24,6 +30,7 @@ class QdrantVectorStore:
         timeout_seconds: Optional[int] = None,
         upsert_batch_size: Optional[int] = None,
         enable_profiling: Optional[bool] = None,
+        read_only: bool = False,
     ):
         self.embedding_dim = int(embedding_dim)
         # Keep the model size and pooling strategy in the collection name.
@@ -41,6 +48,7 @@ class QdrantVectorStore:
         self.enable_profiling = (
             profiling_enabled() if enable_profiling is None else enable_profiling
         )
+        self.read_only = read_only
 
         if client is None:
             self.url = (url if url is not None else os.getenv("QDRANT_URL", "")).strip()
@@ -70,9 +78,15 @@ class QdrantVectorStore:
                 collection_name=self.collection_name,
             )
             self._validate_collection_dimension(collection)
-            self._ensure_repository_payload_index(collection)
+            if not self.read_only:
+                self._ensure_repository_payload_index(collection)
             self._collection_ready = True
             return True
+
+        if self.read_only:
+            raise RuntimeError(
+                f"Qdrant collection {self.collection_name!r} does not exist in read-only mode"
+            )
 
         # The evaluation runner asks for a cached-vector count before loading
         # the embedding model. At that point its dimension is intentionally 0;
@@ -136,7 +150,12 @@ class QdrantVectorStore:
                 "Cannot create the Qdrant collection without a positive embedding dimension."
             )
 
+    def _require_writable(self) -> None:
+        if self.read_only:
+            raise RuntimeError("Qdrant vector store is read-only")
+
     def add_embeddings(self, embeddings: np.ndarray, metadata: List[dict]) -> List[str]:
+        self._require_writable()
         if embeddings.size == 0:
             return []
 
@@ -288,26 +307,45 @@ class QdrantVectorStore:
         if not np.isfinite(query_embedding).all():
             raise ValueError("Query embedding contains NaN or Infinity values")
 
-        query_filter = (
-            self._repository_filter(repository_key)
-            if repository_key is not None
-            else None
+        with profile_span("qdrant.filter_construction"):
+            query_filter = (
+                self._repository_filter(repository_key)
+                if repository_key is not None
+                else None
+            )
+        with profile_span("qdrant.query_vector_materialization"):
+            query_vector = query_embedding[0].tolist()
+        started = time.perf_counter()
+        cpu_started = time.process_time()
+        with profile_span("qdrant.query_points"):
+            response = self.client.query_points(
+                collection_name=self.collection_name,
+                query=query_vector,
+                query_filter=query_filter,
+                limit=max(1, int(k)),
+                with_payload=True,
+                with_vectors=False,
+            )
+        request_wall_ms = (time.perf_counter() - started) * 1000
+        request_cpu_ms = (time.process_time() - cpu_started) * 1000
+        profile_increment("qdrant.query_points.calls")
+        profile_sample("qdrant.query_points.wall_ms", request_wall_ms)
+        profile_sample("qdrant.query_points.cpu_ms", request_cpu_ms)
+        profile_sample(
+            "qdrant.query_points.non_cpu_wait_ms",
+            max(0.0, request_wall_ms - request_cpu_ms),
         )
-        response = self.client.query_points(
-            collection_name=self.collection_name,
-            query=query_embedding[0].tolist(),
-            query_filter=query_filter,
-            limit=max(1, int(k)),
-            with_payload=True,
-            with_vectors=False,
-        )
+        profile_observe("qdrant.query_points.limit", max(1, int(k)))
+        profile_observe("qdrant.query_points.with_payload", True)
 
         hits = []
-        for point in response.points:
-            payload = dict(point.payload or {})
-            payload["id"] = payload.get("id") or str(point.id)
-            payload["content"] = str(payload.get("content") or "")
-            hits.append((self._normalize_score(point.score), payload))
+        with profile_span("qdrant.payload_materialization"):
+            for point in response.points:
+                payload = dict(point.payload or {})
+                payload["id"] = payload.get("id") or str(point.id)
+                payload["content"] = str(payload.get("content") or "")
+                hits.append((self._normalize_score(point.score), payload))
+        profile_observe("qdrant.query_points.returned_points", len(hits))
         return hits
 
     def activate_repository_generation(
@@ -316,6 +354,7 @@ class QdrantVectorStore:
         generation: str,
     ) -> None:
         """Publish one complete generation, then remove every older generation."""
+        self._require_writable()
         self._require_collection()
         generation_filter = self._repository_filter(
             repository_key,
@@ -348,6 +387,7 @@ class QdrantVectorStore:
         )
 
     def remove_generation(self, repository_key: str, generation: str) -> None:
+        self._require_writable()
         if not self._collection_ready and not self._ensure_collection():
             return
         self.client.delete(
@@ -363,6 +403,7 @@ class QdrantVectorStore:
         )
 
     def delete_repository_cache(self, repository_key: str) -> None:
+        self._require_writable()
         if not self._collection_ready and not self._ensure_collection():
             return
         self.client.delete(
@@ -374,6 +415,7 @@ class QdrantVectorStore:
         )
 
     def clear(self):
+        self._require_writable()
         if self.client.collection_exists(collection_name=self.collection_name):
             self.client.delete_collection(collection_name=self.collection_name)
         self._collection_ready = False

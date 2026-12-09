@@ -1,0 +1,69 @@
+{
+  "connectivity": {
+    "authenticated_connectivity": true,
+    "collection_exists": true,
+    "collection_name": "code_compass_v1_baseline",
+    "collection_status": "green",
+    "distance": "Cosine",
+    "points_count": 75788,
+    "server_version": "1.20.0",
+    "vector_size": 1024,
+    "vectors_count": null
+  },
+  "created_at": "2026-12-08T10:32:08.739734+00:00",
+  "embedding_dimension": 1024,
+  "embedding_model": "Qwen/Qwen3-Embedding-0.6B",
+  "evaluation_set": "server/evals/sample_eval_set.json",
+  "evaluation_set_sha256": "1d01790a0fc3e6041e71dba159db6c95d24a05717954da4ab031deae97587b33",
+  "qdrant_collection": "code_compass_v1_baseline",
+  "query_count": 120,
+  "repositories": {
+    "django": {
+      "cache_generation": "a5767543-b01b-4075-a666-dc22cf737272",
+      "chunk_count": 42535,
+      "commit": "81cf005f834a2c3fecadd11797749894838f2570",
+      "file_count": 2876,
+      "github_url": "https://github.com/django/django.git",
+      "path_validation": {
+        "expected_path_count": 47,
+        "missing_path_count": 0,
+        "source_revision": "81cf005f834a2c3fecadd11797749894838f2570"
+      },
+      "repository_key": "github:django/django@81cf005f834a2c3fecadd11797749894838f2570",
+      "repository_order": 3,
+      "source_revision": "81cf005f834a2c3fecadd11797749894838f2570"
+    },
+    "documenso": {
+      "cache_generation": "e24e7567-66dd-425e-8d76-8e68adf99aa5",
+      "chunk_count": 13878,
+      "commit": "17e302a100de3316c796c695c25382371cd573c2",
+      "file_count": 2750,
+      "github_url": "https://github.com/documenso/documenso.git",
+      "path_validation": {
+        "expected_path_count": 34,
+        "missing_path_count": 0,
+        "source_revision": "17e302a100de3316c796c695c25382371cd573c2"
+      },
+      "repository_key": "github:documenso/documenso@17e302a100de3316c796c695c25382371cd573c2",
+      "repository_order": 1,
+      "source_revision": "17e302a100de3316c796c695c25382371cd573c2"
+    },
+    "fastapi": {
+      "cache_generation": "bf057778-d21e-46e8-839f-e9dfb99a8e2b",
+      "chunk_count": 19375,
+      "commit": "0124309edd2a59c8413716739e267c4f4e6e2d14",
+      "file_count": 2842,
+      "github_url": "https://github.com/fastapi/fastapi.git",
+      "path_validation": {
+        "expected_path_count": 39,
+        "missing_path_count": 0,
+        "source_revision": "0124309edd2a59c8413716739e267c4f4e6e2d14"
+      },
+      "repository_key": "github:fastapi/fastapi@0124309edd2a59c8413716739e267c4f4e6e2d14",
+      "repository_order": 2,
+      "source_revision": "0124309edd2a59c8413716739e267c4f4e6e2d14"
+    }
+  },
+  "schema_version": 1,
+  "status": "ready"
+}

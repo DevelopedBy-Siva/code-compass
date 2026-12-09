@@ -21,6 +21,8 @@ htmlcov/
 # Runtime and evaluation artifacts
 *.db
 *.log
+*.prof
+*.trace
 server/data/
 server/evals/results/
 
