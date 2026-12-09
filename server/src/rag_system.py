@@ -1,4 +1,5 @@
 import contextvars
+import hashlib
 import json
 import os
 import re
@@ -6,12 +7,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 from threading import Lock, RLock
 from typing import Dict, List, Optional
 from uuid import uuid4
 
 import boto3
 from botocore.config import Config as BotoConfig
+import numpy as np
 
 from src.app_logging import fields, get_logger
 from src.code_parser import CodeParser
@@ -24,10 +27,16 @@ from src.performance import (
     profile_observe,
     profile_span,
 )
+from src.redis_cache import RedisCache, canonical_hash
 from src.repo_fetcher import RepoFetcher
 from src.vector_store import QdrantVectorStore
 
 BEDROCK_QWEN_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", "qwen.qwen3-coder-next")
+DEFAULT_RETRIEVAL_INSTRUCTION = (
+    "Given a codebase question, retrieve source-code and documentation passages "
+    "that provide the most direct evidence for the answer"
+)
+INDEX_SCHEMA_VERSION = "v2"
 index_logger = get_logger("index")
 query_logger = get_logger("query")
 error_logger = get_logger("error")
@@ -116,6 +125,9 @@ class Repository:
     indexed_at: Optional[datetime] = None
     created_at: datetime = field(default_factory=datetime.utcnow)
     updated_at: datetime = field(default_factory=datetime.utcnow)
+    job_id: Optional[str] = None
+    indexing_mode: Optional[str] = None
+    last_index_error: Optional[str] = None
 
 
 class CodebaseRAGSystem:
@@ -125,10 +137,22 @@ class CodebaseRAGSystem:
         clear_existing_index: bool = False,
         settings: Settings = None,
         read_only: bool = False,
+        cache: Optional[RedisCache] = None,
     ):
         self.settings = settings or Settings.from_env()
         self.repo_fetcher = RepoFetcher(base_dir=repo_dir or self.settings.repo_cache_dir)
         self.parser = CodeParser()
+        self.cache = cache or RedisCache(
+            redis_url=self.settings.redis_url,
+            key_prefix=self.settings.redis_key_prefix,
+            connect_timeout_seconds=self.settings.redis_connect_timeout_seconds,
+            operation_timeout_seconds=self.settings.redis_operation_timeout_seconds,
+            query_embedding_ttl_seconds=self.settings.redis_query_embedding_ttl_seconds,
+            retrieval_ttl_seconds=self.settings.redis_retrieval_ttl_seconds,
+            repo_metadata_ttl_seconds=self.settings.redis_repo_metadata_ttl_seconds,
+            job_ttl_seconds=self.settings.redis_job_ttl_seconds,
+            max_value_bytes=self.settings.redis_max_value_bytes,
+        )
         if self.settings.inference_mode == "sagemaker":
             from src.inference_client import SageMakerInferenceClient
 
@@ -184,9 +208,16 @@ class CodebaseRAGSystem:
         self._repo_path_indexes: Dict[int, tuple[int, "_RepoPathIndex"]] = {}
         self.cancelled_repo_ids = set()
         self.index_locks: Dict[str, Lock] = {}
+        self._process_instance_id = str(uuid4())
+        self._active_jobs: Dict[str, dict] = {}
+        self.jobs: Dict[str, dict] = {}
         self._retrieval_executor = ThreadPoolExecutor(
             max_workers=2,
             thread_name_prefix="cc-retrieval",
+        )
+        self._index_executor = ThreadPoolExecutor(
+            max_workers=max(1, int(getattr(self.settings, "max_concurrent_index_jobs", 2))),
+            thread_name_prefix="cc-indexer",
         )
         if clear_existing_index:
             self.rebuild_indexes()
@@ -207,6 +238,148 @@ class CodebaseRAGSystem:
             self._repo_path_indexes.clear()
             self.indexing_progress.clear()
             self.cancelled_repo_ids.clear()
+            if hasattr(self, "_active_jobs"):
+                self._active_jobs.clear()
+            if hasattr(self, "jobs"):
+                self.jobs.clear()
+
+    def _embedding_model_revision(self) -> str:
+        model = getattr(self.embedder, "model", None)
+        config = getattr(model, "config", None)
+        revision = getattr(config, "_commit_hash", None)
+        if revision:
+            return str(revision)
+        return str(getattr(self.embedder, "model_revision", None) or "default")
+
+    def _reranker_model_revision(self) -> str:
+        reranker = getattr(self.hybrid_search, "reranker", None)
+        config = getattr(reranker, "config", None)
+        revision = getattr(config, "_commit_hash", None)
+        if revision:
+            return str(revision)
+        return "default"
+
+    def _index_config_signature(self) -> str:
+        return canonical_hash(
+            {
+                "embedding_model_id": self.settings.embedding_model_id,
+                "embedding_model_revision": self._embedding_model_revision(),
+                "embedding_dim": self.embedder.get_embedding_dim(),
+                "instruction": DEFAULT_RETRIEVAL_INSTRUCTION,
+                "parser_version": "tree-sitter-v2",
+            }
+        )
+
+    def _retrieval_config_signature(self) -> dict:
+        return {
+            "search_multiplier": int(os.getenv("RAG_SEARCH_MULTIPLIER", "4")),
+            "deep_search_multiplier": int(os.getenv("RAG_DEEP_SEARCH_MULTIPLIER", "8")),
+            "final_source_limit": int(os.getenv("RAG_FINAL_SOURCE_LIMIT", "0")),
+            "reranker_logits_mode": self.settings.reranker_logits_mode,
+            "rerank_batch_size": self.settings.rerank_batch_size,
+            "rerank_max_batch_tokens": int(
+                os.getenv("RAG_RERANK_MAX_BATCH_TOKENS", "16384")
+            ),
+        }
+
+    @staticmethod
+    def _chunk_content_hash(searchable_text: str) -> str:
+        return hashlib.sha256((searchable_text or "").encode("utf-8")).hexdigest()
+
+    def _find_compatible_ready_index(
+        self,
+        repository_key: str,
+        target_revision: Optional[str],
+        config_sig: str,
+    ) -> tuple[Optional[dict], bool]:
+        """Verify committed Qdrant state and check if it matches target commit and config.
+
+        Returns (qdrant_summary_or_None, is_exact_unchanged_match).
+        """
+        cache = getattr(self, "cache", None)
+        cached_meta = cache.get_repo_metadata(repository_key) if cache is not None else None
+        qdrant_summary = self.vector_store.get_repository_index_summary(repository_key)
+        if qdrant_summary is None:
+            if cached_meta is not None and cache is not None:
+                cache.delete_repo_metadata(repository_key)
+            return None, False
+
+        if cache is not None and (
+            cached_meta is None
+            or cached_meta.get("cache_generation") != qdrant_summary.get("cache_generation")
+        ):
+            cache.set_repo_metadata(repository_key, qdrant_summary)
+
+        existing_sig = qdrant_summary.get("index_config_signature")
+        config_compatible = (not existing_sig) or (existing_sig == config_sig)
+        if not config_compatible:
+            return qdrant_summary, False
+
+        existing_rev = (qdrant_summary.get("source_revision") or "").lower()
+        target_rev = (target_revision or "").lower()
+        if target_rev:
+            commit_matches = bool(existing_rev and existing_rev == target_rev)
+        else:
+            # When remote revision could not be resolved offline, preserve reuse
+            # for existing ready indexes unless reindex=True.
+            commit_matches = True
+        return qdrant_summary, commit_matches
+
+    def _load_chunks_for_generation(
+        self,
+        repository_key: str,
+        generation: Optional[str] = None,
+    ) -> List[dict]:
+        with self.repo_lock:
+            for existing in self.repositories.values():
+                if (
+                    existing.repository_key == repository_key
+                    and existing.status == "indexed"
+                    and (not generation or existing.cache_generation == generation)
+                    and existing.id in self.repo_chunks
+                ):
+                    chunks = list(self.repo_chunks[existing.id])
+                    if chunks:
+                        return chunks
+        return self._load_cached_chunks(repository_key, generation=generation)
+
+    def _record_job_state(
+        self,
+        job_id: str,
+        repository_key: str,
+        **updates,
+    ) -> dict:
+        now = datetime.utcnow().isoformat()
+        with self.repo_lock:
+            current = dict(
+                self.jobs.get(job_id)
+                or {
+                    "job_id": job_id,
+                    "repository_key": repository_key,
+                    "process_instance_id": self._process_instance_id,
+                    "created_at": now,
+                }
+            )
+            current.update(updates)
+            current["updated_at"] = now
+            self.jobs[job_id] = current
+            snapshot = dict(current)
+
+        cache = getattr(self, "cache", None)
+        if cache is not None:
+            cache.set_indexing_job(repository_key, snapshot)
+        return snapshot
+
+    def get_job_status(self, job_id: str) -> Optional[dict]:
+        with self.repo_lock:
+            job = self.jobs.get(job_id)
+            if job is not None:
+                return dict(job)
+        return None
+
+    def get_cache_metrics(self) -> dict:
+        cache = getattr(self, "cache", None)
+        return cache.get_metrics() if cache is not None else {"enabled": False, "namespaces": {}}
 
     def create_or_reset_repository(
         self,
@@ -214,14 +387,81 @@ class CodebaseRAGSystem:
         session_key: str,
         reindex: bool = False,
     ) -> Repository:
-        info = self.repo_fetcher.parse_github_url(github_url)
-        repository_key = self._build_repository_key(info)
+        resolved = self.repo_fetcher.resolve_remote_revision(github_url)
+        repository_key = self._build_repository_key(resolved)
         registry_key = self._build_registry_key(session_key, repository_key)
-        cached_chunks = (
-            []
-            if reindex
-            else self._load_cached_chunks(repository_key)
-        )
+        target_revision = resolved.get("source_revision")
+        config_sig = self._index_config_signature()
+
+        with self.repo_lock:
+            self._cleanup_expired_sessions()
+            active_job = self._active_jobs.get(repository_key)
+            if (
+                active_job is not None
+                and not active_job["future"].done()
+                and (not reindex or active_job.get("target_revision") == target_revision)
+            ):
+                repo_id = self.repository_registry.get(registry_key)
+                repo = self.repositories.get(repo_id) if repo_id else None
+                if repo is None:
+                    repo = Repository(
+                        id=self.next_repo_id,
+                        github_url=registry_key,
+                        source_url=github_url,
+                        session_key=session_key,
+                        session_expires_at=self._session_expiry(),
+                        owner=resolved["owner"],
+                        name=resolved["repo"],
+                        branch=resolved["branch"],
+                        repository_key=repository_key,
+                        source_revision=target_revision,
+                        status="queued",
+                        job_id=active_job["job_id"],
+                        indexing_mode=active_job.get("indexing_mode"),
+                    )
+                    self.next_repo_id += 1
+                    self.repositories[repo.id] = repo
+                    self.repository_registry[registry_key] = repo.id
+                else:
+                    repo.session_expires_at = self._session_expiry()
+                    repo.job_id = active_job["job_id"]
+                    repo.indexing_mode = active_job.get("indexing_mode")
+                    self._mark_repo_updated(repo)
+                self.cancelled_repo_ids.discard(repo.id)
+                active_job["repo_ids"].add(repo.id)
+                return repo
+
+        ready_summary = None
+        exact_reuse = False
+        cached_chunks: List[dict] = []
+        if not reindex:
+            ready_summary, exact_reuse = self._find_compatible_ready_index(
+                repository_key,
+                target_revision,
+                config_sig,
+            )
+            if exact_reuse and ready_summary is not None:
+                cached_chunks = self._load_chunks_for_generation(
+                    repository_key,
+                    generation=ready_summary.get("cache_generation"),
+                )
+
+        # Recover cleanly if Redis holds stale job state from a terminated process.
+        cache = getattr(self, "cache", None)
+        if cache is not None:
+            prior_job = cache.get_indexing_job(repository_key)
+            if (
+                prior_job
+                and prior_job.get("status") in {"queued", "indexing"}
+                and prior_job.get("process_instance_id") != self._process_instance_id
+            ):
+                self._record_job_state(
+                    str(prior_job.get("job_id") or uuid4()),
+                    repository_key,
+                    status="interrupted",
+                    error_message="Previous indexing worker exited before completion",
+                )
+
         with self.repo_lock:
             self._cleanup_expired_sessions()
             repo_id = self.repository_registry.get(registry_key)
@@ -238,10 +478,11 @@ class CodebaseRAGSystem:
                     source_url=github_url,
                     session_key=session_key,
                     session_expires_at=self._session_expiry(),
-                    owner=info["owner"],
-                    name=info["repo"],
-                    branch=info["branch"],
+                    owner=resolved["owner"],
+                    name=resolved["repo"],
+                    branch=resolved["branch"],
                     repository_key=repository_key,
+                    source_revision=target_revision,
                     status="queued",
                 )
                 self.next_repo_id += 1
@@ -252,38 +493,100 @@ class CodebaseRAGSystem:
                 repo.source_url = github_url
                 repo.session_key = session_key
                 repo.session_expires_at = self._session_expiry()
-                repo.owner = info["owner"]
-                repo.name = info["repo"]
-                repo.branch = info["branch"]
+                repo.owner = resolved["owner"]
+                repo.name = resolved["repo"]
+                repo.branch = resolved["branch"]
                 repo.repository_key = repository_key
+                if target_revision:
+                    repo.source_revision = target_revision
                 self._mark_repo_updated(repo)
                 self.cancelled_repo_ids.discard(repo.id)
 
             repo.reindex_requested = bool(reindex)
             repo.error_message = None
+            repo.last_index_error = None
             self.indexing_progress.pop(repo.id, None)
 
             if cached_chunks:
+                repo.indexing_mode = "reused"
+                repo.job_id = None
                 self._hydrate_repository(repo, cached_chunks, cache_hit=True)
             else:
+                has_compatible_prior = bool(
+                    not reindex
+                    and ready_summary is not None
+                    and (
+                        not ready_summary.get("index_config_signature")
+                        or ready_summary.get("index_config_signature") == config_sig
+                    )
+                )
+                repo.indexing_mode = "incremental" if has_compatible_prior else "full"
                 repo.status = "queued"
                 repo.cache_hit = False
-                if not reindex:
+                job_id = str(uuid4())
+                repo.job_id = job_id
+                # Preserve any prior valid generation in memory until the new
+                # generation activates so concurrent queries remain safe.
+                if not reindex and repo.cache_generation is None:
                     repo.file_count = 0
                     repo.chunk_count = 0
                     repo.indexed_at = None
-                    repo.cache_generation = None
                     self.hybrid_search.remove_repository(repo.id)
                     self.repo_chunks.pop(repo.id, None)
+                    self._repo_path_indexes.pop(repo.id, None)
 
-            return repo
+        if not cached_chunks and repo.job_id:
+            self._record_job_state(
+                repo.job_id,
+                repository_key,
+                repo_id=repo.id,
+                owner=repo.owner,
+                name=repo.name,
+                branch=repo.branch,
+                target_revision=target_revision,
+                indexing_mode=repo.indexing_mode,
+                status="queued",
+                phase="queued",
+                message="Queued for repository indexing",
+            )
+
+        return repo
+
+    def submit_indexing_job(self, repo_id: int) -> Optional[dict]:
+        """Submit repository indexing onto the bounded worker pool, preventing duplicates."""
+        with self.repo_lock:
+            repo = self.repositories.get(repo_id)
+            if repo is None:
+                return None
+            if repo.status == "indexed" and not repo.reindex_requested:
+                return None
+
+            active = self._active_jobs.get(repo.repository_key)
+            if active is not None and not active["future"].done():
+                active["repo_ids"].add(repo.id)
+                repo.job_id = active["job_id"]
+                repo.indexing_mode = active.get("indexing_mode") or repo.indexing_mode
+                return self.jobs.get(active["job_id"])
+
+            job_id = repo.job_id or str(uuid4())
+            repo.job_id = job_id
+            future = self._index_executor.submit(self.index_repository, repo.id)
+            self._active_jobs[repo.repository_key] = {
+                "job_id": job_id,
+                "target_revision": repo.source_revision,
+                "indexing_mode": repo.indexing_mode,
+                "future": future,
+                "repo_ids": {repo.id},
+            }
+        return self.get_job_status(job_id)
 
     def index_repository(self, repo_id: int):
         with self.repo_lock:
             repo = self.repositories.get(repo_id)
             if repo is None:
                 return
-            index_lock = self.index_locks.setdefault(repo.repository_key, Lock())
+            repository_key = repo.repository_key
+            index_lock = self.index_locks.setdefault(repository_key, Lock())
 
         with index_lock:
             with self.repo_lock:
@@ -294,12 +597,237 @@ class CodebaseRAGSystem:
                 # repository while this task waited for the per-repo lock.
                 if repo.status == "indexed" and not repo.reindex_requested:
                     return
-            self._index_repository(repo_id)
+            try:
+                self._index_repository(repo_id)
+            finally:
+                with self.repo_lock:
+                    active = self._active_jobs.get(repository_key)
+                    if active is not None and repo_id in active.get("repo_ids", set()):
+                        self._active_jobs.pop(repository_key, None)
+
+    def _prepare_chunks_for_indexing(
+        self,
+        *,
+        repo: Repository,
+        repository_key: str,
+        local_path: str,
+        source_files: List[Path],
+        config_sig: str,
+        parsing_profile: dict,
+        filtering_profile: dict,
+    ) -> tuple[List[dict], int, dict]:
+        """Build target chunk payloads using full parsing or commit-aware incremental diffing."""
+        total_files = len(source_files)
+        root_resolved = Path(local_path).resolve()
+        file_entries: List[tuple[Path, str]] = []
+        for file_path in source_files:
+            rel_path = str(file_path.resolve().relative_to(root_resolved))
+            file_entries.append((file_path, rel_path))
+
+        ready_summary = None
+        if not repo.reindex_requested:
+            ready_summary, _ = self._find_compatible_ready_index(
+                repository_key,
+                repo.source_revision,
+                config_sig,
+            )
+
+        prev_chunks: List[dict] = []
+        can_incremental = bool(
+            ready_summary is not None
+            and (
+                not ready_summary.get("index_config_signature")
+                or ready_summary.get("index_config_signature") == config_sig
+            )
+        )
+        if can_incremental:
+            prev_chunks = self._load_chunks_for_generation(
+                repository_key,
+                generation=ready_summary.get("cache_generation"),
+            )
+            if not prev_chunks:
+                can_incremental = False
+
+        if not can_incremental:
+            chunk_payloads, file_count = self._parse_files_batch(
+                repo_id=repo.id,
+                file_entries=file_entries,
+                local_path=local_path,
+                total_files=total_files,
+                parsing_profile=parsing_profile,
+                progress_offset=0,
+            )
+            return chunk_payloads, file_count, {
+                "indexing_mode": "full",
+                "files_reused": 0,
+                "files_parsed": total_files,
+                "files_deleted": 0,
+                "diff_strategy": "full",
+            }
+
+        prev_chunks_by_file: Dict[str, List[dict]] = {}
+        prev_file_hashes: Dict[str, str] = {}
+        prev_chunks_by_hash: Dict[str, List[dict]] = {}
+        for item in prev_chunks:
+            rel = str(item.get("file_path") or "")
+            if not rel:
+                continue
+            prev_chunks_by_file.setdefault(rel, []).append(item)
+            if item.get("file_hash") and rel not in prev_file_hashes:
+                prev_file_hashes[rel] = str(item["file_hash"])
+            c_hash = str(
+                item.get("chunk_hash")
+                or self._chunk_content_hash(item.get("searchable_text") or "")
+            )
+            item_with_hash = {**item, "chunk_hash": c_hash}
+            prev_chunks_by_hash.setdefault(c_hash, []).append(item_with_hash)
+
+        diff = self.repo_fetcher.get_changed_files(
+            local_path,
+            ready_summary.get("source_revision"),
+            repo.source_revision,
+        )
+        current_rel_set = {rel for _, rel in file_entries}
+        files_to_parse: List[tuple[Path, str, Optional[str]]] = []
+        reused_chunks: List[dict] = []
+        reused_file_count = 0
+        files_deleted = len(set(prev_chunks_by_file) - current_rel_set)
+        diff_strategy = "git_diff" if diff is not None else "file_manifest"
+
+        if diff is not None:
+            changed_paths = (
+                set(diff.get("added", []))
+                | set(diff.get("modified", []))
+                | {new_p for _, new_p in diff.get("renamed", [])}
+            )
+            for file_path, rel_path in file_entries:
+                if rel_path in changed_paths or rel_path not in prev_chunks_by_file:
+                    files_to_parse.append((file_path, rel_path, None))
+                else:
+                    carried = [
+                        {
+                            **old_chunk,
+                            "chunk_hash": old_chunk.get("chunk_hash")
+                            or self._chunk_content_hash(old_chunk.get("searchable_text") or ""),
+                            "reusable_point_id": old_chunk.get("id"),
+                        }
+                        for old_chunk in prev_chunks_by_file[rel_path]
+                    ]
+                    reused_chunks.extend(carried)
+                    reused_file_count += 1
+        else:
+            for file_path, rel_path in file_entries:
+                file_hash = self.repo_fetcher.file_content_hash(file_path)
+                if (
+                    rel_path in prev_chunks_by_file
+                    and prev_file_hashes.get(rel_path) == file_hash
+                ):
+                    carried = [
+                        {
+                            **old_chunk,
+                            "file_hash": file_hash,
+                            "chunk_hash": old_chunk.get("chunk_hash")
+                            or self._chunk_content_hash(old_chunk.get("searchable_text") or ""),
+                            "reusable_point_id": old_chunk.get("id"),
+                        }
+                        for old_chunk in prev_chunks_by_file[rel_path]
+                    ]
+                    reused_chunks.extend(carried)
+                    reused_file_count += 1
+                else:
+                    files_to_parse.append((file_path, rel_path, file_hash))
+
+        parsed_chunks, parsed_file_count = self._parse_files_batch(
+            repo_id=repo.id,
+            file_entries=[(fp, rp) for fp, rp, _ in files_to_parse],
+            local_path=local_path,
+            total_files=total_files,
+            parsing_profile=parsing_profile,
+            progress_offset=reused_file_count,
+            precomputed_hashes={
+                rp: fh for _, rp, fh in files_to_parse if fh is not None
+            },
+        )
+        for chunk in parsed_chunks:
+            c_hash = chunk["chunk_hash"]
+            candidates = prev_chunks_by_hash.get(c_hash)
+            if candidates:
+                matched = next(
+                    (c for c in candidates if c.get("file_path") == chunk.get("file_path")),
+                    candidates[0],
+                )
+                chunk["reusable_point_id"] = matched.get("id")
+
+        combined_chunks = reused_chunks + parsed_chunks
+        return combined_chunks, reused_file_count + parsed_file_count, {
+            "indexing_mode": "incremental",
+            "files_reused": reused_file_count,
+            "files_parsed": len(files_to_parse),
+            "files_deleted": files_deleted,
+            "diff_strategy": diff_strategy,
+        }
+
+    def _parse_files_batch(
+        self,
+        *,
+        repo_id: int,
+        file_entries: List[tuple[Path, str]],
+        local_path: str,
+        total_files: int,
+        parsing_profile: dict,
+        progress_offset: int = 0,
+        precomputed_hashes: Optional[Dict[str, str]] = None,
+    ) -> tuple[List[dict], int]:
+        chunk_payloads: List[dict] = []
+        file_count = 0
+        precomputed_hashes = precomputed_hashes or {}
+        for offset_index, (file_path, rel_path) in enumerate(file_entries, start=1):
+            self._ensure_repo_not_cancelled(repo_id)
+            file_profile = {}
+            file_hash = precomputed_hashes.get(rel_path) or self.repo_fetcher.file_content_hash(
+                file_path
+            )
+            with profile_span("index.file_parse_and_chunk"):
+                file_chunks = self.parser.chunk_file(
+                    str(file_path),
+                    local_path,
+                    profile=file_profile,
+                )
+            parsing_profile["files_parsed"] += 1
+            parsing_profile["file_read_seconds"] += file_profile.get("read_seconds", 0.0)
+            parsing_profile["tree_sitter_seconds"] += file_profile.get("parse_seconds", 0.0)
+            parsing_profile["chunk_generation_seconds"] += file_profile.get(
+                "chunk_seconds", 0.0
+            )
+            if not file_chunks:
+                parsing_profile["files_without_chunks"] += 1
+            else:
+                file_count += 1
+                for chunk in file_chunks:
+                    enriched = dict(chunk)
+                    enriched["file_hash"] = file_hash
+                    enriched["chunk_hash"] = self._chunk_content_hash(
+                        enriched.get("searchable_text") or ""
+                    )
+                    chunk_payloads.append(enriched)
+            processed = progress_offset + offset_index
+            if offset_index == 1 or processed == total_files or offset_index % 25 == 0:
+                self._set_progress(
+                    repo_id,
+                    phase="parsing",
+                    message=f"Parsed {processed}/{total_files} files",
+                    total_files=total_files,
+                    processed_files=processed,
+                    discovered_chunks=len(chunk_payloads),
+                )
+        return chunk_payloads, file_count
 
     def _index_repository(self, repo_id: int):
         clone_info = None
         staged_generation = None
         generation_activated = False
+        job_id = None
+        repository_key = None
         index_started_at = time.perf_counter()
         timings = {}
         filtering_profile = {}
@@ -322,9 +850,18 @@ class CodebaseRAGSystem:
                 repo.session_expires_at = self._session_expiry()
                 self._mark_repo_updated(repo)
                 repository_key = repo.repository_key
+                job_id = repo.job_id or str(uuid4())
+                repo.job_id = job_id
                 staged_generation = str(uuid4())
 
             self._set_progress(repo.id, phase="cloning", message="Cloning repository")
+            self._record_job_state(
+                job_id,
+                repository_key,
+                status="indexing",
+                phase="cloning",
+                message="Cloning repository",
+            )
 
             stage_started_at = time.perf_counter()
             with profile_span("index.clone"):
@@ -337,8 +874,61 @@ class CodebaseRAGSystem:
                 self._ensure_repo_still_exists(repo.id)
                 repo.branch = clone_info["branch"]
                 repo.source_revision = clone_info.get("source_revision")
+                resolved_repo_key = self._build_repository_key(
+                    {
+                        "owner": repo.owner,
+                        "repo": repo.name,
+                        "branch": repo.branch,
+                    }
+                )
+                if resolved_repo_key != repository_key:
+                    repository_key = resolved_repo_key
+                    repo.repository_key = resolved_repo_key
                 repo.local_path = None
                 self._mark_repo_updated(repo)
+
+            config_sig = self._index_config_signature()
+            if not repo.reindex_requested:
+                ready_summary, exact_reuse = self._find_compatible_ready_index(
+                    repository_key,
+                    repo.source_revision,
+                    config_sig,
+                )
+                if exact_reuse and ready_summary is not None:
+                    existing_chunks = self._load_chunks_for_generation(
+                        repository_key,
+                        generation=ready_summary.get("cache_generation"),
+                    )
+                    if existing_chunks:
+                        with self.repo_lock:
+                            matching = [
+                                item
+                                for item in self.repositories.values()
+                                if item.repository_key == repository_key
+                            ]
+                            for item in matching:
+                                item.indexing_mode = "reused"
+                                item.source_revision = repo.source_revision
+                                self._hydrate_repository(
+                                    item,
+                                    list(existing_chunks),
+                                    cache_hit=True,
+                                )
+                        self.repo_fetcher.cleanup_repository(clone_info["local_path"])
+                        self._record_job_state(
+                            job_id,
+                            repository_key,
+                            status="completed",
+                            phase="completed",
+                            indexing_mode="reused",
+                            source_revision=repo.source_revision,
+                            chunks_total=len(existing_chunks),
+                            chunks_reused=len(existing_chunks),
+                            chunks_embedded=0,
+                            message="Reused existing compatible index",
+                        )
+                        return
+
             stage_started_at = time.perf_counter()
             with profile_span("index.file_scanning"):
                 source_files = list(
@@ -367,41 +957,17 @@ class CodebaseRAGSystem:
                 discovered_chunks=0,
             )
 
-            chunk_payloads = []
-            file_count = 0
             parse_started_at = time.perf_counter()
-            for index, file_path in enumerate(source_files, start=1):
-                file_profile = {}
-                with profile_span("index.file_parse_and_chunk"):
-                    file_chunks = self.parser.chunk_file(
-                        str(file_path),
-                        clone_info["local_path"],
-                        profile=file_profile,
-                    )
-                parsing_profile["files_parsed"] += 1
-                parsing_profile["file_read_seconds"] += file_profile.get(
-                    "read_seconds", 0.0
-                )
-                parsing_profile["tree_sitter_seconds"] += file_profile.get(
-                    "parse_seconds", 0.0
-                )
-                parsing_profile["chunk_generation_seconds"] += file_profile.get(
-                    "chunk_seconds", 0.0
-                )
-                if not file_chunks:
-                    parsing_profile["files_without_chunks"] += 1
-                else:
-                    file_count += 1
-                    chunk_payloads.extend(file_chunks)
-                if index == 1 or index == total_files or index % 25 == 0:
-                    self._set_progress(
-                        repo.id,
-                        phase="parsing",
-                        message=f"Parsed {index}/{total_files} files",
-                        total_files=total_files,
-                        processed_files=index,
-                        discovered_chunks=len(chunk_payloads),
-                    )
+            chunk_payloads, file_count, diff_stats = self._prepare_chunks_for_indexing(
+                repo=repo,
+                repository_key=repository_key,
+                local_path=clone_info["local_path"],
+                source_files=source_files,
+                config_sig=config_sig,
+                parsing_profile=parsing_profile,
+                filtering_profile=filtering_profile,
+            )
+            indexing_mode = diff_stats["indexing_mode"]
 
             profile_duration_ms(
                 "index.tree_sitter_parse",
@@ -420,6 +986,9 @@ class CodebaseRAGSystem:
                 (time.perf_counter() - parse_started_at) * 1000,
             )
             profile_observe("index.files_parsed", parsing_profile["files_parsed"])
+            profile_observe("index.files_reused", diff_stats["files_reused"])
+            profile_observe("index.files_deleted", diff_stats["files_deleted"])
+            profile_observe("index.mode", indexing_mode)
             profile_observe("index.chunks", len(chunk_payloads))
             if not chunk_payloads:
                 raise RuntimeError("No supported source-code chunks were found in this repository")
@@ -428,12 +997,25 @@ class CodebaseRAGSystem:
             self._set_progress(
                 repo.id,
                 phase="embedding",
-                message=f"Embedding {total_chunks} chunks",
+                message=f"Processing {total_chunks} chunks ({indexing_mode})",
                 total_files=total_files,
                 processed_files=total_files,
                 discovered_chunks=total_chunks,
                 total_chunks=total_chunks,
                 embedded_chunks=0,
+            )
+            self._record_job_state(
+                job_id,
+                repository_key,
+                status="indexing",
+                phase="embedding",
+                indexing_mode=indexing_mode,
+                total_files=total_files,
+                files_reused=diff_stats["files_reused"],
+                files_parsed=diff_stats["files_parsed"],
+                files_deleted=diff_stats["files_deleted"],
+                total_chunks=total_chunks,
+                message=f"Processing {total_chunks} chunks",
             )
             indexed_at = datetime.utcnow()
             indexed_at_iso = indexed_at.isoformat()
@@ -447,45 +1029,89 @@ class CodebaseRAGSystem:
             peak_gpu_bytes = 0
             total_upsert_calls = 0
             total_upload_seconds = 0.0
+            chunks_reused = 0
+            chunks_embedded = 0
 
             for window_start in range(0, total_chunks, window_size):
                 self._ensure_repo_not_cancelled(repo.id)
                 window_end = min(window_start + window_size, total_chunks)
                 window_indices = list(range(window_start, window_end))
-                if len(window_indices) > 1:
-                    window_indices.sort(
-                        key=lambda idx: len(chunk_payloads[idx]["searchable_text"])
-                    )
-                window_texts = [
-                    chunk_payloads[idx]["searchable_text"] for idx in window_indices
-                ]
 
-                embed_started_at = time.perf_counter()
-                with profile_span("index.embedding"):
-                    window_embeddings = self.embedder.embed_batch(
-                        window_texts,
-                        progress_callback=lambda completed, _total, base=window_start: self._set_progress(
-                            repo.id,
-                            phase="embedding",
-                            message=f"Embedding chunks ({base + completed}/{total_chunks})",
-                            total_files=total_files,
-                            processed_files=total_files,
-                            discovered_chunks=total_chunks,
-                            total_chunks=total_chunks,
-                            embedded_chunks=base + completed,
-                        ),
-                    )
-                total_embed_seconds += time.perf_counter() - embed_started_at
-                self._ensure_repo_not_cancelled(repo.id)
+                reuse_ids_by_idx: Dict[int, str] = {}
+                embed_indices: List[int] = []
+                for idx in window_indices:
+                    reusable_id = chunk_payloads[idx].get("reusable_point_id")
+                    if reusable_id:
+                        reuse_ids_by_idx[idx] = str(reusable_id)
+                    else:
+                        embed_indices.append(idx)
 
-                emb_profile = getattr(self.embedder, "last_profile", {})
-                if emb_profile.get("input_tokens"):
-                    total_input_tokens += int(emb_profile["input_tokens"])
-                if emb_profile.get("gpu_memory_peak_bytes"):
-                    peak_gpu_bytes = max(
-                        peak_gpu_bytes,
-                        int(emb_profile["gpu_memory_peak_bytes"]),
+                reused_vectors = (
+                    self.vector_store.get_vectors_by_ids(list(set(reuse_ids_by_idx.values())))
+                    if reuse_ids_by_idx
+                    else {}
+                )
+                window_vector_map: Dict[int, np.ndarray] = {}
+                for idx, point_id in reuse_ids_by_idx.items():
+                    vec = reused_vectors.get(point_id)
+                    if vec is not None:
+                        window_vector_map[idx] = vec
+                        chunks_reused += 1
+                    else:
+                        embed_indices.append(idx)
+
+                if embed_indices:
+                    if len(embed_indices) > 1:
+                        embed_indices.sort(
+                            key=lambda idx: len(chunk_payloads[idx]["searchable_text"])
+                        )
+                    window_texts = [
+                        chunk_payloads[idx]["searchable_text"] for idx in embed_indices
+                    ]
+                    embed_started_at = time.perf_counter()
+                    with profile_span("index.embedding"):
+                        new_embeddings = self.embedder.embed_batch(
+                            window_texts,
+                            progress_callback=lambda completed, _total, base=window_start: self._set_progress(
+                                repo.id,
+                                phase="embedding",
+                                message=f"Embedding chunks ({base + completed}/{total_chunks})",
+                                total_files=total_files,
+                                processed_files=total_files,
+                                discovered_chunks=total_chunks,
+                                total_chunks=total_chunks,
+                                embedded_chunks=base + completed,
+                            ),
+                        )
+                    total_embed_seconds += time.perf_counter() - embed_started_at
+                    self._ensure_repo_not_cancelled(repo.id)
+
+                    emb_profile = getattr(self.embedder, "last_profile", {})
+                    if emb_profile.get("input_tokens"):
+                        total_input_tokens += int(emb_profile["input_tokens"])
+                    if emb_profile.get("gpu_memory_peak_bytes"):
+                        peak_gpu_bytes = max(
+                            peak_gpu_bytes,
+                            int(emb_profile["gpu_memory_peak_bytes"]),
+                        )
+                    for pos, orig_idx in enumerate(embed_indices):
+                        window_vector_map[orig_idx] = new_embeddings[pos]
+                        chunks_embedded += 1
+                else:
+                    self._set_progress(
+                        repo.id,
+                        phase="embedding",
+                        message=f"Reusing cached vectors ({window_end}/{total_chunks})",
+                        total_files=total_files,
+                        processed_files=total_files,
+                        discovered_chunks=total_chunks,
+                        total_chunks=total_chunks,
+                        embedded_chunks=window_end,
                     )
+
+                window_embeddings = np.vstack(
+                    [window_vector_map[idx] for idx in window_indices]
+                ).astype("float32")
 
                 meta_started_at = time.perf_counter()
                 window_metadata = [
@@ -499,6 +1125,10 @@ class CodebaseRAGSystem:
                         "repository_name": repo.name,
                         "branch": repo.branch,
                         "source_revision": repo.source_revision,
+                        "index_config_signature": config_sig,
+                        "repo_file_count": file_count,
+                        "file_hash": chunk_payloads[idx].get("file_hash", ""),
+                        "chunk_hash": chunk_payloads[idx].get("chunk_hash", ""),
                         "file_path": chunk_payloads[idx]["file_path"],
                         "language": chunk_payloads[idx]["language"],
                         "symbol_name": chunk_payloads[idx]["symbol_name"],
@@ -532,13 +1162,17 @@ class CodebaseRAGSystem:
             timings["embedding_seconds"] = total_embed_seconds
             timings["metadata_preparation_seconds"] = total_meta_seconds
             timings["qdrant_upserts_seconds"] = total_upsert_seconds
+            profile_observe("index.chunks_reused", chunks_reused)
+            profile_observe("index.chunks_embedded", chunks_embedded)
             profile_observe(
                 "index.embedding_input_tokens",
                 total_input_tokens or None,
             )
             profile_observe(
                 "index.embedding_chunks_per_second",
-                total_chunks / total_embed_seconds if total_embed_seconds > 0 else None,
+                chunks_embedded / total_embed_seconds
+                if total_embed_seconds > 0 and chunks_embedded
+                else None,
             )
             profile_observe(
                 "index.embedding_tokens_per_second",
@@ -575,11 +1209,13 @@ class CodebaseRAGSystem:
                 created_rows.append(row)
 
             serialized = [self._serialize_chunk(chunk) for chunk in created_rows]
+            path_index = self._build_path_index(serialized)
             self._ensure_repo_not_cancelled(repo.id)
             with profile_span("index.qdrant_activation"):
                 self.vector_store.activate_repository_generation(
                     repository_key,
                     staged_generation,
+                    expected_count=len(created_rows),
                 )
             generation_activated = True
             with self.repo_lock:
@@ -591,6 +1227,7 @@ class CodebaseRAGSystem:
                 for item in matching_repositories:
                     item.status = "indexed"
                     item.error_message = None
+                    item.last_index_error = None
                     item.file_count = file_count
                     item.chunk_count = len(created_rows)
                     item.indexed_at = indexed_at
@@ -598,14 +1235,60 @@ class CodebaseRAGSystem:
                     item.cache_hit = item.id != repo.id
                     item.reindex_requested = False
                     item.branch = repo.branch
+                    item.source_revision = repo.source_revision
+                    item.indexing_mode = indexing_mode
                     item.session_expires_at = self._session_expiry()
                     self._mark_repo_updated(item)
                     self.repo_chunks[item.id] = list(serialized)
                     self.indexing_progress.pop(item.id, None)
-            path_index = self._build_path_index(serialized)
-            for item in matching_repositories:
-                self._repo_path_indexes[item.id] = (len(serialized), path_index)
-                self.hybrid_search.build_for_repository(item.id, serialized)
+                    self._repo_path_indexes[item.id] = (
+                        len(serialized),
+                        path_index,
+                        staged_generation,
+                    )
+                    self.hybrid_search.build_for_repository(
+                        item.id,
+                        serialized,
+                        generation=staged_generation,
+                    )
+            cache = getattr(self, "cache", None)
+            if cache is not None:
+                cache.invalidate_repository(repository_key)
+                cache.set_repo_metadata(
+                    repository_key,
+                    {
+                        "repository_key": repository_key,
+                        "owner": repo.owner,
+                        "repository_name": repo.name,
+                        "source_url": source_url,
+                        "branch": repo.branch,
+                        "source_revision": repo.source_revision,
+                        "cache_generation": staged_generation,
+                        "index_config_signature": config_sig,
+                        "status": "indexed",
+                        "file_count": file_count,
+                        "chunk_count": len(created_rows),
+                        "indexed_at": indexed_at_iso,
+                        "updated_at": datetime.utcnow().isoformat(),
+                    },
+                )
+            self._record_job_state(
+                job_id,
+                repository_key,
+                status="completed",
+                phase="completed",
+                indexing_mode=indexing_mode,
+                source_revision=repo.source_revision,
+                cache_generation=staged_generation,
+                file_count=file_count,
+                chunk_count=len(created_rows),
+                chunks_reused=chunks_reused,
+                chunks_embedded=chunks_embedded,
+                files_reused=diff_stats["files_reused"],
+                files_parsed=diff_stats["files_parsed"],
+                files_deleted=diff_stats["files_deleted"],
+                message="Indexing completed",
+            )
             timings["metadata_persistence_seconds"] = (
                 time.perf_counter() - stage_started_at
             )
@@ -642,7 +1325,7 @@ class CodebaseRAGSystem:
             if (
                 staged_generation
                 and not generation_activated
-                and "repository_key" in locals()
+                and repository_key is not None
             ):
                 try:
                     self.vector_store.remove_generation(repository_key, staged_generation)
@@ -657,7 +1340,7 @@ class CodebaseRAGSystem:
                         ),
                     )
             fallback_chunks = []
-            if "repository_key" in locals():
+            if repository_key is not None:
                 try:
                     fallback_chunks = self._load_cached_chunks(repository_key)
                 except Exception:
@@ -669,13 +1352,26 @@ class CodebaseRAGSystem:
                         self._delete_repositories([repo], track_cancellation=False)
                     elif fallback_chunks:
                         self._hydrate_repository(repo, fallback_chunks, cache_hit=True)
+                        repo.last_index_error = str(exc)
                         recovered_from_cache = True
                     else:
                         self.hybrid_search.remove_repository(repo_id)
                         self.repo_chunks.pop(repo_id, None)
+                        self._repo_path_indexes.pop(repo_id, None)
                         repo.status = "failed"
                         repo.error_message = str(exc)
+                        repo.last_index_error = str(exc)
                         self._mark_repo_updated(repo)
+            if job_id and repository_key:
+                self._record_job_state(
+                    job_id,
+                    repository_key,
+                    status="failed",
+                    phase="failed",
+                    error_message=str(exc),
+                    preserved_prior_index=recovered_from_cache,
+                    message="Repository indexing failed",
+                )
             try:
                 if clone_info:
                     self.repo_fetcher.cleanup_repository(clone_info["local_path"])
@@ -791,6 +1487,23 @@ class CodebaseRAGSystem:
                     if repo_id in self.repo_chunks
                     else None
                 )
+            repo_generation = repo.cache_generation
+            repo_revision = repo.source_revision
+            repo_branch = repo.branch
+            repo_key = repo.repository_key
+            repo_ready = (repo.status == "indexed") or (
+                repo_chunks is not None and repo_generation is not None
+            )
+            path_index_snapshot = None
+            if hasattr(self, "_repo_path_indexes"):
+                path_entry = self._repo_path_indexes.get(repo_id)
+                if (
+                    path_entry is not None
+                    and repo_chunks is not None
+                    and path_entry[0] == len(repo_chunks)
+                    and (len(path_entry) < 3 or path_entry[2] == repo_generation)
+                ):
+                    path_index_snapshot = path_entry[1]
             self._touch_session(session_key)
 
         with profile_span("query.history_normalization"):
@@ -831,7 +1544,7 @@ class CodebaseRAGSystem:
                 answer["conversation_trace"] = dict(trace)
             return answer
 
-        if repo.status != "indexed":
+        if not repo_ready:
             raise ValueError("Repository is not ready for questions yet")
         if repo_chunks is None:
             raise ValueError("Session cache expired. Re-index the repository and try again.")
@@ -858,6 +1571,8 @@ class CodebaseRAGSystem:
         # translated copies of the same documentation and many chunks from a
         # single file; those copies must not consume the candidate budget.
         fetch_depth = min(max(search_depth * 3, search_depth), 300, len(repo_chunks))
+        configured_source_limit = int(os.getenv("RAG_FINAL_SOURCE_LIMIT", str(top_k)))
+        final_top_k = max(1, min(top_k, configured_source_limit))
 
         # Conversation references have already been resolved in rewritten_query.
         # The retrieval query builder remains responsible only for search-oriented
@@ -866,157 +1581,227 @@ class CodebaseRAGSystem:
             retrieval_query = self._build_retrieval_query(rewritten_query, [])
         trace["retrieval_query"] = retrieval_query
 
-        with profile_span("query.embedding"):
-            query_embedding = self.embedder.embed_text(retrieval_query)
+        cache = getattr(self, "cache", None)
+        settings = getattr(self, "settings", None)
+        retrieval_cache_key = None
+        cached_retrieval = None
+        if cache is not None and cache.enabled:
+            repo_epoch = cache.get_repo_epoch(repo_key)
+            retrieval_cache_key = cache.build_retrieval_key(
+                repository_key=repo_key,
+                branch=repo_branch,
+                source_revision=repo_revision,
+                cache_generation=repo_generation,
+                repo_epoch=repo_epoch,
+                question=question,
+                rewritten_query=rewritten_query,
+                retrieval_query=retrieval_query,
+                history=normalized_history,
+                top_k=top_k,
+                final_top_k=final_top_k,
+                question_intent=question_intent,
+                retrieval_config=self._retrieval_config_signature(),
+                model_versions={
+                    "embedding_model_id": settings.embedding_model_id
+                    if settings
+                    else getattr(self.embedder, "model_name", "unknown"),
+                    "embedding_model_revision": self._embedding_model_revision(),
+                    "reranker_model_id": settings.reranker_model_id
+                    if settings
+                    else getattr(self.hybrid_search, "reranker_model_name", "unknown"),
+                    "reranker_model_revision": self._reranker_model_revision(),
+                },
+                debug_retrieval=debug_retrieval,
+                index_schema_version=INDEX_SCHEMA_VERSION,
+            )
+            cached_retrieval = cache.get_retrieval_result(retrieval_cache_key)
 
-        def _run_lexical_and_path():
-            with profile_span("retrieval.bm25"):
-                lex = self.hybrid_search.bm25_search(
-                    repo_chunks,
-                    retrieval_query,
-                    top_k=fetch_depth,
-                    repo_id=repo_id,
+        if cached_retrieval is not None:
+            final_sources = cached_retrieval.get("final_sources", [])
+            retrieval_debug = cached_retrieval.get("retrieval_debug", [])
+            profile_observe("retrieval.cache_hit", True)
+            profile_observe("retrieval.candidates_selected", len(final_sources))
+        else:
+            profile_observe("retrieval.cache_hit", False)
+            query_embedding = None
+            emb_cache_key = None
+            expected_dim = self.embedder.get_embedding_dim()
+            if cache is not None and cache.enabled:
+                emb_cache_key = cache.build_query_embedding_key(
+                    prepared_query=retrieval_query,
+                    model_id=settings.embedding_model_id
+                    if settings
+                    else getattr(self.embedder, "model_name", "unknown"),
+                    model_revision=self._embedding_model_revision(),
+                    embedding_dim=expected_dim,
+                    instruction=DEFAULT_RETRIEVAL_INSTRUCTION,
                 )
-            with profile_span("retrieval.bm25_candidate_deduplication"):
-                lex = self._deduplicate_candidates(lex, search_depth)
-            with profile_span("retrieval.path_intent"):
-                p_hits = self._path_intent_search(
-                    repo_chunks,
+                query_embedding = cache.get_query_embedding(
+                    emb_cache_key,
+                    expected_dim=expected_dim,
+                )
+            if query_embedding is None:
+                with profile_span("query.embedding"):
+                    query_embedding = self.embedder.embed_text(retrieval_query)
+                if cache is not None and cache.enabled and emb_cache_key is not None:
+                    cache.set_query_embedding(emb_cache_key, query_embedding)
+
+            def _run_lexical_and_path():
+                with profile_span("retrieval.bm25"):
+                    lex = self.hybrid_search.bm25_search(
+                        repo_chunks,
+                        retrieval_query,
+                        top_k=fetch_depth,
+                        repo_id=repo_id,
+                        generation=repo_generation,
+                    )
+                with profile_span("retrieval.bm25_candidate_deduplication"):
+                    lex = self._deduplicate_candidates(lex, search_depth)
+                with profile_span("retrieval.path_intent"):
+                    p_hits = self._path_intent_search(
+                        repo_chunks,
+                        rewritten_query,
+                        retrieval_query,
+                        top_k=search_depth,
+                        repo_id=repo_id,
+                        path_index=path_index_snapshot,
+                        generation=repo_generation,
+                    )
+                return lex, p_hits
+
+            executor = getattr(self, "_retrieval_executor", None)
+            lexical_future = (
+                executor.submit(contextvars.copy_context().run, _run_lexical_and_path)
+                if executor is not None
+                else None
+            )
+
+            semantic_hits = []
+            with profile_span("retrieval.qdrant_dense"):
+                dense_results = self.vector_store.search(
+                    query_embedding,
+                    k=fetch_depth,
+                    repository_key=repo_key,
+                    generation=repo_generation,
+                )
+            with profile_span("retrieval.dense_candidate_materialization"):
+                for score, meta in dense_results:
+                    serialized = dict(meta)
+                    serialized["semantic_score"] = score
+                    semantic_hits.append(serialized)
+            with profile_span("retrieval.dense_candidate_deduplication"):
+                semantic_hits = self._deduplicate_candidates(semantic_hits, search_depth)
+
+            if lexical_future is not None:
+                lexical_hits, path_hits = lexical_future.result()
+            else:
+                lexical_hits, path_hits = _run_lexical_and_path()
+
+            with profile_span("retrieval.semantic_normalization"):
+                semantic_hits = self.hybrid_search.normalize_semantic_results(semantic_hits)
+            with profile_span("retrieval.initial_rank_maps"):
+                semantic_ranks = self._rank_map(semantic_hits)
+                lexical_ranks = self._rank_map(lexical_hits)
+
+            with profile_span("retrieval.candidate_fusion"):
+                fused = self.hybrid_search.reciprocal_rank_fusion(
+                    lexical_hits, semantic_hits, top_k=search_depth
+                )
+            with profile_span("retrieval.fused_rank_map"):
+                fused_ranks = self._rank_map(fused)
+
+            with profile_span("retrieval.path_rank_map"):
+                path_ranks = self._rank_map(path_hits)
+
+            with profile_span("retrieval.fusion_merge"):
+                merged = self._merge_ranked_candidates(
+                    fused,
+                    path_hits,
+                    top_k=search_depth,
+                )
+
+            rerank_query = (
+                retrieval_query
+                if question_intent in deep_search_intents
+                else rewritten_query
+            )
+
+            rerank_pool = min(len(merged), max(50, top_k * 8))
+            with profile_span("retrieval.reranking"):
+                reranked = self.hybrid_search.rerank(
+                    rerank_query,
+                    merged,
+                    top_k=rerank_pool,
+                )
+            with profile_span("retrieval.reranked_rank_map"):
+                rerank_ranks = self._rank_map(reranked)
+
+            with profile_span("retrieval.evidence_prioritization"):
+                prioritized = self._prioritize_results(
                     rewritten_query,
                     retrieval_query,
-                    top_k=search_depth,
-                    repo_id=repo_id,
+                    reranked,
+                    top_k=rerank_pool,
                 )
-            return lex, p_hits
+            with profile_span("retrieval.prioritized_rank_map"):
+                prioritized_ranks = self._rank_map(prioritized)
 
-        executor = getattr(self, "_retrieval_executor", None)
-        lexical_future = (
-            executor.submit(contextvars.copy_context().run, _run_lexical_and_path)
-            if executor is not None
-            else None
-        )
+            with profile_span("retrieval.evidence_selection"):
+                final_sources = self._select_answer_sources(
+                    rewritten_query,
+                    prioritized,
+                    top_k=final_top_k,
+                )
+            with profile_span("retrieval.final_rank_map"):
+                final_ranks = self._rank_map(final_sources)
+            profile_observe("retrieval.candidates_dense", len(semantic_hits))
+            profile_observe("retrieval.candidates_bm25", len(lexical_hits))
+            profile_observe("retrieval.candidates_fused", len(fused))
+            profile_observe("retrieval.candidates_reranked", len(reranked))
+            profile_observe("retrieval.candidates_selected", len(final_sources))
 
-        semantic_hits = []
-        with profile_span("retrieval.qdrant_dense"):
-            dense_results = self.vector_store.search(
-                query_embedding,
-                k=fetch_depth,
-                repository_key=repo.repository_key,
-            )
-        with profile_span("retrieval.dense_candidate_materialization"):
-            for score, meta in dense_results:
-                serialized = dict(meta)
-                serialized["semantic_score"] = score
-                semantic_hits.append(serialized)
-        with profile_span("retrieval.dense_candidate_deduplication"):
-            semantic_hits = self._deduplicate_candidates(semantic_hits, search_depth)
+            retrieval_debug = []
+            if debug_retrieval:
+                all_candidates = {}
+                for stage_items in (semantic_hits, lexical_hits, fused, path_hits, merged, reranked, prioritized, final_sources):
+                    for item in stage_items:
+                        all_candidates[item["id"]] = {**all_candidates.get(item["id"], {}), **item}
 
-        if lexical_future is not None:
-            lexical_hits, path_hits = lexical_future.result()
-        else:
-            lexical_hits, path_hits = _run_lexical_and_path()
+                for chunk_id, item in all_candidates.items():
+                    retrieval_debug.append(
+                        {
+                            "id": chunk_id,
+                            "file_path": item.get("file_path"),
+                            "symbol_name": item.get("symbol_name"),
+                            "semantic_rank": semantic_ranks.get(chunk_id),
+                            "bm25_rank": lexical_ranks.get(chunk_id),
+                            "fused_rank": fused_ranks.get(chunk_id),
+                            "path_rank": path_ranks.get(chunk_id),
+                            "rerank_rank": rerank_ranks.get(chunk_id),
+                            "prioritized_rank": prioritized_ranks.get(chunk_id),
+                            "final_rank": final_ranks.get(chunk_id),
+                            "semantic_score": item.get("semantic_score"),
+                            "bm25_score": item.get("bm25_score"),
+                            "rrf_score": item.get("rrf_score"),
+                            "path_score": item.get("path_score"),
+                            "rerank_score": item.get("rerank_score"),
+                            "final_score": item.get("final_score"),
+                        }
+                    )
 
-        with profile_span("retrieval.semantic_normalization"):
-            semantic_hits = self.hybrid_search.normalize_semantic_results(semantic_hits)
-        with profile_span("retrieval.initial_rank_maps"):
-            semantic_ranks = self._rank_map(semantic_hits)
-            lexical_ranks = self._rank_map(lexical_hits)
-
-        with profile_span("retrieval.candidate_fusion"):
-            fused = self.hybrid_search.reciprocal_rank_fusion(
-                lexical_hits, semantic_hits, top_k=search_depth
-            )
-        with profile_span("retrieval.fused_rank_map"):
-            fused_ranks = self._rank_map(fused)
-
-        with profile_span("retrieval.path_rank_map"):
-            path_ranks = self._rank_map(path_hits)
-
-        with profile_span("retrieval.fusion_merge"):
-            merged = self._merge_ranked_candidates(
-                fused,
-                path_hits,
-                top_k=search_depth,
-            )
-
-        rerank_query = (
-            retrieval_query
-            if question_intent in deep_search_intents
-            else rewritten_query
-        )
-
-        rerank_pool = min(len(merged), max(50, top_k * 8))
-        with profile_span("retrieval.reranking"):
-            reranked = self.hybrid_search.rerank(
-                rerank_query,
-                merged,
-                top_k=rerank_pool,
-            )
-        with profile_span("retrieval.reranked_rank_map"):
-            rerank_ranks = self._rank_map(reranked)
-
-        with profile_span("retrieval.evidence_prioritization"):
-            prioritized = self._prioritize_results(
-                rewritten_query,
-                retrieval_query,
-                reranked,
-                top_k=rerank_pool,
-            )
-        with profile_span("retrieval.prioritized_rank_map"):
-            prioritized_ranks = self._rank_map(prioritized)
-
-        configured_source_limit = int(os.getenv("RAG_FINAL_SOURCE_LIMIT", str(top_k)))
-        final_top_k = max(1, min(top_k, configured_source_limit))
-        with profile_span("retrieval.evidence_selection"):
-            final_sources = self._select_answer_sources(
-                rewritten_query,
-                prioritized,
-                top_k=final_top_k,
-            )
-        with profile_span("retrieval.final_rank_map"):
-            final_ranks = self._rank_map(final_sources)
-        profile_observe("retrieval.candidates_dense", len(semantic_hits))
-        profile_observe("retrieval.candidates_bm25", len(lexical_hits))
-        profile_observe("retrieval.candidates_fused", len(fused))
-        profile_observe("retrieval.candidates_reranked", len(reranked))
-        profile_observe("retrieval.candidates_selected", len(final_sources))
-
-        retrieval_debug = []
-        if debug_retrieval:
-            all_candidates = {}
-            for stage_items in (semantic_hits, lexical_hits, fused, path_hits, merged, reranked, prioritized, final_sources):
-                for item in stage_items:
-                    all_candidates[item["id"]] = {**all_candidates.get(item["id"], {}), **item}
-
-            for chunk_id, item in all_candidates.items():
-                retrieval_debug.append(
-                    {
-                        "id": chunk_id,
-                        "file_path": item.get("file_path"),
-                        "symbol_name": item.get("symbol_name"),
-                        "semantic_rank": semantic_ranks.get(chunk_id),
-                        "bm25_rank": lexical_ranks.get(chunk_id),
-                        "fused_rank": fused_ranks.get(chunk_id),
-                        "path_rank": path_ranks.get(chunk_id),
-                        "rerank_rank": rerank_ranks.get(chunk_id),
-                        "prioritized_rank": prioritized_ranks.get(chunk_id),
-                        "final_rank": final_ranks.get(chunk_id),
-                        "semantic_score": item.get("semantic_score"),
-                        "bm25_score": item.get("bm25_score"),
-                        "rrf_score": item.get("rrf_score"),
-                        "path_score": item.get("path_score"),
-                        "rerank_score": item.get("rerank_score"),
-                        "final_score": item.get("final_score"),
-                    }
+                retrieval_debug.sort(
+                    key=lambda item: (
+                        item["final_rank"] is None,
+                        item["final_rank"] or 10**9,
+                        item["rerank_rank"] or 10**9,
+                    )
                 )
 
-            retrieval_debug.sort(
-                key=lambda item: (
-                    item["final_rank"] is None,
-                    item["final_rank"] or 10**9,
-                    item["rerank_rank"] or 10**9,
-                )
-            )
+            if cache is not None and cache.enabled and retrieval_cache_key is not None:
+                cache_payload = {"final_sources": final_sources}
+                if debug_retrieval:
+                    cache_payload["retrieval_debug"] = retrieval_debug
+                cache.set_retrieval_result(retrieval_cache_key, cache_payload)
 
         if retrieval_only:
             answer = {
@@ -1252,9 +2037,13 @@ Explain this question from the implementation:
         )
 
     def close(self):
-        executor = getattr(self, "_retrieval_executor", None)
-        if executor is not None:
-            executor.shutdown(wait=False)
+        for attr in ("_index_executor", "_retrieval_executor"):
+            executor = getattr(self, attr, None)
+            if executor is not None:
+                executor.shutdown(wait=False)
+        cache = getattr(self, "cache", None)
+        if cache is not None:
+            cache.close()
         inference_client = getattr(self, "inference_client", None)
         if inference_client is not None:
             close_client = getattr(inference_client, "close", None)
@@ -1735,11 +2524,16 @@ Explain where the behavior is implemented, how the relevant code works, and how 
             "owner": repo.owner,
             "name": repo.name,
             "branch": repo.branch,
+            "source_revision": repo.source_revision,
+            "cache_generation": repo.cache_generation,
             "cache_hit": repo.cache_hit,
             "reindex_requested": repo.reindex_requested,
+            "indexing_mode": repo.indexing_mode,
+            "job_id": repo.job_id,
             "local_path": repo.local_path,
             "status": repo.status,
             "error_message": repo.error_message,
+            "last_index_error": repo.last_index_error,
             "file_count": repo.file_count,
             "chunk_count": repo.chunk_count,
             "indexed_at": repo.indexed_at.isoformat() if repo.indexed_at else None,
@@ -1753,11 +2547,19 @@ Explain where the behavior is implemented, how the relevant code works, and how 
 
     def _set_progress(self, repo_id: int, **progress):
         with self.repo_lock:
-            self.indexing_progress[repo_id] = {
+            updated = {
                 **self.indexing_progress.get(repo_id, {}),
                 **progress,
                 "updated_at": datetime.utcnow().isoformat(),
             }
+            self.indexing_progress[repo_id] = updated
+            repo = self.repositories.get(repo_id)
+            if repo is not None and hasattr(self, "_active_jobs"):
+                active = self._active_jobs.get(repo.repository_key)
+                if active is not None:
+                    for sibling_id in active.get("repo_ids", ()):
+                        if sibling_id != repo_id:
+                            self.indexing_progress[sibling_id] = dict(updated)
 
     def _touch_session(self, session_key: str):
         expiry = self._session_expiry()
@@ -2384,6 +3186,8 @@ Follow-up question:
         retrieval_query: str,
         top_k: int,
         repo_id: Optional[int] = None,
+        path_index: Optional[_RepoPathIndex] = None,
+        generation: Optional[str] = None,
     ) -> List[dict]:
         if not chunks:
             return []
@@ -2400,10 +3204,13 @@ Follow-up question:
         with profile_span("retrieval.path_fragment_processing"):
             path_fragments = self._query_path_fragments(combined_query)
 
-        path_index = None
-        if repo_id is not None and hasattr(self, "_repo_path_indexes"):
+        if path_index is None and repo_id is not None and hasattr(self, "_repo_path_indexes"):
             cached = self._repo_path_indexes.get(repo_id)
-            if cached is not None and cached[0] == len(chunks):
+            if (
+                cached is not None
+                and cached[0] == len(chunks)
+                and (generation is None or len(cached) < 3 or cached[2] == generation)
+            ):
                 path_index = cached[1]
         if path_index is None:
             path_index = self._build_path_index(chunks)
@@ -3620,17 +4427,29 @@ Follow-up question:
             self._repo_path_indexes[repo.id] = (
                 len(serialized),
                 self._build_path_index(serialized),
+                repo.cache_generation,
             )
-            self.hybrid_search.build_for_repository(repo.id, serialized)
+            self.hybrid_search.build_for_repository(
+                repo.id,
+                serialized,
+                generation=repo.cache_generation,
+            )
         profile_duration_ms(
             "cache.hydration",
             (time.perf_counter() - started_at) * 1000,
         )
 
-    def _load_cached_chunks(self, repository_key: str) -> List[dict]:
+    def _load_cached_chunks(
+        self,
+        repository_key: str,
+        generation: Optional[str] = None,
+    ) -> List[dict]:
         started_at = time.perf_counter()
         with profile_span("cache.qdrant_load"):
-            chunks = self.vector_store.get_repository_chunks(repository_key)
+            chunks = self.vector_store.get_repository_chunks(
+                repository_key,
+                generation=generation,
+            )
         profile_duration_ms(
             "cache.qdrant_load_total",
             (time.perf_counter() - started_at) * 1000,
@@ -3651,6 +4470,7 @@ Follow-up question:
 
     @staticmethod
     def _serialize_chunk(chunk: dict) -> dict:
+        searchable_text = chunk["searchable_text"]
         return {
             "id": chunk["id"],
             "file_path": chunk["file_path"],
@@ -3661,6 +4481,9 @@ Follow-up question:
             "line_end": chunk["line_end"],
             "signature": chunk["signature"],
             "content": chunk["content"],
-            "searchable_text": chunk["searchable_text"],
+            "searchable_text": searchable_text,
+            "file_hash": chunk.get("file_hash") or "",
+            "chunk_hash": chunk.get("chunk_hash")
+            or hashlib.sha256((searchable_text or "").encode("utf-8")).hexdigest(),
             "metadata_json": chunk.get("metadata_json") or {},
         }

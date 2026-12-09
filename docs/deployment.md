@@ -8,9 +8,11 @@ All repository operations are scoped by an `X-Session-Id` header.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `POST` | `/api/repos/index` | Reuse a cached index or asynchronously build one |
+| `POST` | `/api/repos/index` | Reuse an unchanged index or asynchronously run full/incremental indexing |
 | `GET` | `/api/repos` | List repositories for the current session |
 | `GET` | `/api/repos/{repo_id}` | Read indexing status and metadata |
+| `GET` | `/api/jobs/{job_id}` | Read asynchronous indexing job status and reuse counts |
+| `GET` | `/api/metrics/cache` | Read Redis cache hit/miss/error metrics |
 | `POST` | `/api/query` | Ask a grounded question about an indexed repository |
 | `POST` | `/api/session/end` | Clear session state; persistent vectors remain cached |
 
@@ -79,6 +81,16 @@ curl -X POST http://localhost:8000/api/query \
 | `RAG_FINAL_SOURCE_LIMIT` | request `top_k` | Maximum sources sent to generation |
 | `RAG_SEARCH_MULTIPLIER` | `4` | Candidate depth for shallow questions |
 | `RAG_DEEP_SEARCH_MULTIPLIER` | `8` | Candidate depth for implementation questions |
+| `MAX_CONCURRENT_INDEX_JOBS` | `2` | Bounded background indexing worker pool size |
+| `REDIS_URL` | none | Redis connection URL (e.g. `redis://127.0.0.1:6379/0`); disabled when unset |
+| `REDIS_KEY_PREFIX` | `cc:v2` | Versioned Redis key prefix |
+| `REDIS_CONNECT_TIMEOUT_SECONDS` | `1.0` | Redis TCP connect timeout |
+| `REDIS_OPERATION_TIMEOUT_SECONDS` | `1.0` | Redis socket operation timeout |
+| `REDIS_QUERY_EMBEDDING_TTL_SECONDS` | `86400` | TTL for cached query embeddings |
+| `REDIS_RETRIEVAL_TTL_SECONDS` | `1800` | TTL for cached retrieval results |
+| `REDIS_REPO_METADATA_TTL_SECONDS` | `3600` | TTL for cached repository metadata |
+| `REDIS_JOB_TTL_SECONDS` | `3600` | TTL for temporary indexing job state |
+| `REDIS_MAX_VALUE_BYTES` | `1048576` | Per-entry byte limit for Redis cache writes |
 
 ## Current legacy deployment path
 
@@ -233,8 +245,9 @@ For the legacy Vercel path, set `AWS_ROLE_ARN`, `SAGEMAKER_AWS_REGION`, and `SAG
 ## Known Operational Constraints
 
 - Only public GitHub repositories are supported.
-- Repository metadata, active sessions, and lexical indexes are process-local.
-- Indexing runs as an in-process background task and is interrupted by deployment or instance failure.
+- Repository metadata, active sessions, and lexical indexes are process-local (`--workers 1`).
+- Indexing runs in a bounded in-process thread pool (`MAX_CONCURRENT_INDEX_JOBS`) and does not survive deployment or process restart; stale Redis job records are recovered on restart and prior committed Qdrant generations remain intact.
+- Redis caching is fail-open and optional; if Redis is unavailable, queries execute uncached against Qdrant and in-process BM25/path indexes.
 - Real-time invocations have a 60-second response window.
 - Session IDs scope data but are not user authentication.
 - FastAPI does not authenticate session IDs. The split path depends on API Gateway IAM and private networking; do not expose the Fargate service directly.

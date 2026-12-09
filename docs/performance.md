@@ -38,6 +38,35 @@ Running `inference_app:app` and `server_app:app` as separate native Python proce
 - `score_relevance_batch` (16 docs): 15.3–16.8 batches/s (~268 candidates/s); P50 `60.4 ms` (1 client) to `472.0 ms` (8 clients).
 - Mixed continuous `embed_batch` indexing + concurrent interactive queries: 0 interactive errors, interactive P50 `179.3 ms`, P95 `205.5 ms` (interactive requests preempt queued `embed_batch` work).
 
+## Local V2 measurements (Apple Silicon M1 Pro 16 GB, Docker Redis)
+
+The measurements below validate Redis caching and commit-aware incremental indexing locally on an M1 Pro (16 GB unified memory) against localhost Docker Redis (`127.0.0.1:6379`) and in-memory Qdrant. They are **not** A100 or production GPU benchmarks.
+
+### 1. Real Apple Silicon MPS inference (`Qwen/Qwen3-Embedding-0.6B` + `Qwen/Qwen3-Reranker-0.6B`, 20 files / 60 chunks)
+
+| Operation / State | Measured Latency | Notes |
+|---|---:|---|
+| Full indexing (60 chunks) | 10,541.3 ms | 60 chunks embedded, 0 reused |
+| Incremental indexing (10% / 2 files changed) | 1,047.1 ms (**10.07x faster**) | 2 chunks embedded, 58/60 chunks (96.7%) reused |
+| Unchanged repository reopen | 51.2 ms | `cache_hit=true`, 0 embeddings generated |
+| Retrieval (uncached, 5 queries) | P50 10,413.4 ms / Mean 10,829.9 ms | Full MPS query embedding + Qdrant + BM25 + MPS rerank |
+| Retrieval (query embedding cached only) | P50 9,708.3 ms / Mean 10,048.1 ms | Retrieval cache missed due to multiplier change; embedding reused |
+| Retrieval (result cache hit) | P50 4.67 ms / Mean 5.08 ms | 196.7 req/s, 0% errors |
+
+Peak process RSS during the MPS run: **2,227.7 MB**.
+
+### 2. Mocked-inference controlled repository (100 files / 300 chunks, real Git + Docker Redis)
+
+| Metric | Measured Result | Notes |
+|---|---:|---|
+| Unchanged reopen latency | 50.9 ms | `cache_hit=true`, 0 embeddings generated |
+| Full vs incremental (1% / 5% / 10% modified) | 274.5 ms vs 336.8 / 365.7 / 403.3 ms | Embedded 1 / 5 / 10 chunks; reused 299 / 295 / 290 vectors (Qdrant `:memory:` round-trips dominate when inference is mocked) |
+| Retrieval uncached vs result-cached (20 queries) | P50 40.9 ms -> **2.61 ms** | P95 50.8 ms -> **3.33 ms**, 368.9 req/s, 0% errors |
+| Redis `get` latency (60 ops) | P50 0.69 ms / P95 1.00 ms / Mean 0.73 ms | 0% errors |
+| Redis `set` latency (40 ops) | P50 1.18 ms / P95 1.58 ms / Mean 1.17 ms | 0% errors |
+
+Peak process RSS during the mocked 100-file run: **360.3 MB**.
+
 ## Reproduction
 
 The pinned runner defaults to read-only comparison and refuses to use the production collection.

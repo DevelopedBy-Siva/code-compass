@@ -199,9 +199,10 @@ async def queue_repository_index(
             str(body.github_url), session_id, reindex=body.reindex
         )
         cache_hit = repo.status == "indexed" and repo.cache_hit
-        if repo.status != "indexed":
-            background_tasks.add_task(rag_system.index_repository, repo.id)
-        return {
+        job = None
+        if repo.status != "indexed" or repo.reindex_requested:
+            job = rag_system.submit_indexing_job(repo.id)
+        payload = {
             "success": True,
             "message": (
                 "Loaded the existing repository index"
@@ -210,8 +211,30 @@ async def queue_repository_index(
             ),
             "repo": rag_system.get_repository_for_session(repo.id, session_id),
         }
+        if job is not None:
+            payload["job"] = job
+        return payload
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/jobs/{job_id}")
+async def get_indexing_job(
+    job_id: str,
+    session_id: str = Depends(require_session_id),
+    rag_system: CodebaseRAGSystem = Depends(get_rag_system),
+):
+    job = rag_system.get_job_status(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Indexing job not found")
+    return job
+
+
+@app.get("/api/metrics/cache")
+async def get_cache_metrics(
+    rag_system: CodebaseRAGSystem = Depends(get_rag_system),
+):
+    return rag_system.get_cache_metrics()
 
 
 @app.post("/api/query")

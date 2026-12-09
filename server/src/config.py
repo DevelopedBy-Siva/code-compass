@@ -18,6 +18,17 @@ def _positive_int(name: str, default: int) -> int:
     return value
 
 
+def _positive_float(name: str, default: float) -> float:
+    raw_value = os.getenv(name, str(default))
+    try:
+        value = float(raw_value)
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be a number") from exc
+    if value <= 0:
+        raise RuntimeError(f"{name} must be greater than zero")
+    return value
+
+
 def _secret_value(secret_arn: str, region: str) -> str:
     response = boto3.client("secretsmanager", region_name=region).get_secret_value(
         SecretId=secret_arn
@@ -62,6 +73,16 @@ class Settings:
     embedding_batch_size: int = 8
     enable_profiling: bool = False
     inference_service_url: Optional[str] = None
+    max_concurrent_index_jobs: int = 2
+    redis_connect_timeout_seconds: float = 1.0
+    redis_job_ttl_seconds: int = 3600
+    redis_key_prefix: str = "cc:v2"
+    redis_max_value_bytes: int = 1_048_576
+    redis_operation_timeout_seconds: float = 1.0
+    redis_query_embedding_ttl_seconds: int = 86400
+    redis_repo_metadata_ttl_seconds: int = 3600
+    redis_retrieval_ttl_seconds: int = 1800
+    redis_url: Optional[str] = None
 
     @classmethod
     def from_env(cls, *, require_external_services: bool = True) -> "Settings":
@@ -147,6 +168,28 @@ class Settings:
             ).strip(),
             sagemaker_endpoint_name=sagemaker_endpoint_name,
             session_ttl_minutes=_positive_int("SESSION_TTL_MINUTES", 120),
+            max_concurrent_index_jobs=_positive_int("MAX_CONCURRENT_INDEX_JOBS", 2),
+            redis_connect_timeout_seconds=_positive_float(
+                "REDIS_CONNECT_TIMEOUT_SECONDS", 1.0
+            ),
+            redis_job_ttl_seconds=_positive_int("REDIS_JOB_TTL_SECONDS", 3600),
+            redis_key_prefix=(
+                os.getenv("REDIS_KEY_PREFIX", "cc:v2").strip() or "cc:v2"
+            ),
+            redis_max_value_bytes=_positive_int("REDIS_MAX_VALUE_BYTES", 1_048_576),
+            redis_operation_timeout_seconds=_positive_float(
+                "REDIS_OPERATION_TIMEOUT_SECONDS", 1.0
+            ),
+            redis_query_embedding_ttl_seconds=_positive_int(
+                "REDIS_QUERY_EMBEDDING_TTL_SECONDS", 86400
+            ),
+            redis_repo_metadata_ttl_seconds=_positive_int(
+                "REDIS_REPO_METADATA_TTL_SECONDS", 3600
+            ),
+            redis_retrieval_ttl_seconds=_positive_int(
+                "REDIS_RETRIEVAL_TTL_SECONDS", 1800
+            ),
+            redis_url=os.getenv("REDIS_URL", "").strip() or None,
         )
 
 

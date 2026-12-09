@@ -23,17 +23,22 @@ Container builds select `SERVICE=cpu` (torch-free `requirements-cpu.txt` + `serv
 
 ## Indexing
 
-`POST /api/repos/index` reuses cached Qdrant generations by default or schedules `_index_repository` via FastAPI `BackgroundTasks`. The indexer performs a shallow `git clone` (`RepoFetcher`), prunes ignored directories via `os.walk`, parses supported files with Tree-sitter (`CodeParser`) into symbol-aware chunks, and streams 256-chunk length-sorted windows through `embedder.embed_batch` and `QdrantVectorStore.add_embeddings`. It activates the new Qdrant generation only after all windows succeed, then builds the in-memory `FastBM25Index` and `_RepoPathIndex` (`HybridSearchEngine` / `CodebaseRAGSystem`). A failed re-index cleans up the staged generation and preserves any prior cached generation.
+`POST /api/repos/index` resolves the remote branch and commit SHA (`RepoFetcher.resolve_remote_revision`), checks Qdrant's authoritative committed generation (assisted by Redis `repo_metadata`), and either reuses the unchanged compatible index, prevents duplicate in-flight jobs, or schedules an incremental or full build on a bounded `ThreadPoolExecutor` (`MAX_CONCURRENT_INDEX_JOBS`). During incremental updates, `RepoFetcher.get_changed_files` computes added, modified, deleted, and renamed paths (falling back to SHA-256 file manifests when Git diff is unavailable), parses only changed files, and reuses existing Qdrant vectors for unchanged `chunk_hash` values while staging all points under a new `cache_generation` (`cache_ready=False`). `QdrantVectorStore.activate_repository_generation` validates point count completeness before publishing the new generation and removing older generations. A failed update cleans up the staged generation and preserves the prior committed generation.
 
-## Query
+## Query & Caching
 
-`answer_question` resolves conversational follow-ups, embeds the retrieval query, and executes Qdrant dense vector search concurrently with the CPU-side `FastBM25Index` and precomputed `_RepoPathIndex` scoring. Candidates are deduplicated per file and translation family, merged via Reciprocal Rank Fusion plus supporting path scores, and reranked using length-sorted token-budgeted batches (`last_token_logits` or rollback `full_logits`). Evidence selection constructs bounded prompts via `GenerationContextBuilder` for Amazon Bedrock and validates inline `[n]` citations against selected sources.
+`answer_question` resolves conversational follow-ups and captures a consistent generation snapshot (`repo_chunks`, `cache_generation`, `FastBM25Index`, `_RepoPathIndex`) so concurrent queries never mix generations during updates. When `REDIS_URL` is configured, `RedisCache` provides bounded, versioned, fail-open caching for:
+- **Retrieval results**: keyed by repository, branch, commit SHA, active `cache_generation`, repo invalidation epoch, query/history, retrieval parameters, and model versions. Hits bypass embedding, Qdrant, BM25, path scoring, and reranking while preserving source paths, line ranges, scores, and citation metadata.
+- **Query embeddings**: keyed by prepared query text, instruction, embedding dimension, and model identity/revision.
+- **Repository metadata & temporary job state**: tracks committed metadata (never marking failed/incomplete indexes as ready) and per-job progress, recovering from stale job state left by a restarted worker.
+
+On retrieval cache misses, `answer_question` embeds the retrieval query (using the query embedding cache when available) and executes generation-scoped Qdrant dense vector search concurrently with `FastBM25Index` and `_RepoPathIndex` scoring, followed by RRF merge, reranking, and `GenerationContextBuilder` prompt generation. If Redis is unavailable or times out, operations fall back transparently to uncached execution.
 
 ## GPU Concurrency & Boundaries
 
 - `inference_app:app` protects GPU execution with a `BoundedSemaphore(GPU_MAX_CONCURRENT_REQUESTS)` (default `1`, max `4`) fronted by a bounded priority queue (`_InferenceGate`, capped at `GPU_MAX_QUEUED_REQUESTS`, timeout `GPU_QUEUE_WAIT_SECONDS`). Interactive requests (`metadata`, `embed_text`, `score_relevance_batch`) preempt queued batch indexing (`embed_batch`) so background indexing does not starve interactive queries.
 - Overflow or queue timeouts return HTTP `503` with `Retry-After: 1`; `SageMakerInferenceClient` performs bounded exponential-backoff retries on transient 503/connection errors and clamps inputs to `200,000` characters (well beyond the 8,192-token model limit) to prevent HTTP `413` errors on dense files.
-- Qdrant stores persistent vectors, chunks, and cache generations; session metadata, job locks, `FastBM25Index`, and `_RepoPathIndex` remain process-local (`--workers 1`).
-- Redis caching, durable asynchronous/incremental indexing, and ECS/API Gateway provisioning remain out of scope for the current GPU milestone and are left for subsequent infrastructure work.
+- Qdrant stores persistent vectors, chunks, and cache generations; session metadata, in-memory chunk stores, `FastBM25Index`, `_RepoPathIndex`, and background indexing worker execution remain process-local (`--workers 1`).
+- ECS/API Gateway provisioning and production GPU deployment of the split path remain for subsequent infrastructure work.
 
 See [deployment and operations](deployment.md) for configuration and [performance](performance.md) for measured A100 benchmarks.

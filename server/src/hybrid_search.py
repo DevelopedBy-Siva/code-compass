@@ -238,7 +238,13 @@ class HybridSearchEngine:
         self._repo_indexes: Dict[int, dict] = {}
         self._index_lock = threading.Lock()
 
-    def build_for_repository(self, repo_id: int, chunks: List[dict]):
+    def build_for_repository(
+        self,
+        repo_id: int,
+        chunks: List[dict],
+        *,
+        generation: Optional[str] = None,
+    ):
         if not chunks:
             with self._index_lock:
                 self._repo_indexes.pop(repo_id, None)
@@ -248,7 +254,11 @@ class HybridSearchEngine:
             corpus_tokens = [tokenize(chunk["searchable_text"]) for chunk in chunks]
             bm25 = FastBM25Index(corpus_tokens) if corpus_tokens else None
         with self._index_lock:
-            self._repo_indexes[repo_id] = {"bm25": bm25, "chunks": chunks}
+            self._repo_indexes[repo_id] = {
+                "bm25": bm25,
+                "chunks": chunks,
+                "generation": generation,
+            }
 
     def remove_repository(self, repo_id: int):
         with self._index_lock:
@@ -260,6 +270,7 @@ class HybridSearchEngine:
         query: str,
         top_k: int = 12,
         repo_id: Optional[int] = None,
+        generation: Optional[str] = None,
     ) -> List[dict]:
         if not chunks:
             return []
@@ -275,7 +286,11 @@ class HybridSearchEngine:
         if repo_id is not None:
             with self._index_lock:
                 cached = self._repo_indexes.get(repo_id)
-            if cached is not None and len(cached["chunks"]) == len(chunks):
+            if (
+                cached is not None
+                and len(cached["chunks"]) == len(chunks)
+                and (generation is None or cached.get("generation") == generation)
+            ):
                 bm25 = cached["bm25"]
                 source_chunks = cached["chunks"]
                 cache_hit = True

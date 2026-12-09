@@ -1,7 +1,7 @@
 import os
 import statistics
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -287,11 +287,90 @@ class QdrantVectorStore:
 
         return chunks
 
+    def get_repository_index_summary(self, repository_key: str) -> Optional[dict]:
+        """Return authoritative committed index metadata for a repository from Qdrant."""
+        if not self._collection_ready and not self._ensure_collection():
+            return None
+        ready_filter = self._repository_filter(repository_key, ready_only=True)
+        records, _ = self.client.scroll(
+            collection_name=self.collection_name,
+            scroll_filter=ready_filter,
+            limit=1,
+            with_payload=True,
+            with_vectors=False,
+        )
+        if not records:
+            return None
+        payload = dict(records[0].payload or {})
+        generation = str(payload.get("cache_generation") or "")
+        if not generation:
+            return None
+        gen_filter = self._repository_filter(
+            repository_key,
+            generation=generation,
+            ready_only=True,
+        )
+        chunk_count = int(
+            self.client.count(
+                collection_name=self.collection_name,
+                count_filter=gen_filter,
+                exact=True,
+            ).count
+        )
+        if chunk_count <= 0:
+            return None
+        return {
+            "repository_key": repository_key,
+            "cache_generation": generation,
+            "source_revision": str(payload.get("source_revision") or "") or None,
+            "branch": str(payload.get("branch") or "") or None,
+            "indexed_at": str(payload.get("indexed_at") or "") or None,
+            "index_config_signature": str(payload.get("index_config_signature") or "") or None,
+            "owner": str(payload.get("owner") or "") or None,
+            "repository_name": str(payload.get("repository_name") or "") or None,
+            "source_url": str(payload.get("source_url") or "") or None,
+            "file_count": int(payload.get("repo_file_count") or 0),
+            "chunk_count": chunk_count,
+            "status": "indexed",
+        }
+
+    def get_vectors_by_ids(self, point_ids: List[str]) -> Dict[str, np.ndarray]:
+        """Fetch existing vectors from Qdrant by point ID in bounded batches."""
+        if not point_ids:
+            return {}
+        if not self._collection_ready and not self._ensure_collection():
+            return {}
+
+        vectors: Dict[str, np.ndarray] = {}
+        batch_size = max(64, min(self.upsert_batch_size * 4, 256))
+        for start in range(0, len(point_ids), batch_size):
+            batch_ids = point_ids[start : start + batch_size]
+            records = self.client.retrieve(
+                collection_name=self.collection_name,
+                ids=batch_ids,
+                with_payload=False,
+                with_vectors=True,
+            )
+            for record in records:
+                raw_vec = record.vector
+                if isinstance(raw_vec, dict):
+                    raw_vec = raw_vec.get("")
+                if raw_vec is None:
+                    continue
+                arr = np.asarray(raw_vec, dtype="float32").reshape(-1)
+                if arr.size == 0 or not np.isfinite(arr).all():
+                    continue
+                if self.embedding_dim > 0 and arr.shape[0] != self.embedding_dim:
+                    continue
+                vectors[str(record.id)] = arr
+        return vectors
+
     def search(
         self,
         query_embedding: np.ndarray,
         k: int = 10,
         repository_key: Optional[str] = None,
+        generation: Optional[str] = None,
     ) -> List[Tuple[float, dict]]:
         if not self._collection_ready and not self._ensure_collection():
             return []
@@ -310,7 +389,7 @@ class QdrantVectorStore:
 
         with profile_span("qdrant.filter_construction"):
             query_filter = (
-                self._repository_filter(repository_key)
+                self._repository_filter(repository_key, generation=generation)
                 if repository_key is not None
                 else None
             )
@@ -353,6 +432,8 @@ class QdrantVectorStore:
         self,
         repository_key: str,
         generation: str,
+        *,
+        expected_count: Optional[int] = None,
     ) -> None:
         """Publish one complete generation, then remove every older generation."""
         self._require_writable()
@@ -369,6 +450,11 @@ class QdrantVectorStore:
         ).count
         if staged_count <= 0:
             raise RuntimeError("Cannot activate an empty repository index")
+        if expected_count is not None and staged_count != int(expected_count):
+            raise RuntimeError(
+                f"Staged generation {generation} point count mismatch: "
+                f"expected {expected_count}, found {staged_count}"
+            )
 
         self.client.set_payload(
             collection_name=self.collection_name,

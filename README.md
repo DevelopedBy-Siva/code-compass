@@ -73,20 +73,25 @@ The split runtime and proxy path are implemented and tested locally, but the ECS
 
 ## Local development
 
-Prerequisites: Python 3.11+, Node.js 18+, a reachable Qdrant instance, and AWS credentials with access to the configured Bedrock model. Embedding and reranking models are downloaded on first use; CUDA is recommended.
+Prerequisites: Python 3.11+, Node.js 18+, Docker (for optional local Redis caching), a reachable Qdrant instance, and AWS credentials with access to the configured Bedrock model. Embedding and reranking models are downloaded on first use; CUDA or Apple Silicon MPS is recommended.
 
-1. Configure backend settings in `server/.env` (start from [`server/.env.example`](server/.env.example)). At minimum set `QDRANT_URL`, `QDRANT_API_KEY` when required, and `AWS_REGION`.
-2. Start the backend:
+1. Start a localhost-only Redis container (optional; retrieval falls back cleanly when Redis is unavailable):
 
    ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
+   docker run -d --name code-compass-redis -p 127.0.0.1:6379:6379 redis:latest
+   ```
+
+2. Configure backend settings in `server/.env` (start from [`server/.env.example`](server/.env.example)). At minimum set `QDRANT_URL`, `QDRANT_API_KEY` when required, `AWS_REGION`, and `REDIS_URL=redis://127.0.0.1:6379/0`.
+3. Start the backend (or run split CPU + local MPS/GPU processes as described in [deployment and operations](docs/deployment.md)):
+
+   ```bash
+   conda activate cc  # or python3 -m venv .venv && source .venv/bin/activate
    pip install -r server/requirements.txt
    cd server
    PORT=8000 python server_app.py
    ```
 
-3. In another terminal, start the UI:
+4. In another terminal, start the UI:
 
    ```bash
    cd ui
@@ -100,9 +105,9 @@ Open `http://localhost:3000`. Local UI configuration points to the backend at `h
 ## Limitations
 
 - Only public GitHub repositories are supported.
-- Session metadata, progress, and BM25 state are process-local; the reference service uses one backend worker.
-- Indexing is on demand through an in-process background task; large repositories take longer to parse and embed.
-- Session IDs scope requests but do not authenticate users. IAM authentication is enforced only when the API Gateway path is provisioned and enabled; Redis caching and incremental indexing remain unimplemented.
+- Session metadata, in-memory chunk stores, and BM25/path indexes are process-local (`--workers 1`); background indexing runs in a bounded in-process worker pool (`MAX_CONCURRENT_INDEX_JOBS`) so active jobs do not survive a process restart, though stale Redis job state is recovered on restart and committed Qdrant generations remain intact.
+- Redis caching (`query_embedding`, `retrieval`, `repo_metadata`, and temporary `job_state`) is fail-open and bounded by TTLs and value size limits; Qdrant remains the authoritative source of index validity.
+- Session IDs scope requests but do not authenticate users. IAM authentication is enforced only when the API Gateway path is provisioned and enabled.
 - The system does not construct a call graph or dependency graph.
 
 ## Project documentation

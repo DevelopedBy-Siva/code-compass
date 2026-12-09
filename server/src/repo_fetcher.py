@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import shutil
@@ -236,6 +237,184 @@ class RepoFetcher:
                 if ref.startswith("refs/heads/"):
                     return ref.removeprefix("refs/heads/")
         return None
+
+    @staticmethod
+    def _has_explicit_branch(github_url: str) -> bool:
+        parsed = urlparse(github_url)
+        parts = [part for part in parsed.path.rstrip("/").split("/") if part]
+        return len(parts) >= 4 and parts[2] in {"tree", "blob"}
+
+    def resolve_remote_revision(self, github_url: str) -> dict:
+        """Resolve branch and current commit SHA without performing a full clone."""
+        info = self.parse_github_url(github_url)
+        branch = info["branch"]
+        if re.fullmatch(r"[0-9a-f]{40}", branch, flags=re.IGNORECASE):
+            return {
+                **info,
+                "branch": branch.lower(),
+                "source_revision": branch.lower(),
+                "resolved_remote": True,
+            }
+
+        explicit_branch = self._has_explicit_branch(github_url)
+        try:
+            if explicit_branch:
+                result = subprocess.run(
+                    [
+                        "git",
+                        "ls-remote",
+                        info["repo_url"],
+                        f"refs/heads/{branch}",
+                        f"refs/tags/{branch}",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if result.returncode == 0:
+                    for line in result.stdout.splitlines():
+                        parts = line.split("\t", 1)
+                        if len(parts) == 2 and parts[0].strip():
+                            return {
+                                **info,
+                                "source_revision": parts[0].strip().lower(),
+                                "resolved_remote": True,
+                            }
+            else:
+                result = subprocess.run(
+                    ["git", "ls-remote", "--symref", info["repo_url"], "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if result.returncode == 0:
+                    resolved_branch = branch
+                    resolved_sha = None
+                    for line in result.stdout.splitlines():
+                        if line.startswith("ref: ") and "\tHEAD" in line:
+                            ref = line.split("\t", 1)[0].removeprefix("ref: ").strip()
+                            if ref.startswith("refs/heads/"):
+                                resolved_branch = ref.removeprefix("refs/heads/")
+                        elif line.endswith("\tHEAD"):
+                            sha = line.split("\t", 1)[0].strip().lower()
+                            if re.fullmatch(r"[0-9a-f]{40}", sha):
+                                resolved_sha = sha
+                    if resolved_sha:
+                        return {
+                            **info,
+                            "branch": resolved_branch,
+                            "source_revision": resolved_sha,
+                            "resolved_remote": True,
+                        }
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+        return {
+            **info,
+            "source_revision": None,
+            "resolved_remote": False,
+        }
+
+    def get_changed_files(
+        self,
+        repo_path: str,
+        base_commit: Optional[str],
+        target_commit: Optional[str],
+    ) -> Optional[dict]:
+        """Return added, modified, deleted, and renamed paths between two commits, or None."""
+        if not base_commit or not target_commit:
+            return None
+        base_sha = base_commit.strip()
+        target_sha = target_commit.strip()
+        if base_sha.lower() == target_sha.lower():
+            return {"added": [], "modified": [], "deleted": [], "renamed": []}
+
+        try:
+            has_base = subprocess.run(
+                ["git", "-C", str(repo_path), "cat-file", "-e", f"{base_sha}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if has_base.returncode != 0:
+                fetch_res = subprocess.run(
+                    ["git", "-C", str(repo_path), "fetch", "--depth", "1", "origin", base_sha],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                if fetch_res.returncode != 0:
+                    return None
+
+            diff_res = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo_path),
+                    "diff",
+                    "--name-status",
+                    "-M",
+                    "-z",
+                    base_sha,
+                    target_sha,
+                ],
+                capture_output=True,
+                timeout=30,
+            )
+            if diff_res.returncode != 0:
+                return None
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+        tokens = [
+            token.decode("utf-8", errors="surrogateescape")
+            for token in diff_res.stdout.split(b"\x00")
+            if token
+        ]
+        added: list[str] = []
+        modified: list[str] = []
+        deleted: list[str] = []
+        renamed: list[tuple[str, str]] = []
+        idx = 0
+        while idx < len(tokens):
+            status = tokens[idx]
+            idx += 1
+            if status.startswith("R") and idx + 1 < len(tokens):
+                old_path = tokens[idx]
+                new_path = tokens[idx + 1]
+                idx += 2
+                renamed.append((old_path, new_path))
+            elif status.startswith("C") and idx + 1 < len(tokens):
+                _old_path = tokens[idx]
+                new_path = tokens[idx + 1]
+                idx += 2
+                added.append(new_path)
+            elif idx < len(tokens):
+                path = tokens[idx]
+                idx += 1
+                code = status[0]
+                if code == "A":
+                    added.append(path)
+                elif code in {"M", "T"}:
+                    modified.append(path)
+                elif code == "D":
+                    deleted.append(path)
+                else:
+                    modified.append(path)
+        return {
+            "added": added,
+            "modified": modified,
+            "deleted": deleted,
+            "renamed": renamed,
+        }
+
+    @staticmethod
+    def file_content_hash(file_path: Path) -> str:
+        digest = hashlib.sha256()
+        with open(file_path, "rb") as handle:
+            for block in iter(lambda: handle.read(65536), b""):
+                digest.update(block)
+        return digest.hexdigest()
 
     def cleanup_repository(self, repo_path: str):
         target = Path(repo_path)

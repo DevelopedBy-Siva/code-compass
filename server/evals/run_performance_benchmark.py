@@ -142,6 +142,7 @@ def _safe_configuration(rag_system) -> dict:
         "qdrant_connected": True,
         "qdrant_upsert_batch_size": rag_system.vector_store.upsert_batch_size,
         "qdrant_timeout_seconds": rag_system.vector_store.timeout_seconds,
+        "redis_configured": bool(settings.redis_url),
         "embedding_model": rag_system.embedder.model_name,
         "embedding_model_revision": getattr(
             rag_system.embedder.model.config,
@@ -697,6 +698,7 @@ def run():
                 "models_and_runtime": _safe_configuration(rag_system),
             },
             "environment": _environment_summary(),
+            "cache_metrics": rag_system.get_cache_metrics(),
             "results": results,
             "retrieval_quality": quality_report,
             "memory": {
