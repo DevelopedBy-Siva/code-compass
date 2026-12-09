@@ -42,11 +42,20 @@ def _secret_value(secret_arn: str, region: str) -> str:
     except json.JSONDecodeError:
         return value
     if isinstance(payload, dict):
-        for key in ("api_key", "QDRANT_API_KEY", "value"):
+        for key in (
+            "api_key",
+            "QDRANT_API_KEY",
+            "redis_url",
+            "REDIS_URL",
+            "proxy_shared_secret",
+            "PROXY_SHARED_SECRET",
+            "secret",
+            "value",
+        ):
             if payload.get(key):
                 return str(payload[key])
     raise RuntimeError(
-        f"Secret {secret_arn!r} must be a plain string or contain api_key"
+        f"Secret {secret_arn!r} must be a plain string or contain a supported secret key"
     )
 
 
@@ -74,18 +83,22 @@ class Settings:
     enable_profiling: bool = False
     inference_service_url: Optional[str] = None
     max_concurrent_index_jobs: int = 2
+    proxy_shared_secret: Optional[str] = None
     redis_connect_timeout_seconds: float = 1.0
     redis_job_ttl_seconds: int = 3600
     redis_key_prefix: str = "cc:v2"
+    redis_max_connections: int = 16
     redis_max_value_bytes: int = 1_048_576
     redis_operation_timeout_seconds: float = 1.0
     redis_query_embedding_ttl_seconds: int = 86400
     redis_repo_metadata_ttl_seconds: int = 3600
     redis_retrieval_ttl_seconds: int = 1800
+    redis_ssl_ca_certs: Optional[str] = None
     redis_url: Optional[str] = None
 
     @classmethod
     def from_env(cls, *, require_external_services: bool = True) -> "Settings":
+        app_env = os.getenv("APP_ENV", "local").strip().lower()
         region = os.getenv(
             "AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1")
         ).strip()
@@ -126,6 +139,26 @@ class Settings:
         if not api_key and secret_arn and require_external_services:
             api_key = _secret_value(secret_arn, region)
 
+        redis_url = os.getenv("REDIS_URL", "").strip() or None
+        redis_secret_arn = os.getenv("REDIS_URL_SECRET_ARN", "").strip()
+        if not redis_url and redis_secret_arn and require_external_services:
+            redis_url = _secret_value(redis_secret_arn, region).strip() or None
+
+        proxy_shared_secret = os.getenv("PROXY_SHARED_SECRET", "").strip() or None
+        proxy_secret_arn = os.getenv("PROXY_SHARED_SECRET_ARN", "").strip()
+        if not proxy_shared_secret and proxy_secret_arn and require_external_services:
+            proxy_shared_secret = _secret_value(proxy_secret_arn, region).strip() or None
+
+        if (
+            require_external_services
+            and app_env == "production"
+            and inference_mode == "sagemaker"
+            and not proxy_shared_secret
+        ):
+            raise RuntimeError(
+                "PROXY_SHARED_SECRET is required in production when INFERENCE_MODE=sagemaker"
+            )
+
         origins = tuple(
             origin.strip()
             for origin in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",")
@@ -135,7 +168,7 @@ class Settings:
             raise RuntimeError("CORS_ORIGINS must contain at least one origin")
 
         return cls(
-            app_env=os.getenv("APP_ENV", "local").lower(),
+            app_env=app_env,
             aws_region=region,
             bedrock_model_id=os.getenv(
                 "BEDROCK_MODEL_ID", "qwen.qwen3-coder-next"
@@ -169,6 +202,7 @@ class Settings:
             sagemaker_endpoint_name=sagemaker_endpoint_name,
             session_ttl_minutes=_positive_int("SESSION_TTL_MINUTES", 120),
             max_concurrent_index_jobs=_positive_int("MAX_CONCURRENT_INDEX_JOBS", 2),
+            proxy_shared_secret=proxy_shared_secret,
             redis_connect_timeout_seconds=_positive_float(
                 "REDIS_CONNECT_TIMEOUT_SECONDS", 1.0
             ),
@@ -176,6 +210,7 @@ class Settings:
             redis_key_prefix=(
                 os.getenv("REDIS_KEY_PREFIX", "cc:v2").strip() or "cc:v2"
             ),
+            redis_max_connections=_positive_int("REDIS_MAX_CONNECTIONS", 16),
             redis_max_value_bytes=_positive_int("REDIS_MAX_VALUE_BYTES", 1_048_576),
             redis_operation_timeout_seconds=_positive_float(
                 "REDIS_OPERATION_TIMEOUT_SECONDS", 1.0
@@ -189,7 +224,8 @@ class Settings:
             redis_retrieval_ttl_seconds=_positive_int(
                 "REDIS_RETRIEVAL_TTL_SECONDS", 1800
             ),
-            redis_url=os.getenv("REDIS_URL", "").strip() or None,
+            redis_ssl_ca_certs=os.getenv("REDIS_SSL_CA_CERTS", "").strip() or None,
+            redis_url=redis_url,
         )
 
 

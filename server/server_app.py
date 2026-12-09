@@ -92,6 +92,9 @@ async def lifespan(application: FastAPI):
     settings = Settings.from_env()
     configure_logging(settings.log_level)
     application.state.ready = False
+    application.state.app_env = settings.app_env
+    application.state.inference_mode = settings.inference_mode
+    application.state.proxy_shared_secret = settings.proxy_shared_secret
     startup_logger.info("Application starting")
     application.state.rag_system = CodebaseRAGSystem(settings=settings)
     application.state.ready = True
@@ -199,6 +202,43 @@ def require_session_id(x_session_id: Optional[str] = Header(None, alias="X-Sessi
     return session_id
 
 
+def require_proxy_secret(
+    request: Request,
+    x_proxy_secret: Optional[str] = Header(None, alias="X-Proxy-Secret"),
+) -> None:
+    configured_secret = getattr(request.app.state, "proxy_shared_secret", None)
+    if not configured_secret:
+        configured_secret = os.getenv("PROXY_SHARED_SECRET", "").strip() or None
+    if configured_secret:
+        if not x_proxy_secret or not hmac.compare_digest(
+            x_proxy_secret.strip(), configured_secret
+        ):
+            raise HTTPException(status_code=403, detail="Forbidden")
+        return
+
+    rag_system = getattr(request.app.state, "rag_system", None)
+    app_env = getattr(
+        request.app.state,
+        "app_env",
+        getattr(rag_system, "app_env", os.getenv("APP_ENV", "local").strip().lower()),
+    )
+    settings = getattr(rag_system, "settings", None)
+    inference_mode = getattr(
+        request.app.state,
+        "inference_mode",
+        getattr(
+            settings,
+            "inference_mode",
+            os.getenv("INFERENCE_MODE", "local").strip().lower(),
+        ),
+    )
+    if app_env == "production" and inference_mode == "sagemaker":
+        raise HTTPException(
+            status_code=503,
+            detail="Proxy authentication is not configured",
+        )
+
+
 @app.get("/")
 async def root():
     return {"status": "online", "message": "Code Compass API is running"}
@@ -221,7 +261,7 @@ async def sagemaker_health(request: Request):
     return _health(request)
 
 
-@app.get("/api/repos")
+@app.get("/api/repos", dependencies=[Depends(require_proxy_secret)])
 async def list_repositories(
     session_id: str = Depends(require_session_id),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
@@ -229,7 +269,7 @@ async def list_repositories(
     return rag_system.list_repositories_for_session(session_id)
 
 
-@app.get("/api/repos/{repo_id}")
+@app.get("/api/repos/{repo_id}", dependencies=[Depends(require_proxy_secret)])
 async def get_repository(
     repo_id: int,
     session_id: str = Depends(require_session_id),
@@ -241,18 +281,24 @@ async def get_repository(
     return repo
 
 
-def _enforce_rate_limit(bucket: str, session_id: str) -> None:
-    default_limit = 30 if bucket == "index" else 120
-    env_name = (
-        "RATE_LIMIT_INDEX_PER_MINUTE"
-        if bucket == "index"
-        else "RATE_LIMIT_QUERY_PER_MINUTE"
-    )
+def _parse_rate_limit(env_name: str, default_limit: int) -> int:
     try:
-        limit = int(os.getenv(env_name, str(default_limit)))
+        return int(os.getenv(env_name, str(default_limit)))
     except ValueError:
-        limit = default_limit
-    if not _RATE_LIMITER.allow(bucket, session_id, limit):
+        return default_limit
+
+
+def _enforce_rate_limit(bucket: str, session_id: str) -> None:
+    if bucket == "index":
+        session_limit = _parse_rate_limit("RATE_LIMIT_INDEX_PER_MINUTE", 30)
+        global_limit = _parse_rate_limit("RATE_LIMIT_GLOBAL_INDEX_PER_MINUTE", 60)
+    else:
+        session_limit = _parse_rate_limit("RATE_LIMIT_QUERY_PER_MINUTE", 120)
+        global_limit = _parse_rate_limit("RATE_LIMIT_GLOBAL_QUERY_PER_MINUTE", 300)
+
+    if not _RATE_LIMITER.allow(bucket, session_id, session_limit) or not _RATE_LIMITER.allow(
+        f"{bucket}_global", "__global__", global_limit
+    ):
         raise HTTPException(
             status_code=429,
             detail="Rate limit exceeded; please retry shortly",
@@ -260,7 +306,7 @@ def _enforce_rate_limit(bucket: str, session_id: str) -> None:
         )
 
 
-@app.post("/api/repos/index")
+@app.post("/api/repos/index", dependencies=[Depends(require_proxy_secret)])
 async def queue_repository_index(
     body: RepoIndexRequest,
     background_tasks: BackgroundTasks,
@@ -292,7 +338,7 @@ async def queue_repository_index(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.get("/api/jobs/{job_id}")
+@app.get("/api/jobs/{job_id}", dependencies=[Depends(require_proxy_secret)])
 async def get_indexing_job(
     job_id: str,
     session_id: str = Depends(require_session_id),
@@ -304,7 +350,7 @@ async def get_indexing_job(
     return job
 
 
-@app.get("/api/metrics/cache")
+@app.get("/api/metrics/cache", dependencies=[Depends(require_proxy_secret)])
 async def get_cache_metrics(
     x_metrics_token: Optional[str] = Header(None, alias="X-Metrics-Token"),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
@@ -320,7 +366,7 @@ async def get_cache_metrics(
     return rag_system.get_cache_metrics()
 
 
-@app.post("/api/query")
+@app.post("/api/query", dependencies=[Depends(require_proxy_secret)])
 async def query_repository(
     body: QueryRequest,
     session_id: str = Depends(require_session_id),
@@ -361,16 +407,20 @@ async def query_repository(
         raise HTTPException(status_code=500, detail="Query failed") from exc
 
 
-@app.post("/api/session/end")
+@app.post("/api/session/end", dependencies=[Depends(require_proxy_secret)])
 async def end_session(
-    session_id: str = Query(..., min_length=8),
+    session_id: Optional[str] = Query(None, min_length=8, max_length=256),
+    x_session_id: Optional[str] = Header(None, alias="X-Session-Id"),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
-    rag_system.end_session(session_id)
+    resolved_session_id = (x_session_id or session_id or "").strip()
+    if len(resolved_session_id) < 8 or len(resolved_session_id) > 256:
+        raise HTTPException(status_code=400, detail="Missing or invalid session id")
+    rag_system.end_session(resolved_session_id)
     return {"success": True}
 
 
-@app.post("/invocations")
+@app.post("/invocations", dependencies=[Depends(require_proxy_secret)])
 async def invoke(
     invocation: SageMakerInvocation,
     background_tasks: BackgroundTasks,

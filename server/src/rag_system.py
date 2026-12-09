@@ -152,6 +152,8 @@ class CodebaseRAGSystem:
             repo_metadata_ttl_seconds=self.settings.redis_repo_metadata_ttl_seconds,
             job_ttl_seconds=self.settings.redis_job_ttl_seconds,
             max_value_bytes=self.settings.redis_max_value_bytes,
+            max_connections=self.settings.redis_max_connections,
+            ssl_ca_certs=self.settings.redis_ssl_ca_certs,
         )
         if self.settings.inference_mode == "sagemaker":
             from src.inference_client import SageMakerInferenceClient

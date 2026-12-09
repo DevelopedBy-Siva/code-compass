@@ -4,7 +4,7 @@ set -euo pipefail
 : "${AWS_REGION:?Set AWS_REGION}"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-service="${SERVICE:-legacy}"
+service="${SERVICE:-cpu}"
 image_tag="${IMAGE_TAG:-$(git -C "$repo_root" rev-parse --short=12 HEAD 2>/dev/null || printf 'local')}"
 account_id="${AWS_ACCOUNT_ID:-$(aws sts get-caller-identity --query Account --output text)}"
 registry="$account_id.dkr.ecr.$AWS_REGION.amazonaws.com"
@@ -45,4 +45,18 @@ aws ecr get-login-password --region "$AWS_REGION" \
 docker tag "$image_name:$image_tag" "$remote_image"
 docker push "$remote_image"
 
-printf 'Pushed %s\n' "$remote_image"
+image_digest="$(aws ecr describe-images \
+  --region "$AWS_REGION" \
+  --repository-name "$ecr_repository" \
+  --image-ids "imageTag=$image_tag" \
+  --query 'imageDetails[0].imageDigest' \
+  --output text)"
+
+immutable_uri="$registry/$ecr_repository@$image_digest"
+printf 'Pushed %s (immutable: %s)\n' "$remote_image" "$immutable_uri"
+
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'image_tag_uri=%s\n' "$remote_image" >> "$GITHUB_OUTPUT"
+  printf 'image_digest=%s\n' "$image_digest" >> "$GITHUB_OUTPUT"
+  printf 'image_uri=%s\n' "$immutable_uri" >> "$GITHUB_OUTPUT"
+fi

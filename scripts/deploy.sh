@@ -6,7 +6,7 @@ set -euo pipefail
 command -v jq >/dev/null || { printf 'jq is required\n' >&2; exit 1; }
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-service="${SERVICE:-legacy}"
+service="${SERVICE:-inference}"
 image_tag="${IMAGE_TAG:-$(git -C "$repo_root" rev-parse --short=12 HEAD 2>/dev/null || printf 'local')}"
 account_id="${AWS_ACCOUNT_ID:-$(aws sts get-caller-identity --query Account --output text)}"
 instance_type="${SAGEMAKER_INSTANCE_TYPE:-ml.g5.xlarge}"
@@ -52,10 +52,20 @@ case "$service" in
         --arg log_level "${LOG_LEVEL:-INFO}" \
         --arg require_cuda "${REQUIRE_CUDA:-1}" \
         --arg max_concurrent "${GPU_MAX_CONCURRENT_REQUESTS:-1}" \
+        --arg max_queued "${GPU_MAX_QUEUED_REQUESTS:-32}" \
+        --arg queue_wait "${GPU_QUEUE_WAIT_SECONDS:-15.0}" \
         --arg logits_mode "${RERANKER_LOGITS_MODE:-full_logits}" \
         --arg embedding_batch "${QWEN_EMBEDDING_BATCH_SIZE:-8}" \
+        --arg embedding_tokens "${QWEN_EMBEDDING_MAX_BATCH_TOKENS:-16384}" \
         --arg rerank_batch "${RAG_RERANK_BATCH_SIZE:-4}" \
-        '{ENABLE_PROFILING:$enable_profiling,LOG_LEVEL:$log_level,REQUIRE_CUDA:$require_cuda,GPU_MAX_CONCURRENT_REQUESTS:$max_concurrent,RERANKER_LOGITS_MODE:$logits_mode,QWEN_EMBEDDING_BATCH_SIZE:$embedding_batch,RAG_RERANK_BATCH_SIZE:$rerank_batch}'
+        --arg rerank_tokens "${RAG_RERANK_MAX_BATCH_TOKENS:-16384}" \
+        --arg embedding_model "${EMBEDDING_MODEL_ID:-Qwen/Qwen3-Embedding-0.6B}" \
+        --arg reranker_model "${RERANKER_MODEL_ID:-Qwen/Qwen3-Reranker-0.6B}" \
+        --arg embedding_rev "${EMBEDDING_MODEL_REVISION:-}" \
+        --arg reranker_rev "${RERANKER_MODEL_REVISION:-}" \
+        '{ENABLE_PROFILING:$enable_profiling,LOG_LEVEL:$log_level,REQUIRE_CUDA:$require_cuda,GPU_MAX_CONCURRENT_REQUESTS:$max_concurrent,GPU_MAX_QUEUED_REQUESTS:$max_queued,GPU_QUEUE_WAIT_SECONDS:$queue_wait,RERANKER_LOGITS_MODE:$logits_mode,QWEN_EMBEDDING_BATCH_SIZE:$embedding_batch,QWEN_EMBEDDING_MAX_BATCH_TOKENS:$embedding_tokens,RAG_RERANK_BATCH_SIZE:$rerank_batch,RAG_RERANK_MAX_BATCH_TOKENS:$rerank_tokens,EMBEDDING_MODEL_ID:$embedding_model,RERANKER_MODEL_ID:$reranker_model}
+         + (if $embedding_rev != "" then {EMBEDDING_MODEL_REVISION:$embedding_rev} else {} end)
+         + (if $reranker_rev != "" then {RERANKER_MODEL_REVISION:$reranker_rev} else {} end)'
     })"
     ;;
   *)
@@ -69,7 +79,7 @@ if [[ "$service" == "inference" && "$instance_count" != "1" ]]; then
   exit 1
 fi
 
-image_uri="$account_id.dkr.ecr.$AWS_REGION.amazonaws.com/$ecr_repository:$image_tag"
+image_uri="${IMAGE_URI:-$account_id.dkr.ecr.$AWS_REGION.amazonaws.com/$ecr_repository:$image_tag}"
 
 deployment_hash="$(printf '%s\n%s\n%s\n%s\n%s' \
   "$image_uri" "$container_env" "$instance_type" "$instance_count" "$startup_timeout" \

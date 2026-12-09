@@ -208,8 +208,10 @@ class HybridSearchEngine:
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
             self.device = self._select_device()
+            reranker_revision = os.getenv("RERANKER_MODEL_REVISION", "").strip() or None
             self.reranker_tokenizer = AutoTokenizer.from_pretrained(
                 self.reranker_model_name,
+                revision=reranker_revision,
                 trust_remote_code=True,
                 padding_side="left",
             )
@@ -217,6 +219,7 @@ class HybridSearchEngine:
                 self.reranker_tokenizer.pad_token = self.reranker_tokenizer.eos_token
             self.reranker = AutoModelForCausalLM.from_pretrained(
                 self.reranker_model_name,
+                revision=reranker_revision,
                 trust_remote_code=True,
                 dtype=torch.float16 if self.device == "cuda" else torch.float32,
             ).to(self.device)

@@ -1,0 +1,14 @@
+[
+  { "ParameterKey": "EnvironmentName", "ParameterValue": "prod" },
+  { "ParameterKey": "VpcId", "ParameterValue": "vpc-xxxxxxxx" },
+  { "ParameterKey": "PublicSubnetIds", "ParameterValue": "subnet-xxxxxxxx,subnet-yyyyyyyy" },
+  { "ParameterKey": "BackendDomainName", "ParameterValue": "api.your-domain.com" },
+  { "ParameterKey": "ExistingCertificateArn", "ParameterValue": "" },
+  { "ParameterKey": "Route53HostedZoneId", "ParameterValue": "" },
+  { "ParameterKey": "CorsOrigins", "ParameterValue": "https://your-app.vercel.app" },
+  { "ParameterKey": "QdrantUrl", "ParameterValue": "https://your-cluster.us-east.aws.cloud.qdrant.io:6333" },
+  { "ParameterKey": "GitHubRepository", "ParameterValue": "your-github-user/code-compass" },
+  { "ParameterKey": "ExistingGitHubOidcProviderArn", "ParameterValue": "arn:aws:iam::621481810922:oidc-provider/token.actions.githubusercontent.com" },
+  { "ParameterKey": "AlertEmail", "ParameterValue": "you@example.com" },
+  { "ParameterKey": "DeployEcsService", "ParameterValue": "false" }
+]

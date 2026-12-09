@@ -778,6 +778,31 @@ class IncrementalIndexingAndCachingTests(unittest.TestCase):
 class LiveRedisIntegrationTests(unittest.TestCase):
     """Verify real localhost Docker Redis behavior including unavailability and restart."""
 
+    def test_rediss_url_enforces_tls_verification_auth_and_pooling(self):
+        cache = RedisCache(
+            redis_url="rediss://default:supersecret@redis.cloud.example:16379/0",
+            connect_timeout_seconds=1.5,
+            operation_timeout_seconds=2.0,
+            max_connections=24,
+        )
+        try:
+            pool_kwargs = cache._client.connection_pool.connection_kwargs
+            self.assertEqual(
+                cache._client.connection_pool.connection_class,
+                redis.connection.SSLConnection,
+            )
+            self.assertEqual(cache._client.connection_pool.max_connections, 24)
+            self.assertEqual(pool_kwargs["username"], "default")
+            self.assertEqual(pool_kwargs["password"], "supersecret")
+            self.assertEqual(pool_kwargs["ssl_cert_reqs"], "required")
+            self.assertTrue(pool_kwargs["ssl_check_hostname"])
+            self.assertEqual(pool_kwargs["socket_connect_timeout"], 1.5)
+            self.assertEqual(pool_kwargs["socket_timeout"], 2.0)
+            metrics_json = str(cache.get_metrics())
+            self.assertNotIn("supersecret", metrics_json)
+        finally:
+            cache.close()
+
     def test_real_redis_caching_and_unavailability_recovery(self):
         redis_url = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0")
         probe = redis.Redis.from_url(redis_url, socket_connect_timeout=0.5, socket_timeout=0.5)

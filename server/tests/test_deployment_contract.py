@@ -20,25 +20,26 @@ from src.repo_fetcher import RepoFetcher
 
 class DeploymentContractTests(unittest.TestCase):
     def test_ci_runs_tests_and_production_deployment_is_explicit(self):
-        workflow = (REPOSITORY_ROOT / ".github/workflows/deploy-sagemaker.yml").read_text(
+        workflow = (REPOSITORY_ROOT / ".github/workflows/ci-cd.yml").read_text(
             encoding="utf-8"
         )
 
         self.assertNotIn('BUILD_ONLY: "true"', workflow)
         self.assertIn("  pull_request:", workflow)
         self.assertIn("  unit-tests:", workflow)
+        self.assertIn("    services:\n      redis:", workflow)
         self.assertIn("  frontend-build:", workflow)
         self.assertIn("    needs: [unit-tests, frontend-build]", workflow)
+        self.assertIn("  cpu-container-test:", workflow)
+        self.assertIn("  gpu-container-test:", workflow)
         self.assertIn("        type: boolean", workflow)
         self.assertIn(
             "github.event_name == 'workflow_dispatch' && inputs.deploy && "
             "github.ref == 'refs/heads/main'",
             workflow,
         )
-        self.assertIn(
-            "QDRANT_API_KEY_SECRET_ARN: ${{ secrets.QDRANT_API_KEY_SECRET_ARN }}",
-            workflow,
-        )
+        self.assertIn("deploy_sagemaker_inference:", workflow)
+        self.assertIn("./scripts/deploy-ecs.sh", workflow)
 
     def test_cuda_requirement_is_scoped_to_sagemaker_deployment(self):
         dockerfile = (SERVER_ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -215,6 +216,39 @@ import server_app
         ):
             settings = Settings.from_env()
         self.assertEqual(settings.reranker_logits_mode, "full_logits")
+
+    def test_production_sagemaker_requires_proxy_shared_secret(self):
+        with patch.dict(
+            os.environ,
+            {
+                "APP_ENV": "production",
+                "QDRANT_URL": "https://qdrant.example",
+                "INFERENCE_MODE": "sagemaker",
+                "SAGEMAKER_INFERENCE_ENDPOINT_NAME": "code-compass-inference",
+            },
+            clear=True,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "PROXY_SHARED_SECRET is required"):
+                Settings.from_env()
+
+        with patch.dict(
+            os.environ,
+            {
+                "APP_ENV": "production",
+                "QDRANT_URL": "https://qdrant.example",
+                "INFERENCE_MODE": "sagemaker",
+                "SAGEMAKER_INFERENCE_ENDPOINT_NAME": "code-compass-inference",
+                "PROXY_SHARED_SECRET": "high-entropy-secret",
+            },
+            clear=True,
+        ):
+            settings = Settings.from_env()
+        self.assertEqual(settings.proxy_shared_secret, "high-entropy-secret")
+
+    def test_cpu_dockerfile_includes_ca_certificates_and_dynamic_port_healthcheck(self):
+        cpu_dockerfile = (SERVER_ROOT / "Dockerfile.cpu").read_text(encoding="utf-8")
+        self.assertIn("ca-certificates", cpu_dockerfile)
+        self.assertIn('os.environ.get(\\"PORT\\"', cpu_dockerfile)
 
     def test_direct_qdrant_key_does_not_call_secrets_manager(self):
         with patch.dict(

@@ -20,5 +20,13 @@ tests
 *.log
 *.prof
 *.trace
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+.aws/
 .DS_Store
 README.md
+Dockerfile*
+.dockerignore

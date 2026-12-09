@@ -48,6 +48,8 @@ class RedisCache:
         repo_metadata_ttl_seconds: int = 3600,
         job_ttl_seconds: int = 3600,
         max_value_bytes: int = 1_048_576,
+        max_connections: int = 16,
+        ssl_ca_certs: Optional[str] = None,
         client: Optional[redis.Redis] = None,
     ):
         self.redis_url = (redis_url or "").strip() or None
@@ -77,13 +79,21 @@ class RedisCache:
         if client is not None:
             self._client = client
         elif self.redis_url:
-            self._client = redis.Redis.from_url(
-                self.redis_url,
-                socket_connect_timeout=max(0.1, float(connect_timeout_seconds)),
-                socket_timeout=max(0.1, float(operation_timeout_seconds)),
-                decode_responses=False,
-                health_check_interval=30,
-            )
+            pool_kwargs: Dict[str, Any] = {
+                "socket_connect_timeout": max(0.1, float(connect_timeout_seconds)),
+                "socket_timeout": max(0.1, float(operation_timeout_seconds)),
+                "decode_responses": False,
+                "health_check_interval": 30,
+                "max_connections": max(2, int(max_connections)),
+                "retry_on_timeout": False,
+            }
+            if self.redis_url.lower().startswith("rediss://"):
+                # Enforce TLS certificate and hostname verification for managed Redis Cloud.
+                pool_kwargs["ssl_cert_reqs"] = "required"
+                pool_kwargs["ssl_check_hostname"] = True
+                if ssl_ca_certs:
+                    pool_kwargs["ssl_ca_certs"] = ssl_ca_certs
+            self._client = redis.Redis.from_url(self.redis_url, **pool_kwargs)
         else:
             self._client = None
 

@@ -183,6 +183,85 @@ class SecurityAndHardeningTests(unittest.TestCase):
 
         asyncio.run(check_secret())
 
+    def test_proxy_shared_secret_protects_backend_while_allowing_health(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            origin = work / "origin_repo"
+            _init_git_repo(origin)
+            url = "https://github.com/example/proxy-auth-repo"
+            rag = _build_test_rag_system(work_dir=work, url_to_local={url: origin})
+            app = server_app.app
+            prev_rag = getattr(app.state, "rag_system", None)
+            prev_ready = getattr(app.state, "ready", False)
+            prev_secret = getattr(app.state, "proxy_shared_secret", None)
+            prev_env = getattr(app.state, "app_env", None)
+            prev_mode = getattr(app.state, "inference_mode", None)
+            app.state.rag_system = rag
+            app.state.ready = True
+            app.state.proxy_shared_secret = "proxy-secret-xyz"
+            app.state.app_env = "production"
+            app.state.inference_mode = "sagemaker"
+
+            async def run_checks():
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app),
+                    base_url="http://test",
+                ) as client:
+                    # Health checks must stay open for ALB / Docker.
+                    health = await client.get("/api/health")
+                    self.assertEqual(health.status_code, 200)
+                    ping = await client.get("/ping")
+                    self.assertEqual(ping.status_code, 200)
+
+                    # Missing or wrong proxy secret must be rejected.
+                    no_secret = await client.get(
+                        "/api/repos",
+                        headers={"X-Session-Id": "session-12345678"},
+                    )
+                    self.assertEqual(no_secret.status_code, 403)
+                    bad_secret = await client.get(
+                        "/api/repos",
+                        headers={
+                            "X-Session-Id": "session-12345678",
+                            "X-Proxy-Secret": "wrong-secret",
+                        },
+                    )
+                    self.assertEqual(bad_secret.status_code, 403)
+
+                    # Valid proxy secret succeeds.
+                    ok_repos = await client.get(
+                        "/api/repos",
+                        headers={
+                            "X-Session-Id": "session-12345678",
+                            "X-Proxy-Secret": "proxy-secret-xyz",
+                        },
+                    )
+                    self.assertEqual(ok_repos.status_code, 200)
+
+                    ok_end = await client.post(
+                        "/api/session/end?session_id=session-12345678",
+                        headers={"X-Proxy-Secret": "proxy-secret-xyz"},
+                    )
+                    self.assertEqual(ok_end.status_code, 200)
+
+                    # Fail closed if secret is unset in production sagemaker mode.
+                    app.state.proxy_shared_secret = None
+                    fail_closed = await client.get(
+                        "/api/repos",
+                        headers={"X-Session-Id": "session-12345678"},
+                    )
+                    self.assertEqual(fail_closed.status_code, 503)
+
+            try:
+                asyncio.run(run_checks())
+            finally:
+                app.state.rag_system = prev_rag
+                app.state.ready = prev_ready
+                app.state.proxy_shared_secret = prev_secret
+                app.state.app_env = prev_env
+                app.state.inference_mode = prev_mode
+                rag.close()
+
 
 if __name__ == "__main__":
     unittest.main()

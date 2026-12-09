@@ -42,24 +42,25 @@ Clone + code-aware parse
 Developer question
     │
     ▼
-React app on Vercel
-    │  Vercel OIDC + SigV4
+React app + Vercel API proxy (X-Proxy-Secret)
+    │  HTTPS (ACM)
     ▼
-API Gateway (AWS_IAM) ──► ECS Fargate / CPU FastAPI
-                              │
-                              ├──► Qdrant semantic + lexical search
-                              ├──► BM25 + path and intent signals
-                              ├──► SageMaker GPU inference endpoint
-                              │      └── embeddings + reranking
-                              └──► Amazon Bedrock generation
-                                     └── answer with source citations
+AWS Application Load Balancer ──► ECS Fargate / CPU FastAPI (single task)
+                                      │
+                                      ├──► Redis Cloud (rediss:// cache & job state)
+                                      ├──► Qdrant Cloud (semantic + lexical search)
+                                      ├──► BM25 + path and intent signals
+                                      ├──► SageMaker ml.g5.xlarge GPU endpoint
+                                      │      └── Qwen3 embeddings + reranking
+                                      └──► Amazon Bedrock generation
+                                             └── answer with source citations
 ```
 
 The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. The generation step receives selected evidence and returns citations linked to retrieved sources. Qdrant keeps repository indexes available across sessions.
 
-The application supports a split runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app to call a dedicated embedding/reranking service. `SERVICE=cpu` and `SERVICE=inference` build separate images; the default `SERVICE=legacy` retains the previous monolithic image for rollback. The Vercel adapter supports SigV4-authenticated API Gateway requests through `CODE_COMPASS_API_URL`, while leaving the existing direct SageMaker route available until migration.
+The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) forwards browser REST requests over HTTPS to the ALB endpoint using a server-side shared secret (`PROXY_SHARED_SECRET`).
 
-The split runtime and proxy path are implemented and tested locally, but the ECS/API Gateway resources have not been provisioned and no production migration or target-GPU validation has run. The existing SageMaker monolith remains the production rollback path. GitHub Actions production deployment is still explicit and manual. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
+The split runtime, container configurations, Vercel ALB proxy, Redis Cloud TLS support, CloudFormation infrastructure (`infra/code-compass-infra.yaml`), and consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) are implemented and tested locally, while live AWS provisioning, `ml.g5.xlarge` (A10G) GPU validation, live Redis Cloud integration, live Bedrock testing, and end-to-end browser acceptance tests remain for the deployment phase. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
 
 ### Deployment evidence
 
@@ -107,7 +108,7 @@ Open `http://localhost:3000`. Local UI configuration points to the backend at `h
 - Only public GitHub repositories are supported.
 - Session metadata, in-memory chunk stores, and BM25/path indexes are process-local (`--workers 1`); background indexing runs in a bounded in-process worker pool (`MAX_CONCURRENT_INDEX_JOBS`) so active jobs do not survive a process restart, though stale Redis job state is recovered on restart and committed Qdrant generations remain intact.
 - Redis caching (`query_embedding`, `retrieval`, `repo_metadata`, and temporary `job_state`) is fail-open and bounded by TTLs and value size limits; Qdrant remains the authoritative source of index validity.
-- Session IDs scope requests but do not authenticate users. IAM authentication is enforced only when the API Gateway path is provisioned and enabled.
+- Session IDs scope requests but do not authenticate individual end users. Production backend routes require the server-side `X-Proxy-Secret` header from Vercel; keep the Vercel demo access-controlled until end-user authentication and abuse protections are added.
 - The system does not construct a call graph or dependency graph.
 
 ## Project documentation

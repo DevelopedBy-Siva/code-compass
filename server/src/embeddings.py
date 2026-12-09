@@ -53,8 +53,10 @@ class EmbeddingGenerator:
             "Device=%s",
             torch.cuda.get_device_name(0) if cuda_available else self.device,
         )
+        revision = os.getenv("EMBEDDING_MODEL_REVISION", "").strip() or None
         self.tokenizer = AutoTokenizer.from_pretrained(
             self.model_name,
+            revision=revision,
             trust_remote_code=True,
             padding_side="left",
         )
@@ -62,6 +64,7 @@ class EmbeddingGenerator:
             self.tokenizer.pad_token = self.tokenizer.eos_token
         self.model = AutoModel.from_pretrained(
             self.model_name,
+            revision=revision,
             trust_remote_code=True,
             dtype=torch.float16 if self.device == "cuda" else torch.float32,
         ).to(self.device)

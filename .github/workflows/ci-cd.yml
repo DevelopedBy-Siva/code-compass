@@ -1,0 +1,396 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, v4]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy verified images to AWS production (main branch only)
+        required: true
+        default: false
+        type: boolean
+      deploy_sagemaker_inference:
+        description: Also create/update the SageMaker ml.g5.xlarge inference endpoint
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-compass-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  unit-tests:
+    name: Backend Unit & Redis Integration Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      REDIS_URL: redis://127.0.0.1:6379/0
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Verify secret and build-context hygiene
+        run: |
+          if git ls-files | grep -E '(^|/)\.env($|\.)|(\.pem|\.key|\.p12|\.pfx)$' | grep -v '\.env\.example$'; then
+            echo "Secret or environment file must not be tracked in Git" >&2
+            exit 1
+          fi
+          grep -q 'evals/' server/.dockerignore
+          grep -q '\.env\.\*' server/.dockerignore
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: server/requirements.txt
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install -r server/requirements.txt
+
+      - name: Run backend unit and live Redis integration tests
+        working-directory: server
+        run: python -m unittest discover -s tests -v
+
+  frontend-build:
+    name: Frontend Build & Proxy Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: ui
+        run: npm ci
+
+      - name: Build frontend production bundle
+        working-directory: ui
+        run: npm run build
+
+      - name: Check Vercel API proxy syntax and unit tests
+        run: |
+          node --input-type=module --check < ui/api/proxy.js
+          node --test ui/api/proxy.test.mjs
+
+  cpu-container-test:
+    name: CPU Image Build & Smoke Test
+    needs: [unit-tests, frontend-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build CPU production image (linux/amd64)
+        env:
+          SERVICE: cpu
+          IMAGE_NAME: code-compass-cpu
+        run: ./scripts/build.sh
+
+      - name: Smoke-test CPU container with isolated Redis
+        env:
+          IMAGE_NAME: code-compass-cpu
+          SKIP_IMAGE_BUILD: "1"
+        run: |
+          redis_host="$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+          REDIS_URL="redis://${redis_host}:6379/0" ./scripts/test-cpu-container.sh
+
+      - name: Package verified CPU image for ECR job
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+        run: docker save "code-compass-cpu:$IMAGE_TAG" | zstd -T0 -1 -o /tmp/code-compass-cpu.tar.zst
+
+      - name: Upload verified CPU image
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-image-${{ github.sha }}
+          path: /tmp/code-compass-cpu.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  gpu-container-test:
+    name: GPU Inference Image Build & Contract Check
+    needs: [unit-tests, frontend-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space for CUDA base image and preloaded models
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Build GPU inference image (linux/amd64)
+        env:
+          SERVICE: inference
+          IMAGE_NAME: code-compass-inference
+          PRELOAD_MODELS: "1"
+        run: ./scripts/build.sh
+
+      - name: Run supported inference image contract checks (no CUDA required)
+        run: |
+          docker run -i --rm --entrypoint python "code-compass-inference:$IMAGE_TAG" - <<'PY'
+          import importlib.util
+          import json
+          import os
+          import threading
+          import time
+          import urllib.request
+          from pathlib import Path
+
+          import numpy as np
+          import uvicorn
+
+          assert os.getuid() == 10001, f"Expected uid 10001, got {os.getuid()}"
+          for forbidden_file in ("/app/server_app.py", "/app/.env", "/app/src/rag_system.py"):
+              assert not Path(forbidden_file).exists(), f"Forbidden file in inference image: {forbidden_file}"
+          for forbidden_pkg in ("qdrant_client", "redis", "boto3", "tree_sitter"):
+              assert importlib.util.find_spec(forbidden_pkg) is None, f"Unexpected pkg: {forbidden_pkg}"
+
+          cache_entries = list(Path("/opt/ml/model-cache").rglob("*Qwen3*"))
+          assert cache_entries, "Expected preloaded Qwen3 model cache entries"
+
+          import inference_app
+
+          class _StubEmbed:
+              def get_embedding_dim(self): return 2
+              def embed_text(self, text): return np.array([1.0, 0.0], dtype="float32")
+              def embed_batch(self, texts): return np.ones((len(texts), 2), dtype="float32")
+
+          class _StubRerank:
+              def score_relevance_batch(self, query, docs): return [0.5] * len(docs)
+
+          app = inference_app.create_app(model_loader=lambda: (_StubEmbed(), _StubRerank()))
+          server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=18080, log_level="error"))
+          thread = threading.Thread(target=server.run, daemon=True)
+          thread.start()
+          for _ in range(50):
+              try:
+                  with urllib.request.urlopen("http://127.0.0.1:18080/ping", timeout=2) as resp:
+                      if resp.status == 200:
+                          break
+              except Exception:
+                  time.sleep(0.1)
+
+          def post_invoke(payload):
+              req = urllib.request.Request(
+                  "http://127.0.0.1:18080/invocations",
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=5) as resp:
+                  assert resp.status == 200
+                  return json.loads(resp.read().decode("utf-8"))
+
+          assert post_invoke({"action": "metadata", "payload": {}}) == {"embedding_dim": 2}
+          assert post_invoke({"action": "embed_text", "payload": {"text": "def f(): pass"}}) == {"embedding": [1.0, 0.0]}
+          assert post_invoke({"action": "score_relevance_batch", "payload": {"query": "q", "documents": ["a"]}}) == {"scores": [0.5]}
+          server.should_exit = True
+          thread.join(timeout=5)
+          print("GPU inference container contract checks passed")
+          PY
+
+      - name: Package verified GPU inference image for ECR job
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+        run: docker save "code-compass-inference:$IMAGE_TAG" | zstd -T0 -1 -o /tmp/code-compass-inference.tar.zst
+
+      - name: Upload verified GPU inference image
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: inference-image-${{ github.sha }}
+          path: /tmp/code-compass-inference.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  push-ecr:
+    name: Push Immutable Images to ECR
+    needs: [cpu-container-test, gpu-container-test]
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: production
+    outputs:
+      cpu_image_uri: ${{ steps.push-cpu.outputs.image_uri }}
+      inference_image_uri: ${{ steps.push-inference.outputs.image_uri }}
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      ECR_CPU_REPOSITORY: ${{ secrets.ECR_CPU_REPOSITORY }}
+      ECR_INFERENCE_REPOSITORY: ${{ secrets.ECR_INFERENCE_REPOSITORY }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Download and load verified CPU image
+        uses: actions/download-artifact@v4
+        with:
+          name: cpu-image-${{ github.sha }}
+          path: /tmp
+
+      - name: Download and load verified GPU inference image
+        uses: actions/download-artifact@v4
+        with:
+          name: inference-image-${{ github.sha }}
+          path: /tmp
+
+      - name: Load Docker images
+        run: |
+          zstd -dc /tmp/code-compass-cpu.tar.zst | docker load
+          zstd -dc /tmp/code-compass-inference.tar.zst | docker load
+
+      - name: Configure temporary AWS credentials through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Push CPU image to ECR
+        id: push-cpu
+        env:
+          SERVICE: cpu
+          IMAGE_NAME: code-compass-cpu
+        run: ./scripts/push.sh
+
+      - name: Push GPU inference image to ECR
+        id: push-inference
+        env:
+          SERVICE: inference
+          IMAGE_NAME: code-compass-inference
+        run: ./scripts/push.sh
+
+  deploy-production:
+    name: Deploy ECS & Optional SageMaker Inference
+    needs: push-ecr
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: production
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      ECS_CLUSTER: ${{ secrets.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ secrets.ECS_SERVICE }}
+      ECS_CONTAINER_NAME: ${{ secrets.ECS_CONTAINER_NAME }}
+      ECR_INFERENCE_REPOSITORY: ${{ secrets.ECR_INFERENCE_REPOSITORY }}
+      SAGEMAKER_INFERENCE_ENDPOINT_NAME: ${{ secrets.SAGEMAKER_INFERENCE_ENDPOINT_NAME }}
+      SAGEMAKER_EXECUTION_ROLE_ARN: ${{ secrets.SAGEMAKER_EXECUTION_ROLE_ARN }}
+      SAGEMAKER_INSTANCE_TYPE: ${{ secrets.SAGEMAKER_INSTANCE_TYPE }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure temporary AWS credentials through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Deploy SageMaker inference endpoint (if requested)
+        if: ${{ inputs.deploy_sagemaker_inference }}
+        env:
+          SERVICE: inference
+          IMAGE_URI: ${{ needs.push-ecr.outputs.inference_image_uri }}
+          RERANKER_LOGITS_MODE: ${{ vars.RERANKER_LOGITS_MODE || 'full_logits' }}
+          RAG_RERANK_BATCH_SIZE: ${{ vars.RAG_RERANK_BATCH_SIZE || '4' }}
+          QWEN_EMBEDDING_BATCH_SIZE: ${{ vars.QWEN_EMBEDDING_BATCH_SIZE || '8' }}
+        run: ./scripts/deploy.sh
+
+      - name: Deploy ECS Fargate CPU service with immutable image digest
+        env:
+          IMAGE_URI: ${{ needs.push-ecr.outputs.cpu_image_uri }}
+        run: ./scripts/deploy-ecs.sh
+
+  smoke-test:
+    name: Production Smoke Test
+    needs: deploy-production
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    env:
+      AWS_REGION: ${{ secrets.AWS_REGION }}
+      BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
+      PROXY_SHARED_SECRET: ${{ secrets.PROXY_SHARED_SECRET }}
+      SAGEMAKER_INFERENCE_ENDPOINT_NAME: ${{ secrets.SAGEMAKER_INFERENCE_ENDPOINT_NAME }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Configure temporary AWS credentials through GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Verify ALB HTTPS health and proxy-authenticated route
+        run: |
+          curl --fail --silent --show-error "${BACKEND_API_URL%/}/api/health"
+          unauth_code="$(curl --silent --output /dev/null --write-out '%{http_code}' \
+            -H 'X-Session-Id: ci-smoke-session-1' \
+            "${BACKEND_API_URL%/}/api/repos")"
+          test "$unauth_code" = "403"
+          curl --fail --silent --show-error \
+            -H 'X-Session-Id: ci-smoke-session-1' \
+            -H "X-Proxy-Secret: ${PROXY_SHARED_SECRET}" \
+            "${BACKEND_API_URL%/}/api/repos" >/dev/null
+
+      - name: Verify SageMaker inference endpoint (if deployed)
+        if: ${{ inputs.deploy_sagemaker_inference }}
+        run: ./scripts/test-inference-endpoint.sh
