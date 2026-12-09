@@ -1,6 +1,9 @@
+import hmac
 import json
 import os
+import threading
 import time
+from collections import deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
@@ -8,6 +11,7 @@ from typing import Any, Dict, List, Literal, Optional
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
 
 from src import __version__
@@ -20,6 +24,38 @@ load_dotenv(Path(__file__).with_name(".env"))
 startup_logger = get_logger("startup")
 query_logger = get_logger("query")
 error_logger = get_logger("error")
+
+
+class _SlidingWindowRateLimiter:
+    """Lightweight per-session/route sliding-window rate limiter."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._hits: Dict[tuple[str, str], deque[float]] = {}
+
+    def allow(self, bucket: str, key: str, limit_per_minute: int) -> bool:
+        if limit_per_minute <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - 60.0
+        with self._lock:
+            entries = self._hits.setdefault((bucket, key), deque())
+            while entries and entries[0] <= cutoff:
+                entries.popleft()
+            if len(entries) >= limit_per_minute:
+                return False
+            entries.append(now)
+            if len(self._hits) > 4096:
+                stale = [
+                    k for k, v in self._hits.items() if not v or v[-1] <= cutoff
+                ]
+                for k in stale:
+                    self._hits.pop(k, None)
+            return True
+
+
+_RATE_LIMITER = _SlidingWindowRateLimiter()
+MAX_HTTP_REQUEST_BYTES = 1_048_576
 
 
 class RepoIndexRequest(BaseModel):
@@ -77,13 +113,31 @@ def create_app() -> FastAPI:
     )
     application.state.ready = False
     application.add_middleware(RequestIdMiddleware)
+    allow_credentials = "*" not in settings.cors_origins
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=allow_credentials,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Session-Id", "Authorization"],
     )
+
+    @application.middleware("http")
+    async def enforce_request_size_limit(request: Request, call_next):
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_HTTP_REQUEST_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={"detail": "Request payload too large"},
+                    )
+            except ValueError:
+                return JSONResponse(
+                    status_code=400,
+                    content={"detail": "Invalid Content-Length header"},
+                )
+        return await call_next(request)
 
     @application.middleware("http")
     async def measure_query_request(request: Request, call_next):
@@ -187,6 +241,25 @@ async def get_repository(
     return repo
 
 
+def _enforce_rate_limit(bucket: str, session_id: str) -> None:
+    default_limit = 30 if bucket == "index" else 120
+    env_name = (
+        "RATE_LIMIT_INDEX_PER_MINUTE"
+        if bucket == "index"
+        else "RATE_LIMIT_QUERY_PER_MINUTE"
+    )
+    try:
+        limit = int(os.getenv(env_name, str(default_limit)))
+    except ValueError:
+        limit = default_limit
+    if not _RATE_LIMITER.allow(bucket, session_id, limit):
+        raise HTTPException(
+            status_code=429,
+            detail="Rate limit exceeded; please retry shortly",
+            headers={"Retry-After": "60"},
+        )
+
+
 @app.post("/api/repos/index")
 async def queue_repository_index(
     body: RepoIndexRequest,
@@ -194,6 +267,7 @@ async def queue_repository_index(
     session_id: str = Depends(require_session_id),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
+    _enforce_rate_limit("index", session_id)
     try:
         repo = rag_system.create_or_reset_repository(
             str(body.github_url), session_id, reindex=body.reindex
@@ -224,7 +298,7 @@ async def get_indexing_job(
     session_id: str = Depends(require_session_id),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
-    job = rag_system.get_job_status(job_id)
+    job = rag_system.get_job_status(job_id, session_key=session_id)
     if not job:
         raise HTTPException(status_code=404, detail="Indexing job not found")
     return job
@@ -232,8 +306,17 @@ async def get_indexing_job(
 
 @app.get("/api/metrics/cache")
 async def get_cache_metrics(
+    x_metrics_token: Optional[str] = Header(None, alias="X-Metrics-Token"),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
+    configured_token = os.getenv("METRICS_API_TOKEN", "").strip()
+    if configured_token:
+        if not x_metrics_token or not hmac.compare_digest(
+            x_metrics_token.strip(), configured_token
+        ):
+            raise HTTPException(status_code=403, detail="Forbidden")
+    elif getattr(rag_system, "app_env", "local") != "local":
+        raise HTTPException(status_code=403, detail="Metrics endpoint disabled")
     return rag_system.get_cache_metrics()
 
 
@@ -243,6 +326,7 @@ async def query_repository(
     session_id: str = Depends(require_session_id),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
+    _enforce_rate_limit("query", session_id)
     started_at = time.perf_counter()
     question = body.question.strip()
     query_logger.info("question=%s", json.dumps(question, ensure_ascii=False))

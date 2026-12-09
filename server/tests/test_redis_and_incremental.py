@@ -725,6 +725,7 @@ class IncrementalIndexingAndCachingTests(unittest.TestCase):
             _init_git_repo(origin)
             url = "https://github.com/example/api-repo"
             rag = _build_test_rag_system(work_dir=work, url_to_local={url: origin})
+            rag.app_env = "local"
             app = server_app.app
             prev_rag = getattr(app.state, "rag_system", None)
             prev_ready = getattr(app.state, "ready", False)

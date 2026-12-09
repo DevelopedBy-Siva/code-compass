@@ -32,10 +32,14 @@ class _HttpEndpointRuntime:
         Accept: str,
         Body: bytes,
     ) -> dict:
+        headers = {"Content-Type": ContentType, "Accept": Accept}
+        shared_secret = os.getenv("INFERENCE_SHARED_SECRET", "").strip()
+        if shared_secret:
+            headers["X-Inference-Token"] = shared_secret
         response = self._client.post(
             self.invocations_url,
             content=Body,
-            headers={"Content-Type": ContentType, "Accept": Accept},
+            headers=headers,
         )
         if response.status_code >= 400:
             err = RuntimeError(

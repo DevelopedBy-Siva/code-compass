@@ -91,6 +91,13 @@ curl -X POST http://localhost:8000/api/query \
 | `REDIS_REPO_METADATA_TTL_SECONDS` | `3600` | TTL for cached repository metadata |
 | `REDIS_JOB_TTL_SECONDS` | `3600` | TTL for temporary indexing job state |
 | `REDIS_MAX_VALUE_BYTES` | `1048576` | Per-entry byte limit for Redis cache writes |
+| `GIT_CLONE_TIMEOUT_SECONDS` | `120` | Timeout for Git clone/fetch/diff subprocesses |
+| `MAX_REPO_FILES` | `25000` | Maximum source files indexed per repository |
+| `MAX_REPO_TOTAL_BYTES` | `250000000` | Maximum total source bytes indexed per repository |
+| `RATE_LIMIT_QUERY_PER_MINUTE` | `120` | Per-session `/api/query` requests per minute (`0` disables) |
+| `RATE_LIMIT_INDEX_PER_MINUTE` | `30` | Per-session `/api/repos/index` requests per minute (`0` disables) |
+| `METRICS_API_TOKEN` | none | Token required in `X-Metrics-Token` for `/api/metrics/cache`; endpoint disabled when `APP_ENV!=local` and unset |
+| `INFERENCE_SHARED_SECRET` | none | Optional `X-Inference-Token` shared secret enforced on `inference_app` `/invocations` |
 
 ## Current legacy deployment path
 
@@ -250,7 +257,7 @@ For the legacy Vercel path, set `AWS_ROLE_ARN`, `SAGEMAKER_AWS_REGION`, and `SAG
 - Redis caching is fail-open and optional; if Redis is unavailable, queries execute uncached against Qdrant and in-process BM25/path indexes.
 - Real-time invocations have a 60-second response window.
 - Session IDs scope data but are not user authentication.
-- FastAPI does not authenticate session IDs. The split path depends on API Gateway IAM and private networking; do not expose the Fargate service directly.
+- FastAPI does not authenticate session IDs. The split path depends on API Gateway IAM (`AWS_IAM` authorizer), AWS WAF/throttling at API Gateway, private VPC Link / security groups (so ECS Fargate, ElastiCache Redis, and the inference service are never exposed publicly), TLS + AUTH on ElastiCache Redis (`rediss://`), Secrets Manager for `QDRANT_API_KEY`, and scoped IAM task/execution roles. Do not expose the Fargate service, Redis, or inference endpoint directly to the internet.
 - GitHub cloning, Qdrant, and Bedrock require network egress.
 - Large repositories take time to parse and embed.
 - Both local models benefit substantially from CUDA acceleration.

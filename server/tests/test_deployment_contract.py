@@ -236,7 +236,7 @@ import server_app
             cache_dir = Path(directory) / "codecompass-repos"
             fetcher = RepoFetcher(base_dir=str(cache_dir))
 
-            def fake_clone(command, capture_output, text):
+            def fake_clone(command, capture_output, text, **kwargs):
                 if command[:2] == ["git", "-C"]:
                     self.assertEqual(
                         command[2:],

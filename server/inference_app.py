@@ -1,4 +1,5 @@
 import heapq
+import hmac
 import os
 import threading
 import time
@@ -6,7 +7,7 @@ from contextlib import asynccontextmanager
 from threading import BoundedSemaphore
 from typing import Any, Callable, Dict, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel
 
 from src import __version__
@@ -233,9 +234,19 @@ def create_app(
         return {"status": "ok"}
 
     @application.post("/invocations")
-    def invoke(invocation: InferenceInvocation, request: Request):
+    def invoke(
+        invocation: InferenceInvocation,
+        request: Request,
+        x_inference_token: Optional[str] = Header(None, alias="X-Inference-Token"),
+    ):
         if not getattr(request.app.state, "ready", False):
             raise HTTPException(status_code=503, detail="Service is starting")
+        shared_secret = os.getenv("INFERENCE_SHARED_SECRET", "").strip()
+        if shared_secret:
+            if not x_inference_token or not hmac.compare_digest(
+                x_inference_token.strip(), shared_secret
+            ):
+                raise HTTPException(status_code=403, detail="Forbidden")
         gate = request.app.state.inference_gate
         priority = 0 if invocation.action in INTERACTIVE_ACTIONS else 1
         if not gate.acquire(priority=priority):

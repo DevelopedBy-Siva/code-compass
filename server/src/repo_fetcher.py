@@ -89,6 +89,11 @@ IGNORED_DIRS = {
 }
 
 MAX_FILE_SIZE_BYTES = 400_000
+MAX_REPO_FILES = 25_000
+MAX_REPO_TOTAL_BYTES = 250_000_000
+DEFAULT_GIT_TIMEOUT_SECONDS = 120
+_SAFE_OWNER_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+_SAFE_BRANCH_RE = re.compile(r"^[^\s\x00-\x1f\x7f~^:?*\[\\]+$")
 
 
 class RepoFetcher:
@@ -99,11 +104,30 @@ class RepoFetcher:
         )
         self.base_dir = Path(repo_cache_dir)
         self.base_dir.mkdir(parents=True, exist_ok=True)
+        self.git_timeout_seconds = max(
+            10, int(os.getenv("GIT_CLONE_TIMEOUT_SECONDS", str(DEFAULT_GIT_TIMEOUT_SECONDS)))
+        )
+        self.max_repo_files = max(
+            1, int(os.getenv("MAX_REPO_FILES", str(MAX_REPO_FILES)))
+        )
+        self.max_repo_total_bytes = max(
+            1024, int(os.getenv("MAX_REPO_TOTAL_BYTES", str(MAX_REPO_TOTAL_BYTES)))
+        )
+
+    @staticmethod
+    def _git_env() -> dict[str, str]:
+        return {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
     def parse_github_url(self, github_url: str) -> dict:
-        parsed = urlparse(github_url)
+        if not github_url or len(github_url) > 512:
+            raise ValueError("GitHub URL is missing or too long")
+        parsed = urlparse(github_url.strip())
+        if parsed.scheme not in {"http", "https"}:
+            raise ValueError("Only http/https github.com URLs are supported")
+        if parsed.username or parsed.password:
+            raise ValueError("Credentials in GitHub URLs are not allowed")
         path = parsed.path.rstrip("/")
-        if parsed.netloc not in {"github.com", "www.github.com"}:
+        if parsed.netloc.lower() not in {"github.com", "www.github.com"}:
             raise ValueError("Only github.com URLs are supported")
 
         parts = [part for part in path.split("/") if part]
@@ -112,12 +136,28 @@ class RepoFetcher:
 
         owner = parts[0]
         repo = parts[1].removesuffix(".git")
-        branch = "main"
+        if (
+            not _SAFE_OWNER_REPO_RE.fullmatch(owner)
+            or not _SAFE_OWNER_REPO_RE.fullmatch(repo)
+            or ".." in owner
+            or ".." in repo
+        ):
+            raise ValueError("Invalid GitHub owner or repository name")
 
+        branch = "main"
         if len(parts) >= 4 and parts[2] in {"tree", "blob"}:
             branch = parts[3]
+            if (
+                branch.startswith("-")
+                or branch.startswith("/")
+                or ".." in branch
+                or not _SAFE_BRANCH_RE.fullmatch(branch)
+            ):
+                raise ValueError("Invalid branch or commit reference")
 
-        slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", f"{owner}-{repo}")
+        slug = re.sub(r"[^a-zA-Z0-9_.-]+", "-", f"{owner}-{repo}").strip(".-")
+        if not slug or slug in {".", ".."}:
+            raise ValueError("Invalid repository slug")
         repo_url = f"https://github.com/{owner}/{repo}"
         return {
             "owner": owner,
@@ -129,11 +169,15 @@ class RepoFetcher:
 
     def clone_repository(self, github_url: str) -> dict:
         info = self.parse_github_url(github_url)
+        base_resolved = self.base_dir.resolve()
         target_dir = self.base_dir / info["slug"]
+        if target_dir.resolve().parent != base_resolved:
+            raise ValueError("Invalid repository target directory")
 
         if target_dir.exists():
             shutil.rmtree(target_dir)
 
+        git_env = self._git_env()
         if re.fullmatch(r"[0-9a-f]{40}", info["branch"], flags=re.IGNORECASE):
             target_dir.mkdir(parents=True)
             commands = (
@@ -167,7 +211,13 @@ class RepoFetcher:
                 ],
             )
             for command in commands:
-                result = subprocess.run(command, capture_output=True, text=True)
+                result = subprocess.run(
+                    command,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.git_timeout_seconds,
+                    env=git_env,
+                )
                 if result.returncode != 0:
                     raise RuntimeError(
                         result.stderr.strip() or "Failed to fetch pinned commit"
@@ -180,22 +230,41 @@ class RepoFetcher:
                 "1",
                 "--branch",
                 info["branch"],
+                "--",
                 info["repo_url"],
                 str(target_dir),
             ]
 
-            result = subprocess.run(clone_cmd, capture_output=True, text=True)
+            result = subprocess.run(
+                clone_cmd,
+                capture_output=True,
+                text=True,
+                timeout=self.git_timeout_seconds,
+                env=git_env,
+            )
             if result.returncode != 0 and info["branch"] != "main":
                 info["branch"] = "main"
                 clone_cmd[5] = "main"
-                result = subprocess.run(clone_cmd, capture_output=True, text=True)
+                result = subprocess.run(
+                    clone_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=self.git_timeout_seconds,
+                    env=git_env,
+                )
 
             if result.returncode != 0:
                 default_branch = self._resolve_default_branch(info["repo_url"])
                 if default_branch and default_branch != info["branch"]:
                     info["branch"] = default_branch
                     clone_cmd[5] = default_branch
-                    result = subprocess.run(clone_cmd, capture_output=True, text=True)
+                    result = subprocess.run(
+                        clone_cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=self.git_timeout_seconds,
+                        env=git_env,
+                    )
 
             if result.returncode != 0:
                 raise RuntimeError(result.stderr.strip() or "Failed to clone repository")
@@ -204,6 +273,8 @@ class RepoFetcher:
             ["git", "-C", str(target_dir), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
+            timeout=self.git_timeout_seconds,
+            env=git_env,
         )
         source_revision = (
             revision_result.stdout.strip()
@@ -224,9 +295,11 @@ class RepoFetcher:
 
     def _resolve_default_branch(self, github_url: str) -> str | None:
         result = subprocess.run(
-            ["git", "ls-remote", "--symref", github_url, "HEAD"],
+            ["git", "ls-remote", "--symref", "--", github_url, "HEAD"],
             capture_output=True,
             text=True,
+            timeout=15,
+            env=self._git_env(),
         )
         if result.returncode != 0:
             return None
@@ -257,12 +330,14 @@ class RepoFetcher:
             }
 
         explicit_branch = self._has_explicit_branch(github_url)
+        git_env = self._git_env()
         try:
             if explicit_branch:
                 result = subprocess.run(
                     [
                         "git",
                         "ls-remote",
+                        "--",
                         info["repo_url"],
                         f"refs/heads/{branch}",
                         f"refs/tags/{branch}",
@@ -270,6 +345,7 @@ class RepoFetcher:
                     capture_output=True,
                     text=True,
                     timeout=15,
+                    env=git_env,
                 )
                 if result.returncode == 0:
                     for line in result.stdout.splitlines():
@@ -282,10 +358,11 @@ class RepoFetcher:
                             }
             else:
                 result = subprocess.run(
-                    ["git", "ls-remote", "--symref", info["repo_url"], "HEAD"],
+                    ["git", "ls-remote", "--symref", "--", info["repo_url"], "HEAD"],
                     capture_output=True,
                     text=True,
                     timeout=15,
+                    env=git_env,
                 )
                 if result.returncode == 0:
                     resolved_branch = branch
@@ -326,15 +403,22 @@ class RepoFetcher:
             return None
         base_sha = base_commit.strip()
         target_sha = target_commit.strip()
+        if (
+            not re.fullmatch(r"[0-9a-fA-F]{7,40}", base_sha)
+            or not re.fullmatch(r"[0-9a-fA-F]{7,40}", target_sha)
+        ):
+            return None
         if base_sha.lower() == target_sha.lower():
             return {"added": [], "modified": [], "deleted": [], "renamed": []}
 
+        git_env = self._git_env()
         try:
             has_base = subprocess.run(
                 ["git", "-C", str(repo_path), "cat-file", "-e", f"{base_sha}^{{commit}}"],
                 capture_output=True,
                 text=True,
                 timeout=10,
+                env=git_env,
             )
             if has_base.returncode != 0:
                 fetch_res = subprocess.run(
@@ -342,6 +426,7 @@ class RepoFetcher:
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    env=git_env,
                 )
                 if fetch_res.returncode != 0:
                     return None
@@ -357,9 +442,11 @@ class RepoFetcher:
                     "-z",
                     base_sha,
                     target_sha,
+                    "--",
                 ],
                 capture_output=True,
                 timeout=30,
+                env=git_env,
             )
             if diff_res.returncode != 0:
                 return None
@@ -422,7 +509,7 @@ class RepoFetcher:
             shutil.rmtree(target)
 
     def iter_source_files(self, repo_path: str, profile: Optional[dict] = None):
-        root = Path(repo_path)
+        root = Path(repo_path).resolve()
         counts = {
             "files_scanned": 0,
             "files_included": 0,
@@ -431,17 +518,23 @@ class RepoFetcher:
             "skipped_ignored_filename": 0,
             "skipped_unsupported_type": 0,
             "skipped_oversized": 0,
+            "skipped_symlinks": 0,
         }
-        for dirpath, dirnames, filenames in os.walk(root):
-            pruned = [d for d in dirnames if d in IGNORED_DIRS]
+        total_bytes = 0
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            pruned = [d for d in dirnames if d in IGNORED_DIRS or (Path(dirpath) / d).is_symlink()]
             if pruned:
-                dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+                dirnames[:] = [d for d in dirnames if d not in set(pruned)]
                 counts["files_scanned"] += len(pruned)
                 counts["files_skipped"] += len(pruned)
                 counts["skipped_ignored_directory"] += len(pruned)
             for filename in filenames:
                 file_path = Path(dirpath) / filename
                 counts["files_scanned"] += 1
+                if file_path.is_symlink():
+                    counts["files_skipped"] += 1
+                    counts["skipped_symlinks"] += 1
+                    continue
                 if filename in IGNORED_FILENAMES:
                     counts["files_skipped"] += 1
                     counts["skipped_ignored_filename"] += 1
@@ -455,10 +548,26 @@ class RepoFetcher:
                     counts["files_skipped"] += 1
                     counts["skipped_unsupported_type"] += 1
                     continue
-                if file_path.stat().st_size > MAX_FILE_SIZE_BYTES:
+                try:
+                    resolved_file = file_path.resolve()
+                    resolved_file.relative_to(root)
+                    file_size = resolved_file.stat().st_size
+                except (OSError, ValueError):
+                    counts["files_skipped"] += 1
+                    counts["skipped_symlinks"] += 1
+                    continue
+                if file_size > MAX_FILE_SIZE_BYTES:
                     counts["files_skipped"] += 1
                     counts["skipped_oversized"] += 1
                     continue
+                if (
+                    counts["files_included"] >= self.max_repo_files
+                    or total_bytes + file_size > self.max_repo_total_bytes
+                ):
+                    counts["files_skipped"] += 1
+                    counts["skipped_oversized"] += 1
+                    continue
+                total_bytes += file_size
                 counts["files_included"] += 1
                 yield file_path
         if profile is not None:

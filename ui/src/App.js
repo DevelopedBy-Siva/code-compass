@@ -41,7 +41,7 @@ function App() {
   const [reindex, setReindex] = useState(false);
   const [repos, setRepos] = useState([]);
   const [selectedRepoId, setSelectedRepoId] = useState(null);
-  const [messages, setMessages] = useState([]);
+  const [messagesByRepo, setMessagesByRepo] = useState({});
   const [question, setQuestion] = useState("");
   const [indexing, setIndexing] = useState(false);
   const [loadingRepos, setLoadingRepos] = useState(true);
@@ -53,6 +53,21 @@ function App() {
   const selectedRepo = useMemo(
     () => repos.find((repo) => repo.id === selectedRepoId) || null,
     [repos, selectedRepoId],
+  );
+  const messages = useMemo(
+    () => (selectedRepoId ? messagesByRepo[selectedRepoId] || [] : []),
+    [messagesByRepo, selectedRepoId],
+  );
+  const setMessages = useCallback(
+    (updater) => {
+      if (!selectedRepoId) return;
+      setMessagesByRepo((current) => {
+        const prev = current[selectedRepoId] || [];
+        const next = typeof updater === "function" ? updater(prev) : updater;
+        return { ...current, [selectedRepoId]: next };
+      });
+    },
+    [selectedRepoId],
   );
 
   const refreshRepos = useCallback(async (preserveSelection = true) => {
@@ -87,32 +102,36 @@ function App() {
   }, [refreshRepos]);
 
   useEffect(() => {
+    if (stage === "landing" && !indexing && !selectedRepoId) {
+      return undefined;
+    }
+
     if (selectedRepo?.status === "indexed") {
       setIndexing(false);
       setFormError("");
       setStage("workspace");
-      return;
+      return undefined;
     }
 
     if (selectedRepo?.status === "failed") {
       setIndexing(false);
       setStage("landing");
       setFormError(formatRepoError(selectedRepo.error_message));
-      return;
+      return undefined;
     }
 
     if (!selectedRepo || !["queued", "indexing"].includes(selectedRepo.status)) {
       setIndexing(false);
-      return;
+      return undefined;
     }
 
     setIndexing(true);
     const timer = setInterval(() => {
       refreshRepos(true);
-    }, 3000);
+    }, 1000);
 
     return () => clearInterval(timer);
-  }, [refreshRepos, selectedRepo]);
+  }, [indexing, refreshRepos, selectedRepo, selectedRepoId, stage]);
 
   const startIndexing = async () => {
     const value = repoUrl.trim();
@@ -123,7 +142,6 @@ function App() {
 
     setIndexing(true);
     setFormError("");
-    setMessages([]);
 
     try {
       const { data } = await axios.post(
@@ -133,14 +151,23 @@ function App() {
       );
 
       const nextRepo = data.repo;
+      setRepos((current) => {
+        const filtered = current.filter((item) => item.id !== nextRepo.id);
+        return [nextRepo, ...filtered];
+      });
       setSelectedRepoId(nextRepo.id);
-      setMessages([
-        {
-          id: `system-${Date.now()}`,
-          role: "system",
-          content: "Hey, what question do you have for me today?",
-        },
-      ]);
+      setMessagesByRepo((current) => ({
+        ...current,
+        [nextRepo.id]: current[nextRepo.id]?.length
+          ? current[nextRepo.id]
+          : [
+              {
+                id: `system-${Date.now()}`,
+                role: "system",
+                content: "Hey, what question do you have for me today?",
+              },
+            ],
+      }));
       await refreshRepos(true);
     } catch (error) {
       setIndexing(false);
@@ -208,10 +235,27 @@ function App() {
 
       setMessages((current) => [...current, assistantMessage]);
     } catch (error) {
+      setMessages((current) => current.filter((item) => item.id !== userMessage.id));
+      setQuestion(value);
       setFormError(error?.response?.data?.detail || "Query failed.");
     } finally {
       setAsking(false);
     }
+  };
+
+  const openAddRepository = () => {
+    setRepoUrl("");
+    setReindex(false);
+    setFormError("");
+    setSelectedRepoId(null);
+    setStage("landing");
+  };
+
+  const switchRepository = (nextRepoId) => {
+    setFormError("");
+    setQuestion("");
+    setSelectedRepoId(Number(nextRepoId));
+    setStage("workspace");
   };
 
   const endSession = () => {
@@ -219,7 +263,7 @@ function App() {
 
     setRepos([]);
     setSelectedRepoId(null);
-    setMessages([]);
+    setMessagesByRepo({});
     setQuestion("");
     setRepoUrl("");
     setReindex(false);
@@ -243,10 +287,12 @@ function App() {
         loadingRepos={loadingRepos}
         repoUrl={repoUrl}
         reindex={reindex}
+        repos={repos}
         selectedRepo={selectedRepo}
         setReindex={setReindex}
         setRepoUrl={setRepoUrl}
         startIndexing={startIndexing}
+        switchRepository={switchRepository}
       />
     );
   }
@@ -257,10 +303,13 @@ function App() {
       endSession={endSession}
       formError={formError}
       messages={messages}
+      openAddRepository={openAddRepository}
       question={question}
+      repos={repos}
       selectedRepo={selectedRepo}
       sendQuestion={sendQuestion}
       setQuestion={setQuestion}
+      switchRepository={switchRepository}
     />
   );
 }
@@ -271,10 +320,12 @@ function LandingScreen({
   loadingRepos,
   repoUrl,
   reindex,
+  repos,
   selectedRepo,
   setReindex,
   setRepoUrl,
   startIndexing,
+  switchRepository,
 }) {
   return (
     <div
@@ -302,6 +353,12 @@ function LandingScreen({
                 placeholder="Paste GitHub URL"
                 value={repoUrl}
                 onChange={(event) => setRepoUrl(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !indexing) {
+                    event.preventDefault();
+                    startIndexing();
+                  }
+                }}
               />
               <button
                 className="flex h-16 min-w-[88px] items-center justify-center rounded-[24px] bg-white px-4 text-sm font-semibold text-black transition hover:bg-zinc-200 disabled:cursor-wait disabled:bg-zinc-500"
@@ -342,6 +399,23 @@ function LandingScreen({
             </div>
 
             {formError && <p className="mt-4 text-sm text-rose-400">{formError}</p>}
+            {!indexing && repos?.some((item) => item.status === "indexed") ? (
+              <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                <span>Indexed in session:</span>
+                {repos
+                  .filter((item) => item.status === "indexed")
+                  .map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => switchRepository(item.id)}
+                      className="rounded-full border border-white/15 bg-white/[0.05] px-3 py-1 text-zinc-200 transition hover:border-white/30 hover:bg-white/10"
+                    >
+                      {item.owner}/{item.name}
+                    </button>
+                  ))}
+              </div>
+            ) : null}
             {(selectedRepo?.progress?.message || (selectedRepo?.name && indexing)) && (
               <div className="mt-5 flex flex-wrap items-center gap-3 text-sm text-zinc-500">
                 {selectedRepo?.progress?.message && (
@@ -368,12 +442,19 @@ function WorkspaceScreen({
   endSession,
   formError,
   messages,
+  openAddRepository,
   question,
+  repos,
   selectedRepo,
   sendQuestion,
   setQuestion,
+  switchRepository,
 }) {
   const messagesContainerRef = useRef(null);
+  const indexedRepos = useMemo(
+    () => (repos || []).filter((item) => item.status === "indexed"),
+    [repos],
+  );
 
   useEffect(() => {
     const container = messagesContainerRef.current;
@@ -392,13 +473,35 @@ function WorkspaceScreen({
     >
       <div className="grid h-screen grid-cols-1 overflow-hidden bg-transparent">
         <section className="flex min-h-0 h-screen flex-col overflow-hidden bg-black/45 backdrop-blur-[3px]">
-          <div className="flex items-center justify-between border-b border-white/10 px-5 py-4 md:px-8">
-            <div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 px-5 py-4 md:px-8">
+            <div className="flex items-center gap-3">
               <h2 className="font-display text-2xl tracking-[-0.05em] text-white md:text-3xl">
                 {selectedRepo ? `${selectedRepo.owner}/${selectedRepo.name}` : "Repository"}
               </h2>
+              {indexedRepos.length > 1 ? (
+                <select
+                  aria-label="Switch repository"
+                  value={selectedRepo?.id || ""}
+                  onChange={(event) => switchRepository(event.target.value)}
+                  className="rounded-full border border-white/15 bg-white/[0.06] px-3 py-1 text-xs text-zinc-200 outline-none focus:border-white/35"
+                >
+                  {indexedRepos.map((item) => (
+                    <option key={item.id} value={item.id} className="bg-zinc-900 text-white">
+                      {item.owner}/{item.name}@{item.branch}
+                    </option>
+                  ))}
+                </select>
+              ) : null}
             </div>
-            <div className="flex items-center gap-4">
+            <div className="flex items-center gap-2">
+              <button
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-2 text-sm font-medium text-zinc-200 transition hover:bg-white/15"
+                onClick={openAddRepository}
+                type="button"
+                aria-label="Add repository"
+              >
+                Add repo
+              </button>
               <button
                 className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-medium text-black transition hover:bg-zinc-200"
                 onClick={endSession}
@@ -432,7 +535,7 @@ function WorkspaceScreen({
                     ].join(" ")}
                   >
                     {message.answerData ? (
-                      <AnswerBlock answer={message.answerData} />
+                      <AnswerBlock answer={message.answerData} repo={selectedRepo} />
                     ) : (
                       <p className="text-sm leading-7">{message.content}</p>
                     )}
@@ -451,6 +554,12 @@ function WorkspaceScreen({
                     placeholder="Ask a question"
                     value={question}
                     onChange={(event) => setQuestion(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && !event.shiftKey && !asking) {
+                        event.preventDefault();
+                        sendQuestion();
+                      }
+                    }}
                   />
                   <button
                     className="absolute bottom-4 right-4 flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white backdrop-blur-xl transition hover:bg-white/10 disabled:cursor-wait disabled:text-zinc-500"
@@ -471,7 +580,29 @@ function WorkspaceScreen({
   );
 }
 
-function AnswerBlock({ answer }) {
+function buildGitHubSourceUrl(repo, filePath, lineStart, lineEnd) {
+  const owner = repo?.owner;
+  const name = repo?.name;
+  const ref = repo?.source_revision || repo?.branch;
+  if (!owner || !name || !ref || !filePath) return null;
+  const normalizedPath = String(filePath).replace(/^\/+/, "");
+  if (!normalizedPath || normalizedPath.includes("..")) return null;
+  const encodedPath = normalizedPath
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  const baseUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/blob/${encodeURIComponent(ref)}/${encodedPath}`;
+  if (lineStart && lineEnd) {
+    return `${baseUrl}#L${lineStart}-L${lineEnd}`;
+  }
+  if (lineStart) {
+    return `${baseUrl}#L${lineStart}`;
+  }
+  return baseUrl;
+}
+
+function AnswerBlock({ answer, repo }) {
+  const activeRepo = answer.repo || repo;
   const snippets = answer.implementation_snippets || [];
   const relatedFiles = answer.related_files || [];
   const isArchitecture = answer.answer_mode === "architecture";
@@ -491,6 +622,7 @@ function AnswerBlock({ answer }) {
             {snippets.map((snippet, index) => (
               <ImplementationSnippet
                 key={`${snippet.file_path}-${snippet.line_start}-${index}`}
+                repo={activeRepo}
                 snippet={snippet}
               />
             ))}
@@ -507,30 +639,44 @@ function AnswerBlock({ answer }) {
       {relatedFiles.length > 0 ? (
         <AnswerSection eyebrow="Files involved">
           <div className="overflow-hidden rounded-2xl border border-white/10 bg-black/20">
-            {relatedFiles.map((file, index) => (
-              <div
-                key={`${file.file_path}-${index}`}
-                className="flex gap-3 border-b border-white/10 px-4 py-3 last:border-b-0"
-              >
-                <Files
-                  className="mt-1 h-4 w-4 shrink-0 text-zinc-500"
-                  strokeWidth={1.8}
-                />
-                <div className="min-w-0">
-                  <div className="flex items-start gap-2">
-                    {file.source ? (
-                      <span className="shrink-0 font-mono text-[11px] font-semibold text-sky-300">
-                        [{file.source}]
-                      </span>
-                    ) : null}
-                    <p className="break-all font-mono text-xs font-medium leading-6 text-zinc-100">
-                      {file.file_path}
-                    </p>
+            {relatedFiles.map((file, index) => {
+              const sourceUrl = buildGitHubSourceUrl(activeRepo, file.file_path);
+              return (
+                <div
+                  key={`${file.file_path}-${index}`}
+                  className="flex gap-3 border-b border-white/10 px-4 py-3 last:border-b-0"
+                >
+                  <Files
+                    className="mt-1 h-4 w-4 shrink-0 text-zinc-500"
+                    strokeWidth={1.8}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-start gap-2">
+                      {file.source ? (
+                        <span className="shrink-0 font-mono text-[11px] font-semibold text-sky-300">
+                          [{file.source}]
+                        </span>
+                      ) : null}
+                      {sourceUrl ? (
+                        <a
+                          href={sourceUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="break-all font-mono text-xs font-medium leading-6 text-zinc-100 underline decoration-white/25 underline-offset-4 hover:decoration-white"
+                        >
+                          {file.file_path}
+                        </a>
+                      ) : (
+                        <p className="break-all font-mono text-xs font-medium leading-6 text-zinc-100">
+                          {file.file_path}
+                        </p>
+                      )}
+                    </div>
+                    <p className="text-xs leading-5 text-zinc-400">{file.description}</p>
                   </div>
-                  <p className="text-xs leading-5 text-zinc-400">{file.description}</p>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </AnswerSection>
       ) : null}
@@ -561,13 +707,14 @@ function AnswerSection({ eyebrow, children }) {
   );
 }
 
-function ImplementationSnippet({ snippet }) {
+function ImplementationSnippet({ snippet, repo }) {
   const [expanded, setExpanded] = useState(false);
   const code = expanded ? snippet.expanded_code : snippet.code;
   const lineStart = expanded ? snippet.expanded_line_start : snippet.line_start;
   const lineEnd = expanded ? snippet.expanded_line_end : snippet.line_end;
   const annotations = snippet.annotations || [];
   const annotatedLines = new Set(annotations.map((annotation) => annotation.line));
+  const sourceUrl = buildGitHubSourceUrl(repo, snippet.file_path, lineStart, lineEnd);
 
   return (
     <div className="overflow-hidden rounded-2xl border border-white/10 bg-[#09090b]">
@@ -580,9 +727,20 @@ function ImplementationSnippet({ snippet }) {
             </span>
           ) : null}
           <div className="min-w-0">
-            <p className="truncate font-mono text-xs font-medium text-zinc-100">
-              {snippet.file_path}
-            </p>
+            {sourceUrl ? (
+              <a
+                href={sourceUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="block truncate font-mono text-xs font-medium text-zinc-100 underline decoration-white/25 underline-offset-4 hover:decoration-white"
+              >
+                {snippet.file_path}
+              </a>
+            ) : (
+              <p className="truncate font-mono text-xs font-medium text-zinc-100">
+                {snippet.file_path}
+              </p>
+            )}
             <p className="mt-0.5 truncate text-[11px] text-zinc-500">
               {snippet.symbol_name || "Relevant code"} · lines {lineStart}–{lineEnd}
             </p>
@@ -865,18 +1023,20 @@ function renderInlineMarkdown(text) {
       );
     } else {
       const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-      if (linkMatch) {
+      if (linkMatch && /^https?:\/\//i.test(linkMatch[2].trim())) {
         nodes.push(
           <a
             key={`link-${match.index}`}
             className="text-zinc-100 underline decoration-white/30 underline-offset-4 hover:decoration-white"
-            href={linkMatch[2]}
+            href={linkMatch[2].trim()}
             target="_blank"
             rel="noreferrer"
           >
             {linkMatch[1]}
           </a>,
         );
+      } else if (linkMatch) {
+        nodes.push(linkMatch[1]);
       } else {
         nodes.push(token);
       }

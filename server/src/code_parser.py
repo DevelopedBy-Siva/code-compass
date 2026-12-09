@@ -139,10 +139,16 @@ class CodeParser:
         profile: Optional[dict] = None,
     ) -> List[Dict]:
         read_started_at = time.perf_counter()
+        target_path = Path(file_path)
+        if target_path.is_symlink():
+            self._update_profile(profile, 0.0, 0.0, 0.0, 0)
+            return []
+        resolved_root = Path(repo_root).resolve()
+        resolved_file = target_path.resolve()
+        relative_path = str(resolved_file.relative_to(resolved_root))
         language = self.detect_language(file_path)
-        source = Path(file_path).read_text(encoding="utf-8", errors="ignore")
+        source = resolved_file.read_text(encoding="utf-8", errors="ignore")
         source_bytes = source.encode("utf-8")
-        relative_path = str(Path(file_path).resolve().relative_to(Path(repo_root).resolve()))
         read_seconds = time.perf_counter() - read_started_at
 
         if not source.strip():
