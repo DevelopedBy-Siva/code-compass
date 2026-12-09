@@ -12,6 +12,7 @@ On an NVIDIA A100-SXM4-80GB GPU:
 | Baseline (`last_token_logits`, batch 4) | 0.6083 / 0.8250 / 0.8917 | 0.7024 | 1.761 / 3.427 / 4.396 s | 2.78 / 10.84 GB |
 | Optimized retrieval + `last_token_logits`, batch 4 | 0.6083 / 0.8250 / 0.8917 | 0.7024 | 0.892 / 2.460 / 2.957 s | 2.78 / 10.80 GB |
 | Optimized retrieval + length-sorted `last_token_logits`, batch 8 (16k token budget) | 0.6083 / 0.8250 / 0.8917 | 0.7022 | 0.680 / 1.281 / 1.554 s | 3.17 / 7.94 GB |
+| Final V2 re-check (candidate config, post-V2 integration) | 0.6083 / 0.8250 / 0.8917 | 0.7022 | 0.690 / 1.312 / 1.554 s | 6.02 / 7.94 GB (5.604 / 7.393 GiB) |
 
 Compared to the `full_logits` batch-4 baseline on the same A100 and Qdrant corpus:
 
@@ -37,6 +38,20 @@ Running `inference_app:app` and `server_app:app` as separate native Python proce
 - `embed_batch` (8 chunks): 25.7–26.8 batches/s (~214 chunks/s); P50 `38.2 ms` (1 client) to `295.3 ms` (8 clients).
 - `score_relevance_batch` (16 docs): 15.3–16.8 batches/s (~268 candidates/s); P50 `60.4 ms` (1 client) to `472.0 ms` (8 clients).
 - Mixed continuous `embed_batch` indexing + concurrent interactive queries: 0 interactive errors, interactive P50 `179.3 ms`, P95 `205.5 ms` (interactive requests preempt queued `embed_batch` work).
+
+## Final A100 split-process integration validation (V2, no Redis server on Sol)
+
+Ran `inference_app:app` and `server_app:app` as separate localhost processes (`INFERENCE_MODE=http` with `INFERENCE_SHARED_SECRET`, candidate batch settings, isolated Qdrant Cloud test collection, mocked Bedrock generation; no approved native Redis binary/module is installed on ASU Sol so live Redis caching/invalidation remains blocked there and was validated separately on Docker Redis):
+
+- **Controlled repository (6 files / 12 chunks)**: async indexing ack `195.08 ms`; unchanged reopen `131.49 ms` (`cache_hit=true`, `indexing_mode=reused`); incremental update (1 modified, 1 added, 1 deleted) completed in `1,140.49 ms` (ack `128.78 ms`, `8` chunks reused, `4` embedded, `files_deleted=1`, obsolete chunks removed); failed update preserved prior valid index (`preserved_prior_index=true`).
+- **Real GitHub repository (`pallets/click@08b803cf`, 151 files / 1,846 chunks)**: async ack `621.17 ms`, full indexing `26.329 s` (`70.11 chunks/s`), unchanged reopen `895.54 ms`, single uncached query (mocked generation) `1,074.11 ms`.
+- **HTTP concurrency (mocked generation)**: 4 clients x 4 queries on `pallets/click` achieved `1.98 req/s`, P50 `1,966.2 ms`, P95 `2,984.7 ms`, `0%` errors; concurrent `pallets/click` reindex (`24.898 s`) + 8 queries achieved `0%` errors with query P50 `271.0 ms` and P95 `509.0 ms`.
+- **FastAPI retrieval-only concurrency (`run_performance_benchmark.py`, 40 queries, 18,905 chunks, uncached)**:
+  - 1 client (40 reqs): `1.206 req/s`, P50 `836.0 ms`, P95 `1,410.9 ms`, P99 `1,884.2 ms`, `0%` errors.
+  - 2 clients (80 reqs): `1.391 req/s`, P50 `1,456.5 ms`, P95 `2,697.0 ms`, P99 `3,007.5 ms`, `0%` errors.
+  - 4 clients (160 reqs): `1.637 req/s`, P50 `2,484.6 ms`, P95 `4,270.4 ms`, P99 `5,538.9 ms`, `0%` errors.
+- **Process memory & GPU usage**: `server_app` peak RSS `299,268 kB` (`292.3 MiB`); `inference_app` peak RSS `3,648,196 kB` (`3,562.7 MiB`); `nvidia-smi` GPU usage `2,714 MiB` idle, `5,796 MiB` after mixed integration, `6,799 MiB` during FastAPI concurrency.
+- **Unreachable-Redis fail-open check**: with `REDIS_URL=redis://127.0.0.1:19999/0`, repo reopen and `/api/query` returned HTTP `200` while `/api/metrics/cache` recorded connection errors.
 
 ## Local V2 measurements (Apple Silicon M1 Pro 16 GB, Docker Redis)
 

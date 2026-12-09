@@ -136,6 +136,9 @@ def _environment_summary() -> dict:
 
 def _safe_configuration(rag_system) -> dict:
     settings = rag_system.settings
+    embedder = rag_system.embedder
+    embed_model = getattr(embedder, "model", None)
+    reranker = getattr(rag_system.hybrid_search, "reranker", None)
     return {
         "qdrant_collection": rag_system.vector_store.collection_name,
         "qdrant_configured": bool(settings.qdrant_url),
@@ -143,18 +146,23 @@ def _safe_configuration(rag_system) -> dict:
         "qdrant_upsert_batch_size": rag_system.vector_store.upsert_batch_size,
         "qdrant_timeout_seconds": rag_system.vector_store.timeout_seconds,
         "redis_configured": bool(settings.redis_url),
-        "embedding_model": rag_system.embedder.model_name,
+        "inference_mode": settings.inference_mode,
+        "embedding_model": getattr(embedder, "model_name", settings.embedding_model_id),
         "embedding_model_revision": getattr(
-            rag_system.embedder.model.config,
+            getattr(embed_model, "config", None),
             "_commit_hash",
             None,
         ),
-        "embedding_device": rag_system.embedder.device,
-        "embedding_batch_size": rag_system.embedder.batch_size,
-        "embedding_dimension": rag_system.embedder.get_embedding_dim(),
+        "embedding_device": getattr(embedder, "device", "remote"),
+        "embedding_batch_size": getattr(
+            embedder,
+            "batch_size",
+            getattr(embedder, "embedding_batch_size", settings.embedding_batch_size),
+        ),
+        "embedding_dimension": embedder.get_embedding_dim(),
         "reranker_model": rag_system.hybrid_search.reranker_model_name,
         "reranker_model_revision": getattr(
-            rag_system.hybrid_search.reranker.config,
+            getattr(reranker, "config", None),
             "_commit_hash",
             None,
         ),
@@ -649,6 +657,7 @@ def run():
                     repo_states[case["repo"]]["repo_id"],
                     repo_states[case["repo"]]["repository_key"],
                     case,
+                    session_key=EVAL_SESSION_KEY,
                 )
                 for case in cases
             ]

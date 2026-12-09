@@ -165,7 +165,7 @@ SERVICE=inference ./scripts/deploy.sh
 
 Set `ECR_INFERENCE_REPOSITORY`, `SAGEMAKER_INFERENCE_ENDPOINT_NAME`, `SAGEMAKER_EXECUTION_ROLE_ARN`, and `SAGEMAKER_INSTANCE_TYPE` as needed. The inference deploy path enforces exactly one GPU instance and defaults to `REQUIRE_CUDA=1`; do not promote it until the target GPU has passed memory, latency, quality, concurrency, and smoke validation. `SERVICE=cpu` can build and push the orchestration image, but ECS service and API Gateway infrastructure deployment is not yet automated.
 
-The split image and API contract have local tests, but deployment automation and the ECS/API Gateway infrastructure are not yet provisioned. No cloud resources have been changed, and production traffic should remain on the existing endpoint until IAM, network ingress, target-GPU memory/latency, smoke tests, and rollback are validated.
+The split image and API contract have local tests and A100 split-process HTTP CUDA validation (with `INFERENCE_SHARED_SECRET`, candidate batch settings, incremental indexing, and fail-open behavior), but container parity, deployment automation, and ECS/API Gateway/ElastiCache infrastructure are not yet provisioned. Before promoting candidate inference settings (`RERANKER_LOGITS_MODE=last_token_logits`, `RAG_RERANK_BATCH_SIZE=8`, `QWEN_EMBEDDING_BATCH_SIZE=16`) to production, validate on the target `ml.g5.xlarge` (A10G 24 GB) GPU: peak VRAM with >=20% headroom, latency P50/P95/P99, retrieval quality, concurrent bursts (`GPU_MAX_CONCURRENT_REQUESTS=1`), live ElastiCache Redis caching/invalidation, and Bedrock end-to-end smoke checks. Keep production traffic on the existing rollback defaults until target-GPU validation passes.
 
 ## Required AWS resources
 

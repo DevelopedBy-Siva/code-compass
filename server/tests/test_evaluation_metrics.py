@@ -119,6 +119,21 @@ class EvaluationMetricTests(unittest.TestCase):
         self.assertEqual(summary["candidate_recall_rate"], 1.0)
         self.assertEqual(summary["stages"]["semantic"]["mrr_at_8"], 0.5)
 
+    def test_comparison_supports_evaluate_case_nested_metrics_records(self):
+        records = [
+            {
+                "id": "q1",
+                "repo": "fastapi",
+                "metrics": {
+                    "vector_only": score_ranking(["target.py"], ["other.py", "target.py"]),
+                    "hybrid_rerank": score_ranking(["target.py"], ["target.py"]),
+                },
+            }
+        ]
+        summary = summarize_comparison(records)
+        self.assertEqual(summary["vector_only"]["hit_at_1"], 0.0)
+        self.assertEqual(summary["hybrid_rerank"]["hit_at_1"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

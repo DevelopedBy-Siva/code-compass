@@ -59,7 +59,10 @@ def summarize_rankings(records: list[dict], method: str) -> dict:
     return {
         "query_count": len(records),
         **{
-            metric: round(mean(record[method][metric] for record in records), 4)
+            metric: round(
+                mean((record.get("metrics") or record)[method][metric] for record in records),
+                4,
+            )
             for metric in (
                 "hit_at_1",
                 "hit_at_5",

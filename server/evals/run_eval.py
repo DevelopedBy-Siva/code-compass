@@ -128,11 +128,18 @@ def restore_or_index_repository(
     return index_repository(rag_system, repository)
 
 
-def evaluate_case(rag_system, repo_id: int, repository_key: str, case: dict) -> dict:
+def evaluate_case(
+    rag_system,
+    repo_id: int,
+    repository_key: str,
+    case: dict,
+    *,
+    session_key: str = EVAL_SESSION_KEY,
+) -> dict:
     expected_sources = case["expected_sources"]
     hybrid_result = rag_system.answer_question(
         repo_id=repo_id,
-        session_key=EVAL_SESSION_KEY,
+        session_key=session_key,
         question=case["question"],
         top_k=TOP_K,
         history=case.get("turns", []),
