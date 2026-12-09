@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   Code Compass V2 Temporary Portfolio Deployment:
-  ALB (HTTPS/ACM) -> ECS Fargate (FastAPI CPU + Redis Sidecar) -> SageMaker ml.g5.xlarge + Qdrant Cloud + Bedrock.
-  Excludes API Gateway, VPC Link, Cloud Map, ElastiCache, Redis Cloud, and NAT Gateways.
+  CloudFront (HTTPS *.cloudfront.net + VPC Origin) -> Internal HTTP ALB (:80) -> ECS Fargate (FastAPI CPU + Redis Sidecar) -> SageMaker ml.g5.xlarge + Qdrant Cloud + Bedrock.
+  Excludes custom domains, ACM, Route 53, API Gateway, VPC Link, Cloud Map, ElastiCache, Redis Cloud, and NAT Gateways.
 
 Parameters:
   EnvironmentName:
@@ -12,32 +12,28 @@ Parameters:
 
   VpcId:
     Type: AWS::EC2::VPC::Id
-    Description: Default VPC ID (or existing VPC with an attached Internet Gateway).
+    Description: Existing default VPC ID in us-east-2 with an attached Internet Gateway.
 
   PublicSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
-    Description: At least two public subnets in different Availability Zones for ALB and ECS.
+    Description: Existing public subnets in us-east-2 for ECS Fargate outbound internet access without a NAT Gateway.
 
-  AlbAllowedCidr:
+  PrivateSubnet1Cidr:
     Type: String
-    Default: 0.0.0.0/0
-    Description: >
-      CIDR allowed to reach ALB port 443. Vercel Hobby uses dynamic egress IPs so 0.0.0.0/0
-      with X-Proxy-Secret enforcement on ECS is used; restrict if testing directly from a fixed IP.
+    Default: 172.31.48.0/24
+    Description: Non-overlapping private subnet CIDR in AZ 1 for the internal ALB and CloudFront VPC origin.
 
-  BackendDomainName:
+  PrivateSubnet2Cidr:
     Type: String
-    Description: Custom HTTPS domain for the backend ALB (e.g., api.codecompass.example.com).
+    Default: 172.31.49.0/24
+    Description: Non-overlapping private subnet CIDR in AZ 2 for the internal ALB and CloudFront VPC origin.
 
-  ExistingCertificateArn:
-    Type: String
-    Default: ""
-    Description: Optional existing ACM certificate ARN in this region. Leave empty to create one.
-
-  Route53HostedZoneId:
-    Type: String
-    Default: ""
-    Description: Optional Route 53 Hosted Zone ID to create an ALIAS record for BackendDomainName.
+  CloudFrontOriginReadTimeout:
+    Type: Number
+    Default: 120
+    MinValue: 1
+    MaxValue: 120
+    Description: CloudFront VPC origin response timeout in seconds (verified account quota L-AECE9FA7 = 120s).
 
   CpuEcrRepositoryName:
     Type: String
@@ -149,8 +145,6 @@ Parameters:
     AllowedValues: [7, 14, 30, 60, 90]
 
 Conditions:
-  ShouldCreateCertificate: !Equals [!Ref ExistingCertificateArn, ""]
-  HasHostedZone: !Not [!Equals [!Ref Route53HostedZoneId, ""]]
   ShouldCreateEcr: !Equals [!Ref CreateEcrRepositories, "true"]
   ShouldCreateQdrantSecret: !Equals [!Ref ExistingQdrantSecretArn, ""]
   ShouldCreateGitHubOidc: !Equals [!Ref ExistingGitHubOidcProviderArn, ""]
@@ -160,19 +154,70 @@ Conditions:
 
 Resources:
   # ---------------------------------------------------------------------------
-  # Security Groups (ALB internet-facing 443 -> ECS 8000 only; Redis local only)
+  # Private Subnets & Route Table for Internal ALB + CloudFront VPC Origin
+  # (ECS stays in existing public subnets so no NAT Gateway is needed)
+  # ---------------------------------------------------------------------------
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: !Sub code-compass-${EnvironmentName}-private-rt
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      CidrBlock: !Ref PrivateSubnet1Cidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub code-compass-${EnvironmentName}-private-az1
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VpcId
+      CidrBlock: !Ref PrivateSubnet2Cidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub code-compass-${EnvironmentName}-private-az2
+
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet1
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet2
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ---------------------------------------------------------------------------
+  # Security Groups (CloudFront VPC Origin -> Internal ALB :80 -> ECS :8000)
   # ---------------------------------------------------------------------------
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Code Compass ALB HTTPS ingress
+      GroupDescription: Code Compass Internal ALB HTTP ingress from private VPC origin subnets
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          CidrIp: !Ref AlbAllowedCidr
-          Description: HTTPS from Vercel proxy and authorized clients
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref PrivateSubnet1Cidr
+          Description: HTTP from CloudFront VPC Origin ENI in private subnet AZ 1
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: !Ref PrivateSubnet2Cidr
+          Description: HTTP from CloudFront VPC Origin ENI in private subnet AZ 2
       Tags:
         - Key: Name
           Value: !Sub code-compass-${EnvironmentName}-alb-sg
@@ -180,14 +225,14 @@ Resources:
   EcsSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Code Compass ECS Fargate ingress restricted to ALB port 8000 only
+      GroupDescription: Code Compass ECS Fargate ingress restricted to internal ALB port 8000 only
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 8000
           ToPort: 8000
           SourceSecurityGroupId: !Ref AlbSecurityGroup
-          Description: FastAPI backend traffic from ALB only (Redis 6379 is localhost-only)
+          Description: FastAPI backend traffic from internal ALB only (Redis 6379 is localhost-only)
       SecurityGroupEgress:
         - IpProtocol: tcp
           FromPort: 443
@@ -211,7 +256,7 @@ Resources:
       FromPort: 8000
       ToPort: 8000
       DestinationSecurityGroupId: !Ref EcsSecurityGroup
-      Description: Forward HTTPS-terminated requests to ECS backend port 8000
+      Description: Forward HTTP requests from internal ALB to ECS backend port 8000
 
   # ---------------------------------------------------------------------------
   # Container Repositories (ECR with scan-on-push & lifecycle cleanup)
@@ -300,20 +345,8 @@ Resources:
         ExcludePunctuation: true
 
   # ---------------------------------------------------------------------------
-  # ACM Certificate & ALB (HTTPS 443 -> IP Target Group :8000 /api/health)
+  # Internal HTTP ALB (:80 -> TargetGroup :8000) & CloudFront VPC Origin (HTTPS)
   # ---------------------------------------------------------------------------
-  BackendCertificate:
-    Type: AWS::CertificateManager::Certificate
-    Condition: ShouldCreateCertificate
-    Properties:
-      DomainName: !Ref BackendDomainName
-      ValidationMethod: DNS
-      DomainValidationOptions: !If
-        - HasHostedZone
-        - - DomainName: !Ref BackendDomainName
-            HostedZoneId: !Ref Route53HostedZoneId
-        - !Ref AWS::NoValue
-
   BackendTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
     Properties:
@@ -338,12 +371,17 @@ Resources:
 
   BackendAlb:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn:
+      - PrivateSubnet1RouteTableAssociation
+      - PrivateSubnet2RouteTableAssociation
     Properties:
       Name: !Sub code-compass-${EnvironmentName}-alb
       Type: application
-      Scheme: internet-facing
+      Scheme: internal
       IpAddressType: ipv4
-      Subnets: !Ref PublicSubnetIds
+      Subnets:
+        - !Ref PrivateSubnet1
+        - !Ref PrivateSubnet2
       SecurityGroups:
         - !Ref AlbSecurityGroup
       LoadBalancerAttributes:
@@ -352,32 +390,66 @@ Resources:
         - Key: routing.http.drop_invalid_header_fields.enabled
           Value: "true"
 
-  AlbHttpsListener:
+  AlbHttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
       LoadBalancerArn: !Ref BackendAlb
-      Port: 443
-      Protocol: HTTPS
-      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
-      Certificates:
-        - CertificateArn: !If
-            - ShouldCreateCertificate
-            - !Ref BackendCertificate
-            - !Ref ExistingCertificateArn
+      Port: 80
+      Protocol: HTTP
       DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref BackendTargetGroup
 
-  BackendDnsRecord:
-    Type: AWS::Route53::RecordSet
-    Condition: HasHostedZone
+  BackendVpcOrigin:
+    Type: AWS::CloudFront::VpcOrigin
+    DependsOn: AlbHttpListener
     Properties:
-      HostedZoneId: !Ref Route53HostedZoneId
-      Name: !Ref BackendDomainName
-      Type: A
-      AliasTarget:
-        HostedZoneId: !GetAtt BackendAlb.CanonicalHostedZoneID
-        DNSName: !GetAtt BackendAlb.DNSName
+      VpcOriginEndpointConfig:
+        Name: !Sub code-compass-${EnvironmentName}-vpc-origin
+        Arn: !Ref BackendAlb
+        HTTPPort: 80
+        OriginProtocolPolicy: http-only
+        OriginSSLProtocols:
+          - TLSv1.2
+
+  BackendCloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub Code Compass ${EnvironmentName} HTTPS entrypoint (VPC Origin -> internal ALB)
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: code-compass-alb-origin
+            DomainName: !GetAtt BackendAlb.DNSName
+            ConnectionAttempts: 1
+            ConnectionTimeout: 10
+            VpcOriginConfig:
+              VpcOriginId: !GetAtt BackendVpcOrigin.Id
+              OriginReadTimeout: !Ref CloudFrontOriginReadTimeout
+              OriginKeepaliveTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: code-compass-alb-origin
+          ViewerProtocolPolicy: https-only
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+            - PUT
+            - PATCH
+            - POST
+            - DELETE
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          # AWS managed CachingDisabled policy
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          # AWS managed AllViewerExceptHostHeader policy (forwards X-Proxy-Secret, X-Session-Id, query params)
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
 
   # ---------------------------------------------------------------------------
   # CloudWatch Log Groups
@@ -525,7 +597,7 @@ Resources:
               StringLike:
                 token.actions.githubusercontent.com:sub:
                   - !Sub repo:${GitHubRepository}:environment:production
-                  - !Sub repo:${GitHubRepository}:ref:refs/heads/main
+                  - !Sub repo:${GitHubRepository}:ref:refs/heads/v4
       Policies:
         - PolicyName: CicdDeployPolicy
           PolicyDocument:
@@ -733,7 +805,7 @@ Resources:
   EcsService:
     Type: AWS::ECS::Service
     Condition: ShouldDeployEcs
-    DependsOn: AlbHttpsListener
+    DependsOn: AlbHttpListener
     Properties:
       ServiceName: !Ref EcsServiceName
       Cluster: !Ref EcsCluster
@@ -845,12 +917,16 @@ Resources:
               Address: !Ref AlertEmail
 
 Outputs:
-  AlbDnsName:
+  BackendApiUrl:
+    Value: !Sub https://${BackendCloudFrontDistribution.DomainName}
+  CloudFrontDistributionId:
+    Value: !Ref BackendCloudFrontDistribution
+  CloudFrontVpcOriginId:
+    Value: !GetAtt BackendVpcOrigin.Id
+  InternalAlbDnsName:
     Value: !GetAtt BackendAlb.DNSName
-  BackendHttpsUrl:
-    Value: !Sub https://${BackendDomainName}
-  CertificateArn:
-    Value: !If [ShouldCreateCertificate, !Ref BackendCertificate, !Ref ExistingCertificateArn]
+  PrivateSubnetIds:
+    Value: !Sub "${PrivateSubnet1},${PrivateSubnet2}"
   EcsClusterName:
     Value: !Ref EcsCluster
   EcsServiceName:

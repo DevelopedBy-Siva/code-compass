@@ -22,11 +22,71 @@ run_or_echo() {
   fi
 }
 
+cleanup_cloudfront_distribution() {
+  local dist_id="$1"
+  if [[ -z "$dist_id" || "$dist_id" == "None" ]]; then
+    return 0
+  fi
+  if ! aws cloudfront get-distribution --id "$dist_id" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$dry_run" -eq 1 ]]; then
+    printf '[dry-run] disable and delete CloudFront distribution %s\n' "$dist_id"
+    return 0
+  fi
+  command -v jq >/dev/null || { printf 'jq is required to disable CloudFront distribution %s\n' "$dist_id" >&2; return 1; }
+  local dist_json etag enabled cfg_file
+  dist_json="$(aws cloudfront get-distribution-config --id "$dist_id" --output json)"
+  etag="$(jq -r '.ETag' <<<"$dist_json")"
+  enabled="$(jq -r '.DistributionConfig.Enabled' <<<"$dist_json")"
+  if [[ "$enabled" == "true" ]]; then
+    cfg_file="$(mktemp)"
+    jq '.DistributionConfig.Enabled = false' <<<"$dist_json" > "$cfg_file"
+    etag="$(aws cloudfront update-distribution \
+      --id "$dist_id" \
+      --if-match "$etag" \
+      --distribution-config "file://${cfg_file}" \
+      --query 'ETag' \
+      --output text)"
+    rm -f "$cfg_file"
+    aws cloudfront wait distribution-deployed --id "$dist_id"
+  fi
+  aws cloudfront delete-distribution --id "$dist_id" --if-match "$etag"
+}
+
+cleanup_cloudfront_vpc_origin() {
+  local vpc_origin_id="$1"
+  if [[ -z "$vpc_origin_id" || "$vpc_origin_id" == "None" ]]; then
+    return 0
+  fi
+  local origin_json etag
+  if ! origin_json="$(aws cloudfront get-vpc-origin --id "$vpc_origin_id" --output json 2>/dev/null)"; then
+    return 0
+  fi
+  if [[ "$dry_run" -eq 1 ]]; then
+    printf '[dry-run] delete CloudFront VPC origin %s\n' "$vpc_origin_id"
+    return 0
+  fi
+  etag="$(jq -r '.ETag' <<<"$origin_json")"
+  aws cloudfront delete-vpc-origin --id "$vpc_origin_id" --if-match "$etag" >/dev/null || true
+  for _ in $(seq 1 60); do
+    if ! aws cloudfront get-vpc-origin --id "$vpc_origin_id" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 10
+  done
+}
+
 printf 'Code Compass teardown target: region=%s stack=%s endpoint=%s\n' \
   "$AWS_REGION" "$stack_name" "$endpoint_name"
 if [[ "$dry_run" -eq 1 ]]; then
   printf 'Dry-run mode active. Re-run with CONFIRM_TEARDOWN=1 to execute deletions.\n\n'
 fi
+
+cf_dist_id="$(aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$stack_name" \
+  --query "Stacks[0].Outputs[?OutputKey=='CloudFrontDistributionId'].OutputValue" --output text 2>/dev/null || true)"
+cf_vpc_origin_id="$(aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$stack_name" \
+  --query "Stacks[0].Outputs[?OutputKey=='CloudFrontVpcOriginId'].OutputValue" --output text 2>/dev/null || true)"
 
 # 1. Delete SageMaker inference endpoint, configs, and models (stops GPU billing immediately).
 if aws sagemaker describe-endpoint --region "$AWS_REGION" --endpoint-name "$endpoint_name" >/dev/null 2>&1; then
@@ -63,15 +123,25 @@ for repo in "$cpu_ecr_repo" "$inference_ecr_repo"; do
   fi
 done
 
-# 4. Delete CloudFormation stack (ECS, ALB, target group, security groups, ACM cert, IAM roles, OIDC provider, log groups, Budgets).
+# 4. Disable and delete CloudFront distribution & VPC Origin cleanly before stack deletion
+#    so private subnet ENIs and internal ALB dependencies release reliably.
+cleanup_cloudfront_distribution "$cf_dist_id"
+cleanup_cloudfront_vpc_origin "$cf_vpc_origin_id"
+
+# 5. Delete CloudFormation stack (ECS, internal ALB, target group, private subnets, security groups, IAM roles, OIDC, logs, Budgets).
 if aws cloudformation describe-stacks --region "$AWS_REGION" --stack-name "$stack_name" >/dev/null 2>&1; then
   run_or_echo aws cloudformation delete-stack --region "$AWS_REGION" --stack-name "$stack_name"
   if [[ "$dry_run" -eq 0 ]]; then
-    aws cloudformation wait stack-delete-complete --region "$AWS_REGION" --stack-name "$stack_name"
+    if ! aws cloudformation wait stack-delete-complete --region "$AWS_REGION" --stack-name "$stack_name"; then
+      cleanup_cloudfront_distribution "$cf_dist_id"
+      cleanup_cloudfront_vpc_origin "$cf_vpc_origin_id"
+      aws cloudformation delete-stack --region "$AWS_REGION" --stack-name "$stack_name"
+      aws cloudformation wait stack-delete-complete --region "$AWS_REGION" --stack-name "$stack_name"
+    fi
   fi
 fi
 
-# 5. Force-delete application Secrets Manager entries without recovery window fees (if still present/scheduled).
+# 6. Force-delete application Secrets Manager entries without recovery window fees (if still present).
 for secret_name in \
   "code-compass/${env_name}/qdrant-api-key" \
   "code-compass/${env_name}/proxy-shared-secret" \
@@ -81,7 +151,7 @@ for secret_name in \
   fi
 done
 
-# 6. Remove any residual SageMaker/ECS log groups created outside CloudFormation.
+# 7. Remove any residual SageMaker/ECS log groups created outside CloudFormation.
 for lg in "/aws/sagemaker/Endpoints/${endpoint_name}" "/ecs/${ecs_service}"; do
   if aws logs describe-log-groups --region "$AWS_REGION" --log-group-name-prefix "$lg" --query "logGroups[?logGroupName=='$lg'].logGroupName" --output text 2>/dev/null | grep -q "$lg"; then
     run_or_echo aws logs delete-log-group --region "$AWS_REGION" --log-group-name "$lg"

@@ -35,9 +35,10 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertIn("        type: boolean", workflow)
         self.assertIn(
             "github.event_name == 'workflow_dispatch' && inputs.deploy && "
-            "github.ref == 'refs/heads/main'",
+            "github.ref == 'refs/heads/v4'",
             workflow,
         )
+        self.assertNotIn("refs/heads/main", workflow)
         self.assertIn("deploy_sagemaker_inference:", workflow)
         self.assertIn("./scripts/deploy-ecs.sh", workflow)
         self.assertIn("Validate CloudFormation template YAML", workflow)
@@ -53,6 +54,15 @@ class DeploymentContractTests(unittest.TestCase):
             encoding="utf-8"
         )
 
+        self.assertIn("AWS::CloudFront::VpcOrigin", cfn)
+        self.assertIn("AWS::CloudFront::Distribution", cfn)
+        self.assertIn("Scheme: internal", cfn)
+        self.assertIn("4135ea2d-6df8-44a3-9df3-4b5a84be39ad", cfn)
+        self.assertIn("b689b0a8-53d0-40ab-baf2-68738e2966ac", cfn)
+        self.assertIn("BackendApiUrl:", cfn)
+        self.assertIn("refs/heads/v4", cfn)
+        self.assertNotIn("AWS::CertificateManager::Certificate", cfn)
+        self.assertNotIn("AWS::Route53::RecordSet", cfn)
         self.assertIn('Default: "8192"', cfn)
         self.assertIn('Default: "2048"', cfn)
         self.assertIn("MinimumHealthyPercent: 0", cfn)

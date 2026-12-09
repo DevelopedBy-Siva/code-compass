@@ -43,9 +43,12 @@ Developer question
     │
     ▼
 React app + Vercel Hobby proxy (DEMO_ACCESS_PASSCODE + X-Proxy-Secret)
-    │  HTTPS (ACM)
+    │  HTTPS (*.cloudfront.net)
     ▼
-AWS Application Load Balancer ──► ECS Fargate task (2 vCPU / 8 GB)
+Amazon CloudFront (VPC Origin) ──► Internal ALB (:80)
+                                      │
+                                      ▼
+                                  ECS Fargate task (2 vCPU / 8 GB)
                                       ├── FastAPI CPU (--workers 1, port 8000)
                                       │     ├── Redis sidecar (127.0.0.1:6379, 256 MB LRU)
                                       │     ├── Qdrant Cloud (semantic + lexical search)
@@ -58,7 +61,7 @@ AWS Application Load Balancer ──► ECS Fargate task (2 vCPU / 8 GB)
 
 The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. The generation step receives selected evidence and returns citations linked to retrieved sources. Qdrant keeps repository indexes available across sessions.
 
-The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) enforces a private demo passcode (`DEMO_ACCESS_PASSCODE`) and forwards requests over HTTPS to the ALB endpoint using a server-side shared secret (`PROXY_SHARED_SECRET`).
+The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) enforces a private demo passcode (`DEMO_ACCESS_PASSCODE`) and forwards requests over HTTPS to the CloudFront VPC-origin entrypoint (`BackendApiUrl`) using a server-side shared secret (`PROXY_SHARED_SECRET`).
 
 The split runtime, container configurations, ECS Redis sidecar CloudFormation template (`infra/code-compass-infra.yaml`), Vercel Hobby demo gate, teardown script (`scripts/teardown.sh`), and consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) are implemented and tested locally, while live AWS provisioning, `ml.g5.xlarge` (A10G) GPU validation, live Bedrock testing, and end-to-end browser acceptance tests remain for the temporary deployment phase. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
 

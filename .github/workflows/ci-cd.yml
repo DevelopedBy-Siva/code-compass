@@ -2,12 +2,12 @@ name: CI/CD Pipeline
 
 on:
   push:
-    branches: [main, v4]
+    branches: [v4]
   pull_request:
   workflow_dispatch:
     inputs:
       deploy:
-        description: Deploy verified images to AWS production (main branch only)
+        description: Deploy verified images to AWS production (v4 branch only)
         required: true
         default: false
         type: boolean
@@ -82,9 +82,11 @@ jobs:
           with open("infra/code-compass-infra.yaml") as f:
               doc = yaml.load(f, Loader=CfnLoader)
           assert "EcsTaskDefinition" in doc["Resources"]
+          assert "BackendVpcOrigin" in doc["Resources"]
+          assert "BackendCloudFrontDistribution" in doc["Resources"]
           names = [c["Name"] for c in doc["Resources"]["EcsTaskDefinition"]["Properties"]["ContainerDefinitions"]]
           assert "redis" in names, f"Expected redis sidecar in ECS task definition, got {names}"
-          print("CloudFormation YAML validated with ECS Redis sidecar:", names)
+          print("CloudFormation YAML validated with CloudFront VPC origin and ECS Redis sidecar:", names)
           PY
 
       - name: Run backend unit and live Redis integration tests
@@ -153,11 +155,11 @@ jobs:
           REDIS_URL="redis://${redis_host}:6379/0" ./scripts/test-cpu-container.sh
 
       - name: Package verified CPU image for ECR job
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
         run: docker save "code-compass-cpu:$IMAGE_TAG" | zstd -T0 -1 -o /tmp/code-compass-cpu.tar.zst
 
       - name: Upload verified CPU image
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
         uses: actions/upload-artifact@v4
         with:
           name: cpu-image-${{ github.sha }}
@@ -254,13 +256,13 @@ jobs:
           PY
 
       - name: Package verified GPU inference image for ECR job
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
         run: |
           docker save "code-compass-inference:$IMAGE_TAG" | zstd -T0 -1 -o /tmp/code-compass-inference.tar.zst
           ls -lh /tmp/code-compass-inference.tar.zst
 
       - name: Upload verified GPU inference image
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
         uses: actions/upload-artifact@v4
         with:
           name: inference-image-${{ github.sha }}
@@ -272,7 +274,7 @@ jobs:
   push-ecr:
     name: Push Immutable Images to ECR
     needs: [cpu-container-test, gpu-container-test]
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
     permissions:
       contents: read
       id-token: write
@@ -335,7 +337,7 @@ jobs:
   deploy-production:
     name: Deploy ECS (FastAPI + Redis Sidecar) & Optional SageMaker
     needs: push-ecr
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
     permissions:
       contents: read
       id-token: write
@@ -384,7 +386,7 @@ jobs:
   smoke-test:
     name: Production Smoke Test
     needs: deploy-production
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
     permissions:
       contents: read
       id-token: write
@@ -406,7 +408,7 @@ jobs:
           role-to-assume: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
           aws-region: ${{ secrets.AWS_REGION }}
 
-      - name: Verify ALB HTTPS health and proxy-authenticated route
+      - name: Verify CloudFront HTTPS health and proxy-authenticated route
         run: |
           curl --fail --silent --show-error "${BACKEND_API_URL%/}/api/health"
           unauth_code="$(curl --silent --output /dev/null --write-out '%{http_code}' \

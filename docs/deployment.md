@@ -1,6 +1,6 @@
 # Deployment & Operations Guide
 
-This document covers API usage, runtime configuration, the simplified temporary AWS + Vercel Hobby architecture (`us-east-2`), CloudFormation infrastructure, CI/CD workflows, short-lived cost estimates, and complete teardown procedures. See [architecture](architecture.md) for indexing/query flows and [evaluation](evaluation.md) for corpus pins, quality metrics, and reproduction commands.
+This document covers API usage, runtime configuration, the simplified temporary AWS + Vercel Hobby architecture (`us-east-2`), CloudFormation infrastructure, `v4` CI/CD workflows, short-lived cost estimates, and complete teardown procedures. See [architecture](architecture.md) for indexing/query flows and [evaluation](evaluation.md) for corpus pins, quality metrics, and reproduction commands.
 
 ## API
 
@@ -31,7 +31,7 @@ curl -X POST http://localhost:8000/api/repos/index \
 
 ## Runtime configuration
 
-### 1. Local Development (`server/.env`) vs ECS & SageMaker
+### Local Development (`server/.env`) vs ECS & SageMaker
 
 | Variable | Local Default | ECS / SageMaker Production | Purpose |
 |---|---|---|---|
@@ -82,12 +82,15 @@ Browser
   │ HTTPS
   ▼
 Vercel Hobby (React SPA + ui/api/proxy.js in cle1, maxDuration=120, DEMO_ACCESS_PASSCODE gate)
-  │ HTTPS + X-Proxy-Secret
+  │ HTTPS (*.cloudfront.net) + X-Proxy-Secret
   ▼
-AWS Application Load Balancer (ACM TLS 1.3/1.2 on 443, idle_timeout=120s)
-  │ HTTP :8000 (ALB Security Group -> ECS Security Group only)
+Amazon CloudFront (CachingDisabled, AllViewerExceptHostHeader, OriginReadTimeout=120s, VPC Origin)
+  │ HTTP :80 (PrivateLink/VPC Origin ENI inside PrivateSubnet1/PrivateSubnet2)
   ▼
-ECS Fargate Task (1 task, Linux/amd64, 2 vCPU, 8 GB RAM)
+Internal Application Load Balancer (private subnets, idle_timeout=120s)
+  │ HTTP :8000 (ALB SG -> ECS SG only)
+  ▼
+ECS Fargate Task (1 task in public subnets, Linux/amd64, 2 vCPU, 8 GB RAM)
   ├── code-compass-api (FastAPI CPU, port 8000, --workers 1, Essential=true)
   └── redis sidecar (public.ecr.aws/docker/library/redis:7.4.8-alpine, 127.0.0.1:6379, 256MB allkeys-lru, Essential=false)
         ├── Qdrant Cloud (HTTPS :6333, authoritative indexes)
@@ -96,36 +99,35 @@ ECS Fargate Task (1 task, Linux/amd64, 2 vCPU, 8 GB RAM)
         └── CloudWatch Logs (/ecs/code-compass-api)
 ```
 
+### CloudFront VPC Origin, Private ALB & No-NAT Networking
+
+- **Zero custom domain or ACM needed**: CloudFront serves a managed HTTPS certificate on `https://<distribution>.cloudfront.net` (`BackendApiUrl` stack output) and connects to the **internal HTTP ALB (`port 80`)** via `AWS::CloudFront::VpcOrigin`.
+- **Two private subnets for internal ALB**: CloudFormation creates `PrivateSubnet1` (`172.31.48.0/24`) and `PrivateSubnet2` (`172.31.49.0/24`) with a dedicated `PrivateRouteTable` (local VPC route only, no IGW route) inside default VPC `vpc-055ec1a79925e409f`. `AlbSecurityGroup` permits port `80` only from those two private subnet CIDRs; the ALB has no public IPv4 addresses.
+- **Caching & forwarding**: CloudFront uses AWS managed `CachingDisabled` (`4135ea2d-6df8-44a3-9df3-4b5a84be39ad`), AWS managed `AllViewerExceptHostHeader` (`b689b0a8-53d0-40ab-baf2-68738e2966ac`), `AllowedMethods` (`GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE`), `ViewerProtocolPolicy: https-only`, `ConnectionAttempts: 1`, and `OriginReadTimeout: 120` (within verified account quota `L-AECE9FA7 = 120s`).
+- **No NAT Gateway**: The ECS Fargate task runs in the existing public subnets (`subnet-098ab2d13ff8c5d70`, `subnet-0d4371b686b526ad7`) with `assignPublicIp: ENABLED` for outbound GitHub, Qdrant Cloud, and AWS API egress, while `EcsSecurityGroup` restricts inbound port `8000` strictly to `AlbSecurityGroup`.
+
 ### Redis Sidecar & Task Replacement Behavior
 
 - Both containers share the `awsvpc` task network namespace (`127.0.0.1:6379`). No Redis port is exposed in security groups or registered with the ALB.
 - Redis runs with `--maxmemory 256mb --maxmemory-policy allkeys-lru --save "" --appendonly no` inside a `512 MB` container memory limit.
 - `code-compass-api` declares `DependsOn: [{ ContainerName: redis, Condition: HEALTHY }]` so Redis (`redis-cli -h 127.0.0.1 -p 6379 ping`) becomes healthy before FastAPI starts. Because Redis has `Essential: false`, a subsequent Redis crash never kills the FastAPI task (`RedisCache` fails open).
-- **After task replacement or cache eviction**: All Redis cache keys (`query_embedding`, `retrieval`, `repo_metadata`, `job_state`) are cleared and repopulated lazily on demand. Qdrant Cloud remains authoritative (`cache_ready=True`, `cache_generation`, `source_revision`), and in-process `repo_lock` / `_active_jobs` coordinate active indexing jobs without relying on Redis.
-
-### Networking, Domain & ACM Trade-Offs
-
-- **No NAT Gateway**: ECS runs in public subnets of the default VPC (`vpc-055ec1a79925e409f` in `us-east-2`) with `assignPublicIp: ENABLED` and inbound traffic restricted to TCP `8000` from `AlbSecurityGroup`.
-- **Backend Domain & ACM Requirement**: AWS ACM does **not** issue public certificates for `*.elb.amazonaws.com` ALB hostnames, and Vercel serverless `fetch` rejects untrusted self-signed certificates. Provisioning the ALB HTTPS `443` listener therefore requires either:
-  1. **Recommended**: Any owned custom domain or cheap temporary domain (`~$3–$5/yr`, e.g., Route 53 `.click`/`.link` or Cloudflare/Namecheap) using ACM DNS validation CNAME + `CNAME`/`ALIAS` to `AlbDnsName`.
-  2. **Zero-domain temporary alternative**: If no custom domain is available, place a single CloudFront distribution (`https://<id>.cloudfront.net`, default AWS certificate) in front of the ALB before configuring `BACKEND_API_URL` in Vercel (not included in the default template to keep architecture minimal).
+- **After task replacement or cache eviction**: All Redis cache keys are cleared and repopulated lazily on demand. Qdrant Cloud remains authoritative (`cache_ready=True`, `cache_generation`, `source_revision`), and in-process `repo_lock` / `_active_jobs` coordinate active indexing jobs without relying on Redis.
 
 ## Vercel Hobby Configuration & Private Demo Access
 
 1. Deploy `ui/` on Vercel Hobby (`Root Directory: ui`). Leave `REACT_APP_API_URL` **unset**.
-2. `ui/vercel.json` sets `"regions": ["cle1"]` (Cleveland / `us-east-2` proximity) and `"maxDuration": 120` (requires **Fluid Compute** enabled in Vercel Project Settings -> Functions so Hobby functions can exceed 60s up to 300s).
+2. `ui/vercel.json` sets `"regions": ["cle1"]` (Cleveland / `us-east-2` proximity) and `"maxDuration": 120` (ensure **Fluid Compute** is enabled in Vercel Project Settings -> Functions so Hobby functions support >60s up to 300s).
 3. Set Vercel server-side Environment Variables (Production):
-   - `BACKEND_API_URL=https://api.<your-domain>`
+   - `BACKEND_API_URL=<BackendApiUrl stack output (https://d....cloudfront.net)>`
    - `PROXY_SHARED_SECRET=<value from AWS Secrets Manager code-compass/prod/proxy-shared-secret>`
    - `DEMO_ACCESS_PASSCODE=<private passcode known only to you>`
 4. **Access Gate**: `ui/api/proxy.js` validates `DEMO_ACCESS_PASSCODE` at `/api/auth`, issues a signed `HttpOnly; Secure; SameSite=Lax` cookie (`cc_demo_auth`), and rejects unauthenticated `/api/*` requests (except `/api/health` and `/api/auth`) before forwarding to `BACKEND_API_URL`. `ui/src/App.js` prompts for the passcode before loading repositories.
 
-## SageMaker Inference (`ml.g5.xlarge` A10G) & Quota Notes
+## GitHub Actions (`v4` Branch) & SageMaker (`ml.g5.xlarge`)
 
-- **Fresh Account Quota (`us-east-2`)**: Verified `ml.g5.xlarge for endpoint usage` (`L-1928E07B`) = `1.0`. Because quota is `1.0`, an in-place `update-endpoint` cannot launch a second instance concurrently; `scripts/deploy.sh` defaults `SAGEMAKER_RECREATE_ON_UPDATE=1` when `instance_count=1` to delete the old endpoint before recreating on updates.
-- **Candidate Configuration** (A100-validated; validate on A10G before recording/benchmarking):
-  - `RERANKER_LOGITS_MODE=last_token_logits`, `RAG_RERANK_BATCH_SIZE=8`, `RAG_RERANK_MAX_BATCH_TOKENS=16384`, `QWEN_EMBEDDING_BATCH_SIZE=16`, `QWEN_EMBEDDING_MAX_BATCH_TOKENS=16384`, `GPU_MAX_CONCURRENT_REQUESTS=1`, `GPU_MAX_QUEUED_REQUESTS=32`, `GPU_QUEUE_WAIT_SECONDS=15.0`.
-  - Do not assume `full_logits` batch 4 is memory-safe on 24 GB A10G under worst-case context lengths (peak A100 reserved VRAM was `38.06 GB` vs `7.94 GB` with `last_token_logits`).
+- `.github/workflows/ci-cd.yml` runs tests/builds on `push` to `v4` and `pull_request`. Production ECR push and deployment (`push-ecr`, `deploy-production`, `smoke-test`) run **only** on explicit `workflow_dispatch` from `refs/heads/v4` with `deploy=true` and the protected `production` GitHub environment.
+- `GitHubDeployRole` OIDC trust is restricted to `repo:<GitHubRepository>:environment:production` and `repo:<GitHubRepository>:ref:refs/heads/v4`.
+- **Fresh Account Quota (`us-east-2`)**: Verified `ml.g5.xlarge for endpoint usage` (`L-1928E07B`) = `1.0`. `scripts/deploy.sh` defaults `SAGEMAKER_RECREATE_ON_UPDATE=1` when `instance_count=1` to delete before recreating on endpoint updates, and uses the A100-validated candidate settings (`last_token_logits`, `RAG_RERANK_BATCH_SIZE=8`, `QWEN_EMBEDDING_BATCH_SIZE=16`, `16384` max tokens, `GPU_MAX_CONCURRENT_REQUESTS=1`). Validate on A10G during deployment; do not assume `full_logits` batch 4 is memory-safe on 24 GB A10G under worst-case context lengths.
 
 ## Temporary Deployment Lifecycle & Cost Estimate (`us-east-2`)
 
@@ -134,49 +136,46 @@ ECS Fargate Task (1 task, Linux/amd64, 2 vCPU, 8 GB RAM)
 | Resource | Rate (`us-east-2`) | 4-Hour Session | 8-Hour Session | 24-Hour Session |
 |---|---|---:|---:|---:|
 | SageMaker `ml.g5.xlarge` (1 instance) | ~$1.408 / hr | ~$5.63 | ~$11.26 | ~$33.79 |
-| ECS Fargate (2 vCPU + 8 GB) | ~$0.1165 / hr (`2*0.04048 + 8*0.004445`) | ~$0.47 | ~$0.93 | ~$2.80 |
-| ALB (hourly + minimal LCUs) | ~$0.0225 / hr + LCUs | ~$0.10 | ~$0.20 | ~$0.60 |
-| Public IPv4 (2 ALB + 1 ECS = 3 IPs) | $0.015 / hr | ~$0.06 | ~$0.12 | ~$0.36 |
-| Secrets Manager (3 secrets, prorated/mo) | $0.40 / secret-mo (~$1.20/mo) | < $0.05 (or $1.20 if deleted immediately) | < $0.05 | ~$0.05 |
-| ECR + CloudWatch Logs + Bedrock | Usage-dependent (~12 GB ECR = $1.20/mo) | ~$0.25–$1.50 | ~$0.40–$2.00 | ~$0.50–$3.00 |
-| **Estimated Total** | | **~$7–$8** | **~$13–$15** | **~$38–$41** |
+| ECS Fargate (2 vCPU + 8 GB) | ~$0.1165 / hr | ~$0.47 | ~$0.93 | ~$2.80 |
+| Internal ALB (hourly + minimal LCUs) | ~$0.0225 / hr + LCUs | ~$0.10 | ~$0.20 | ~$0.60 |
+| Public IPv4 (1 ECS task IP; internal ALB has 0) | $0.005 / hr | ~$0.02 | ~$0.04 | ~$0.12 |
+| CloudFront + VPC Origin (Free Tier covers 1 TB / 10M reqs) | $0.00 within Free Tier | ~$0.00 | ~$0.00 | ~$0.00 |
+| Secrets Manager (3 secrets) + ECR + Logs + Bedrock | Usage-dependent | ~$0.25–$1.50 | ~$0.40–$2.00 | ~$0.50–$3.00 |
+| **Estimated Total** | | **~$6.50–$7.80** | **~$12.80–$14.50** | **~$37.80–$40.30** |
 
 *Qdrant Cloud (free cluster) and Vercel Hobby ($0) add $0. AWS Budgets sends email alerts only and never stops running resources.*
 
 ### Ordered Lifecycle Commands (`us-east-2`)
 
-1. **Preview and bootstrap CloudFormation** (`DeployEcsService=false`, using `vpc-055ec1a79925e409f` and subnets `subnet-098ab2d13ff8c5d70,subnet-0d4371b686b526ad7`):
+1. **Preview and bootstrap CloudFormation** (`DeployEcsService=false`, using `vpc-055ec1a79925e409f` and `subnet-098ab2d13ff8c5d70,subnet-0d4371b686b526ad7`):
    ```bash
    cp infra/parameters.example.json infra/parameters.json
-   # Fill BackendDomainName, CorsOrigins, QdrantUrl, GitHubRepository, AlertEmail
+   # Fill CorsOrigins, QdrantUrl, GitHubRepository, AlertEmail
    AWS_REGION=us-east-2 PARAMETERS_FILE=infra/parameters.json ./infra/deploy-infra.sh
    EXECUTE_CHANGESET=1 AWS_REGION=us-east-2 PARAMETERS_FILE=infra/parameters.json ./infra/deploy-infra.sh
    ```
-2. **Validate ACM DNS & point domain to `AlbDnsName`**, then populate `QdrantApiKeySecret`:
+2. **Populate `QdrantApiKeySecret`**:
    ```bash
    aws secretsmanager put-secret-value --region us-east-2 \
      --secret-id code-compass/prod/qdrant-api-key --secret-string '<QDRANT_API_KEY>'
    ```
-3. **Publish images** (via GitHub Actions `workflow_dispatch` on `main` or locally):
+3. **Publish images & deploy SageMaker `ml.g5.xlarge`** (via GitHub Actions `workflow_dispatch` on `v4` or locally):
    ```bash
    export AWS_REGION=us-east-2
    SERVICE=cpu ./scripts/build.sh && SERVICE=cpu ECR_CPU_REPOSITORY=code-compass-cpu ./scripts/push.sh
    SERVICE=inference ./scripts/build.sh && SERVICE=inference ECR_INFERENCE_REPOSITORY=code-compass-inference ./scripts/push.sh
-   ```
-4. **Create SageMaker `ml.g5.xlarge` endpoint & verify**:
-   ```bash
-   SERVICE=inference AWS_REGION=us-east-2 ECR_INFERENCE_REPOSITORY=code-compass-inference \
+   SERVICE=inference ECR_INFERENCE_REPOSITORY=code-compass-inference \
      SAGEMAKER_INFERENCE_ENDPOINT_NAME=code-compass-inference \
      SAGEMAKER_EXECUTION_ROLE_ARN='<SageMakerExecutionRoleArn>' \
      IMAGE_URI='<inference_image_uri_with_digest>' ./scripts/deploy.sh
-   AWS_REGION=us-east-2 SAGEMAKER_INFERENCE_ENDPOINT_NAME=code-compass-inference ./scripts/test-inference-endpoint.sh
+   SAGEMAKER_INFERENCE_ENDPOINT_NAME=code-compass-inference ./scripts/test-inference-endpoint.sh
    ```
-5. **Start ECS task (FastAPI + Redis sidecar)**: set `DeployEcsService=true` and `CpuImageUri=<cpu_image_uri_with_digest>` in `infra/parameters.json`, then re-run `EXECUTE_CHANGESET=1 ... ./infra/deploy-infra.sh` (subsequent updates use `./scripts/deploy-ecs.sh`).
-6. **Configure Vercel** (`BACKEND_API_URL`, `PROXY_SHARED_SECRET` fetched from `ProxySharedSecretArn`, `DEMO_ACCESS_PASSCODE`) and redeploy UI.
-7. **Validate, benchmark, and record demo** (save results under `server/evals/` or local screenshots before teardown).
-8. **Complete teardown** (dry-run first, then `CONFIRM_TEARDOWN=1`):
+4. **Start ECS task (FastAPI + Redis sidecar)**: set `DeployEcsService=true` and `CpuImageUri=<cpu_image_uri_with_digest>` in `infra/parameters.json`, then re-run `EXECUTE_CHANGESET=1 AWS_REGION=us-east-2 PARAMETERS_FILE=infra/parameters.json ./infra/deploy-infra.sh` (subsequent updates use `./scripts/deploy-ecs.sh`).
+5. **Configure Vercel** (`BACKEND_API_URL=<BackendApiUrl output>`, `PROXY_SHARED_SECRET` from `ProxySharedSecretArn`, `DEMO_ACCESS_PASSCODE`) and redeploy UI.
+6. **Validate, benchmark, and record demo** (save results locally or in `server/evals/` before teardown).
+7. **Complete teardown** (dry-run first, then `CONFIRM_TEARDOWN=1`):
    ```bash
    AWS_REGION=us-east-2 ./scripts/teardown.sh
    CONFIRM_TEARDOWN=1 AWS_REGION=us-east-2 ./scripts/teardown.sh
    ```
-   `scripts/teardown.sh` deletes the SageMaker endpoint/configs/models, scales ECS to 0, force-deletes ECR repositories, deletes the CloudFormation stack (ECS, ALB, target groups, security groups, ACM cert, IAM roles/OIDC, log groups, Budgets), and force-deletes Secrets Manager entries while preserving Qdrant Cloud collections and GitHub repositories.
+   `scripts/teardown.sh` deletes the SageMaker endpoint/configs/models, scales ECS to 0, force-deletes ECR repositories, disables and deletes the CloudFront distribution and VPC Origin, deletes the CloudFormation stack (internal ALB, private subnets, security groups, IAM roles/OIDC, log groups, Budgets), and force-deletes Secrets Manager entries while preserving Qdrant Cloud collections and GitHub repositories.
