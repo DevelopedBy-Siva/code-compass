@@ -39,45 +39,40 @@ class DeploymentContractTests(unittest.TestCase):
             workflow,
         )
         self.assertNotIn("refs/heads/main", workflow)
-        self.assertIn("deploy_sagemaker_inference:", workflow)
-        self.assertIn("./scripts/deploy-ecs.sh", workflow)
-        self.assertIn("Validate CloudFormation template YAML", workflow)
+        self.assertIn("terraform fmt -check -recursive infra/terraform", workflow)
+        self.assertIn("terraform -chdir=infra/terraform validate", workflow)
+        self.assertNotIn("deploy-infra.sh", workflow)
+        self.assertNotIn("code-compass-infra.yaml", workflow)
 
-    def test_cloudformation_defines_ecs_redis_sidecar_and_single_task_limits(self):
-        cfn = (REPOSITORY_ROOT / "infra/code-compass-infra.yaml").read_text(
-            encoding="utf-8"
-        )
-        ecs_deploy = (REPOSITORY_ROOT / "scripts/deploy-ecs.sh").read_text(
-            encoding="utf-8"
-        )
-        teardown = (REPOSITORY_ROOT / "scripts/teardown.sh").read_text(
-            encoding="utf-8"
+    def test_terraform_defines_cloudfront_vpc_origin_redis_sidecar_and_staged_toggles(self):
+        tf_dir = REPOSITORY_ROOT / "infra/terraform"
+        tf_text = "\n".join(
+            path.read_text(encoding="utf-8") for path in sorted(tf_dir.glob("*.tf"))
         )
 
-        self.assertIn("AWS::CloudFront::VpcOrigin", cfn)
-        self.assertIn("AWS::CloudFront::Distribution", cfn)
-        self.assertIn("Scheme: internal", cfn)
-        self.assertIn("4135ea2d-6df8-44a3-9df3-4b5a84be39ad", cfn)
-        self.assertIn("b689b0a8-53d0-40ab-baf2-68738e2966ac", cfn)
-        self.assertIn("BackendApiUrl:", cfn)
-        self.assertIn("refs/heads/v4", cfn)
-        self.assertNotIn("AWS::CertificateManager::Certificate", cfn)
-        self.assertNotIn("AWS::Route53::RecordSet", cfn)
-        self.assertIn('Default: "8192"', cfn)
-        self.assertIn('Default: "2048"', cfn)
-        self.assertIn("MinimumHealthyPercent: 0", cfn)
-        self.assertIn("MaximumPercent: 100", cfn)
-        self.assertIn("- Name: redis", cfn)
-        self.assertIn("Memory: 512", cfn)
-        self.assertIn("--maxmemory", cfn)
-        self.assertIn("256mb", cfn)
-        self.assertIn("allkeys-lru", cfn)
-        self.assertIn("redis-cli -h 127.0.0.1 -p 6379 ping", cfn)
-        self.assertIn("Value: redis://127.0.0.1:6379/0", cfn)
-        self.assertIn("Condition: HEALTHY", cfn)
-        self.assertNotIn("RedisUrlSecret", cfn)
-        self.assertIn('select(.name == "redis")', ecs_deploy)
-        self.assertIn("CONFIRM_TEARDOWN", teardown)
+        self.assertIn('resource "aws_cloudfront_vpc_origin" "alb"', tf_text)
+        self.assertIn('resource "aws_cloudfront_distribution" "api"', tf_text)
+        self.assertIn("internal                   = true", tf_text)
+        self.assertIn("Managed-CachingDisabled", tf_text)
+        self.assertIn("Managed-AllViewerExceptHostHeader", tf_text)
+        self.assertIn('output "backend_api_url"', tf_text)
+        self.assertIn("refs/heads/v4", tf_text)
+        self.assertNotIn("aws_acm_certificate", tf_text)
+        self.assertNotIn("aws_route53_record", tf_text)
+        self.assertIn("default     = 8192", tf_text)
+        self.assertIn("default     = 2048", tf_text)
+        self.assertIn("deployment_minimum_healthy_percent = 0", tf_text)
+        self.assertIn("deployment_maximum_percent         = 100", tf_text)
+        self.assertIn('name              = "redis"', tf_text)
+        self.assertIn("memory            = 512", tf_text)
+        self.assertIn('"256mb"', tf_text)
+        self.assertIn('"allkeys-lru"', tf_text)
+        self.assertIn("redis-cli -h 127.0.0.1 -p 6379 ping", tf_text)
+        self.assertIn('"redis://127.0.0.1:6379/0"', tf_text)
+        self.assertIn('condition     = "HEALTHY"', tf_text)
+        self.assertIn("enable_sagemaker_endpoint", tf_text)
+        self.assertIn("enable_ecs_service", tf_text)
+        self.assertIn("force_delete         = true", tf_text)
 
     def test_cuda_requirement_is_scoped_to_sagemaker_deployment(self):
         dockerfile = (SERVER_ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -88,13 +83,12 @@ class DeploymentContractTests(unittest.TestCase):
         local_test = (REPOSITORY_ROOT / "scripts/test-local-sagemaker.sh").read_text(
             encoding="utf-8"
         )
-        deploy_script = (REPOSITORY_ROOT / "scripts/deploy.sh").read_text(
+        sagemaker_tf = (REPOSITORY_ROOT / "infra/terraform/sagemaker.tf").read_text(
             encoding="utf-8"
         )
         self.assertNotIn("REQUIRE_CUDA=1", dockerfile)
         self.assertIn('REQUIRE_CUDA="${REQUIRE_CUDA:-0}"', local_test)
-        self.assertIn('require_cuda "${REQUIRE_CUDA:-1}"', deploy_script)
-        self.assertIn("REQUIRE_CUDA:$require_cuda", deploy_script)
+        self.assertIn('REQUIRE_CUDA                    = "1"', sagemaker_tf)
         self.assertIn("requirements-cpu.txt", cpu_dockerfile)
         self.assertNotIn("torch==", cpu_requirements)
         self.assertNotIn("transformers==", cpu_requirements)
@@ -108,7 +102,7 @@ class DeploymentContractTests(unittest.TestCase):
         push_script = (REPOSITORY_ROOT / "scripts/push.sh").read_text(
             encoding="utf-8"
         )
-        deploy_script = (REPOSITORY_ROOT / "scripts/deploy.sh").read_text(
+        sagemaker_tf = (REPOSITORY_ROOT / "infra/terraform/sagemaker.tf").read_text(
             encoding="utf-8"
         )
         inference_smoke = (
@@ -120,8 +114,8 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertIn("inference_app:app", build_script)
         self.assertIn("SERVICE must be one of: legacy, inference, cpu", build_script)
         self.assertIn("ECR_INFERENCE_REPOSITORY", push_script)
-        self.assertIn("SAGEMAKER_INFERENCE_ENDPOINT_NAME", deploy_script)
-        self.assertIn("must use exactly one GPU instance", deploy_script)
+        self.assertIn("initial_instance_count                            = 1", sagemaker_tf)
+        self.assertIn("var.sagemaker_endpoint_name", sagemaker_tf)
         self.assertIn('"action":"metadata"', inference_smoke)
         self.assertIn('action:"embed_text"', inference_smoke)
         self.assertIn('action:"score_relevance_batch"', inference_smoke)
@@ -159,13 +153,16 @@ import server_app
         local_test = (REPOSITORY_ROOT / "scripts/test-local-sagemaker.sh").read_text(
             encoding="utf-8"
         )
-        deploy_script = (REPOSITORY_ROOT / "scripts/deploy.sh").read_text(
+        sagemaker_tf = (REPOSITORY_ROOT / "infra/terraform/sagemaker.tf").read_text(
+            encoding="utf-8"
+        )
+        ecs_tf = (REPOSITORY_ROOT / "infra/terraform/ecs.tf").read_text(
             encoding="utf-8"
         )
 
         self.assertIn('ENABLE_PROFILING="${ENABLE_PROFILING:-false}"', local_test)
-        self.assertIn('--arg enable_profiling "${ENABLE_PROFILING:-false}"', deploy_script)
-        self.assertIn("ENABLE_PROFILING:$enable_profiling", deploy_script)
+        self.assertIn('ENABLE_PROFILING                = "false"', sagemaker_tf)
+        self.assertIn('{ name = "ENABLE_PROFILING", value = "false" }', ecs_tf)
 
     def test_settings_validate_required_qdrant_url(self):
         with patch.dict(os.environ, {}, clear=True):

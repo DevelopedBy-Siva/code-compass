@@ -63,7 +63,7 @@ The indexer uses Tree-sitter to split code around symbols, with bounded fallback
 
 The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) enforces a private demo passcode (`DEMO_ACCESS_PASSCODE`) and forwards requests over HTTPS to the CloudFront VPC-origin entrypoint (`BackendApiUrl`) using a server-side shared secret (`PROXY_SHARED_SECRET`).
 
-The split runtime, container configurations, ECS Redis sidecar CloudFormation template (`infra/code-compass-infra.yaml`), Vercel Hobby demo gate, teardown script (`scripts/teardown.sh`), and consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) are implemented and tested locally, while live AWS provisioning, `ml.g5.xlarge` (A10G) GPU validation, live Bedrock testing, and end-to-end browser acceptance tests remain for the temporary deployment phase. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
+The split runtime, container configurations, Terraform infrastructure (`infra/terraform/`), Vercel Hobby demo gate, and consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) are implemented and tested locally, while live AWS provisioning, `ml.g5.xlarge` (A10G) GPU validation, live Bedrock testing, and end-to-end browser acceptance tests remain for the temporary deployment phase. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
 
 ### Deployment evidence
 

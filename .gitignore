@@ -2,12 +2,21 @@
 .env
 .env.*
 !.env.example
-infra/parameters.json
 .venv/
 venv/
 .DS_Store
 .idea/
 .vscode/
+
+# Terraform (keep .terraform.lock.hcl and *.tfvars.example tracked)
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
 
 # Python
 __pycache__/

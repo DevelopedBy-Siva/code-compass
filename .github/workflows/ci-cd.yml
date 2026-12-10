@@ -7,12 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       deploy:
-        description: Deploy verified images to AWS production (v4 branch only)
-        required: true
-        default: false
-        type: boolean
-      deploy_sagemaker_inference:
-        description: Also create/recreate the SageMaker ml.g5.xlarge inference endpoint
+        description: Build, validate, and publish immutable container images to ECR (v4 branch only)
         required: true
         default: false
         type: boolean
@@ -29,7 +24,7 @@ env:
 
 jobs:
   unit-tests:
-    name: Backend Unit & Redis Integration Tests
+    name: Backend, Redis & Terraform Validation
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -50,13 +45,25 @@ jobs:
 
       - name: Verify secret, build-context, and script hygiene
         run: |
-          if git ls-files | grep -E '(^|/)\.env($|\.)|(\.pem|\.key|\.p12|\.pfx)$' | grep -v '\.env\.example$'; then
-            echo "Secret or environment file must not be tracked in Git" >&2
+          if git ls-files | grep -E '(^|/)\.env($|\.)|(\.pem|\.key|\.p12|\.pfx|\.tfvars|\.tfstate)$' | grep -vE '(\.env\.example|\.tfvars\.example)$'; then
+            echo "Secret, tfvars, or state file must not be tracked in Git" >&2
             exit 1
           fi
           grep -q 'evals/' server/.dockerignore
           grep -q '\.env\.\*' server/.dockerignore
-          bash -n scripts/*.sh infra/deploy-infra.sh
+          bash -n scripts/*.sh
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Validate Terraform formatting and configuration
+        run: |
+          terraform fmt -check -recursive infra/terraform
+          terraform -chdir=infra/terraform init -backend=false
+          terraform -chdir=infra/terraform validate
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -70,24 +77,6 @@ jobs:
           python -m pip install --upgrade pip
           pip install torch==2.5.1 --index-url https://download.pytorch.org/whl/cpu
           pip install -r server/requirements.txt
-          pip install pyyaml
-
-      - name: Validate CloudFormation template YAML
-        run: |
-          python - <<'PY'
-          import yaml
-          class CfnLoader(yaml.SafeLoader): pass
-          for tag in ("!Ref", "!Sub", "!If", "!Not", "!Equals", "!GetAtt", "!FindInMap", "!Select", "!Split", "!Join"):
-              CfnLoader.add_constructor(tag, lambda l, n: {tag: l.construct_scalar(n) if isinstance(n, yaml.ScalarNode) else l.construct_sequence(n)})
-          with open("infra/code-compass-infra.yaml") as f:
-              doc = yaml.load(f, Loader=CfnLoader)
-          assert "EcsTaskDefinition" in doc["Resources"]
-          assert "BackendVpcOrigin" in doc["Resources"]
-          assert "BackendCloudFrontDistribution" in doc["Resources"]
-          names = [c["Name"] for c in doc["Resources"]["EcsTaskDefinition"]["Properties"]["ContainerDefinitions"]]
-          assert "redis" in names, f"Expected redis sidecar in ECS task definition, got {names}"
-          print("CloudFormation YAML validated with CloudFront VPC origin and ECS Redis sidecar:", names)
-          PY
 
       - name: Run backend unit and live Redis integration tests
         working-directory: server
@@ -334,92 +323,10 @@ jobs:
           IMAGE_NAME: code-compass-inference
         run: ./scripts/push.sh
 
-  deploy-production:
-    name: Deploy ECS (FastAPI + Redis Sidecar) & Optional SageMaker
-    needs: push-ecr
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
-    permissions:
-      contents: read
-      id-token: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    environment: production
-    env:
-      AWS_REGION: ${{ secrets.AWS_REGION }}
-      ECS_CLUSTER: ${{ secrets.ECS_CLUSTER }}
-      ECS_SERVICE: ${{ secrets.ECS_SERVICE }}
-      ECS_CONTAINER_NAME: ${{ secrets.ECS_CONTAINER_NAME }}
-      ECR_INFERENCE_REPOSITORY: ${{ secrets.ECR_INFERENCE_REPOSITORY }}
-      SAGEMAKER_INFERENCE_ENDPOINT_NAME: ${{ secrets.SAGEMAKER_INFERENCE_ENDPOINT_NAME }}
-      SAGEMAKER_EXECUTION_ROLE_ARN: ${{ secrets.SAGEMAKER_EXECUTION_ROLE_ARN }}
-      SAGEMAKER_INSTANCE_TYPE: ${{ secrets.SAGEMAKER_INSTANCE_TYPE }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Configure temporary AWS credentials through GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
-          aws-region: ${{ secrets.AWS_REGION }}
-
-      - name: Deploy SageMaker inference endpoint (if requested)
-        if: ${{ inputs.deploy_sagemaker_inference }}
-        env:
-          SERVICE: inference
-          IMAGE_URI: ${{ needs.push-ecr.outputs.inference_image_uri }}
-          RERANKER_LOGITS_MODE: ${{ vars.RERANKER_LOGITS_MODE || 'last_token_logits' }}
-          RAG_RERANK_BATCH_SIZE: ${{ vars.RAG_RERANK_BATCH_SIZE || '8' }}
-          RAG_RERANK_MAX_BATCH_TOKENS: ${{ vars.RAG_RERANK_MAX_BATCH_TOKENS || '16384' }}
-          QWEN_EMBEDDING_BATCH_SIZE: ${{ vars.QWEN_EMBEDDING_BATCH_SIZE || '16' }}
-          QWEN_EMBEDDING_MAX_BATCH_TOKENS: ${{ vars.QWEN_EMBEDDING_MAX_BATCH_TOKENS || '16384' }}
-          GPU_MAX_CONCURRENT_REQUESTS: ${{ vars.GPU_MAX_CONCURRENT_REQUESTS || '1' }}
-          GPU_MAX_QUEUED_REQUESTS: ${{ vars.GPU_MAX_QUEUED_REQUESTS || '32' }}
-          GPU_QUEUE_WAIT_SECONDS: ${{ vars.GPU_QUEUE_WAIT_SECONDS || '15.0' }}
-        run: ./scripts/deploy.sh
-
-      - name: Deploy ECS Fargate CPU service with immutable image digest (preserving Redis sidecar)
-        env:
-          IMAGE_URI: ${{ needs.push-ecr.outputs.cpu_image_uri }}
-        run: ./scripts/deploy-ecs.sh
-
-  smoke-test:
-    name: Production Smoke Test
-    needs: deploy-production
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
-    permissions:
-      contents: read
-      id-token: write
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    environment: production
-    env:
-      AWS_REGION: ${{ secrets.AWS_REGION }}
-      BACKEND_API_URL: ${{ secrets.BACKEND_API_URL }}
-      PROXY_SHARED_SECRET: ${{ secrets.PROXY_SHARED_SECRET }}
-      SAGEMAKER_INFERENCE_ENDPOINT_NAME: ${{ secrets.SAGEMAKER_INFERENCE_ENDPOINT_NAME }}
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Configure temporary AWS credentials through GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_GITHUB_ROLE_ARN }}
-          aws-region: ${{ secrets.AWS_REGION }}
-
-      - name: Verify CloudFront HTTPS health and proxy-authenticated route
+      - name: Publish immutable ECR image URIs for local Terraform deployment
         run: |
-          curl --fail --silent --show-error "${BACKEND_API_URL%/}/api/health"
-          unauth_code="$(curl --silent --output /dev/null --write-out '%{http_code}' \
-            -H 'X-Session-Id: ci-smoke-session-1' \
-            "${BACKEND_API_URL%/}/api/repos")"
-          test "$unauth_code" = "403"
-          curl --fail --silent --show-error \
-            -H 'X-Session-Id: ci-smoke-session-1' \
-            -H "X-Proxy-Secret: ${PROXY_SHARED_SECRET}" \
-            "${BACKEND_API_URL%/}/api/repos" >/dev/null
-
-      - name: Verify SageMaker inference endpoint (if deployed)
-        if: ${{ inputs.deploy_sagemaker_inference }}
-        run: ./scripts/test-inference-endpoint.sh
+          {
+            echo "### Published Immutable ECR Images"
+            echo "- \`cpu_image_uri\`: \`${{ steps.push-cpu.outputs.image_uri }}\`"
+            echo "- \`inference_image_uri\`: \`${{ steps.push-inference.outputs.image_uri }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

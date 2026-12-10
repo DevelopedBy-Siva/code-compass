@@ -1,0 +1,18 @@
+aws_region            = "us-east-2"
+environment           = "prod"
+vpc_id                = "vpc-055ec1a79925e409f"
+public_subnet_ids     = ["subnet-098ab2d13ff8c5d70", "subnet-0d4371b686b526ad7"]
+private_subnet_cidrs  = ["172.31.48.0/24", "172.31.49.0/24"]
+github_repository     = "DevelopedBy-Siva/code-compass"
+cors_origins          = "https://your-app.vercel.app"
+qdrant_url            = "https://your-cluster.us-east.aws.cloud.qdrant.io"
+bedrock_model_id      = "qwen.qwen3-coder-30b-a3b-v1:0"
+alert_email           = "you@example.com"
+
+# Stage B (GPU Inference): keep false during Stage A bootstrap; set true with published ECR digest.
+enable_sagemaker_endpoint = false
+inference_image_uri       = ""
+
+# Stage C (ECS Application + Redis Sidecar): keep false until secrets, SageMaker, and CPU image are ready.
+enable_ecs_service = false
+cpu_image_uri      = ""
