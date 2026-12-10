@@ -1,8 +1,9 @@
 import os
 import statistics
 import time
-from typing import Dict, List, Optional, Tuple
-from uuid import uuid4
+from datetime import datetime
+from typing import Dict, List, Optional, Set, Tuple
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import numpy as np
 from qdrant_client import QdrantClient, models
@@ -116,6 +117,7 @@ class QdrantVectorStore:
             "repository_key": models.PayloadSchemaType.KEYWORD,
             "cache_generation": models.PayloadSchemaType.KEYWORD,
             "cache_ready": models.PayloadSchemaType.BOOL,
+            "source_revision": models.PayloadSchemaType.KEYWORD,
         }
         for field_name, field_schema in required_indexes.items():
             if field_name in payload_schema:
@@ -179,7 +181,22 @@ class QdrantVectorStore:
             raise ValueError(f"Embeddings contain NaN or Infinity values at rows: {bad_rows}")
 
         self._require_collection()
-        ids = [str(uuid4()) for _ in metadata]
+        ids: List[str] = []
+        for idx, meta in enumerate(metadata):
+            repo_key = str(meta.get("repository_key") or "")
+            generation = str(meta.get("cache_generation") or "")
+            chunk_hash = str(meta.get("chunk_hash") or "")
+            if repo_key and generation:
+                ids.append(
+                    str(
+                        uuid5(
+                            NAMESPACE_URL,
+                            f"{repo_key}:{generation}:{idx}:{chunk_hash}",
+                        )
+                    )
+                )
+            else:
+                ids.append(str(uuid4()))
         total_points = len(ids)
         request_profiles = []
         upload_started_at = time.perf_counter()
@@ -253,11 +270,18 @@ class QdrantVectorStore:
         if not self._collection_ready and not self._ensure_collection():
             return []
 
+        target_generation = generation
+        if target_generation is None and ready_only:
+            summary = self.get_repository_index_summary(repository_key)
+            if summary is None:
+                return []
+            target_generation = summary["cache_generation"]
+
         chunks = []
         offset = None
         repository_filter = self._repository_filter(
             repository_key,
-            generation=generation,
+            generation=target_generation,
             ready_only=ready_only,
         )
 
@@ -287,37 +311,17 @@ class QdrantVectorStore:
 
         return chunks
 
-    def get_repository_index_summary(self, repository_key: str) -> Optional[dict]:
-        """Return authoritative committed index metadata for a repository from Qdrant."""
-        if not self._collection_ready and not self._ensure_collection():
-            return None
-        ready_filter = self._repository_filter(repository_key, ready_only=True)
-        records, _ = self.client.scroll(
-            collection_name=self.collection_name,
-            scroll_filter=ready_filter,
-            limit=1,
-            with_payload=True,
-            with_vectors=False,
-        )
-        if not records:
-            return None
-        payload = dict(records[0].payload or {})
+    def _summarize_generation_payload(
+        self,
+        repository_key: str,
+        payload: dict,
+        chunk_count: int,
+    ) -> Optional[dict]:
         generation = str(payload.get("cache_generation") or "")
-        if not generation:
+        if not generation or chunk_count <= 0:
             return None
-        gen_filter = self._repository_filter(
-            repository_key,
-            generation=generation,
-            ready_only=True,
-        )
-        chunk_count = int(
-            self.client.count(
-                collection_name=self.collection_name,
-                count_filter=gen_filter,
-                exact=True,
-            ).count
-        )
-        if chunk_count <= 0:
+        expected_chunks = int(payload.get("repo_chunk_count") or 0)
+        if expected_chunks > 0 and chunk_count != expected_chunks:
             return None
         return {
             "repository_key": repository_key,
@@ -325,14 +329,154 @@ class QdrantVectorStore:
             "source_revision": str(payload.get("source_revision") or "") or None,
             "branch": str(payload.get("branch") or "") or None,
             "indexed_at": str(payload.get("indexed_at") or "") or None,
+            "activated_at": str(payload.get("activated_at") or payload.get("indexed_at") or "") or None,
             "index_config_signature": str(payload.get("index_config_signature") or "") or None,
+            "chunking_config_version": str(payload.get("chunking_config_version") or "") or None,
+            "embedding_model_revision": str(payload.get("embedding_model_revision") or "") or None,
             "owner": str(payload.get("owner") or "") or None,
             "repository_name": str(payload.get("repository_name") or "") or None,
             "source_url": str(payload.get("source_url") or "") or None,
             "file_count": int(payload.get("repo_file_count") or 0),
-            "chunk_count": chunk_count,
+            "chunk_count": int(chunk_count),
             "status": "indexed",
         }
+
+    def list_ready_generations(
+        self,
+        repository_key: str,
+        *,
+        source_revision: Optional[str] = None,
+        max_scan: int = 12,
+    ) -> List[dict]:
+        """Discover verified completed generations for repository_key in O(generations) Qdrant calls."""
+        if not self._collection_ready and not self._ensure_collection():
+            return []
+
+        seen_generations: List[str] = []
+        summaries: List[dict] = []
+        total_ready_remaining: Optional[int] = None
+
+        for _ in range(max(1, max_scan)):
+            scan_filter = self._repository_filter(
+                repository_key,
+                source_revision=source_revision,
+                ready_only=True,
+                exclude_generations=seen_generations or None,
+            )
+            records, _ = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=scan_filter,
+                limit=1,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not records:
+                break
+            payload = dict(records[0].payload or {})
+            generation = str(payload.get("cache_generation") or "")
+            if not generation:
+                break
+            seen_generations.append(generation)
+            gen_filter = self._repository_filter(
+                repository_key,
+                generation=generation,
+                ready_only=True,
+            )
+            chunk_count = int(
+                self.client.count(
+                    collection_name=self.collection_name,
+                    count_filter=gen_filter,
+                    exact=True,
+                ).count
+            )
+            summary = self._summarize_generation_payload(repository_key, payload, chunk_count)
+            if summary is not None:
+                summaries.append(summary)
+
+            if total_ready_remaining is None:
+                total_ready_remaining = int(
+                    self.client.count(
+                        collection_name=self.collection_name,
+                        count_filter=self._repository_filter(
+                            repository_key,
+                            source_revision=source_revision,
+                            ready_only=True,
+                        ),
+                        exact=True,
+                    ).count
+                )
+            total_ready_remaining -= chunk_count
+            if total_ready_remaining <= 0:
+                break
+
+        summaries.sort(
+            key=lambda item: (
+                item.get("indexed_at") or "",
+                item.get("activated_at") or "",
+                item.get("cache_generation") or "",
+            ),
+            reverse=True,
+        )
+        return summaries
+
+    def get_repository_index_summary(
+        self,
+        repository_key: str,
+        *,
+        source_revision: Optional[str] = None,
+        generation: Optional[str] = None,
+    ) -> Optional[dict]:
+        """Return authoritative committed index metadata for a repository/commit/generation from Qdrant."""
+        if not self._collection_ready and not self._ensure_collection():
+            return None
+        if generation is not None:
+            gen_filter = self._repository_filter(
+                repository_key,
+                generation=generation,
+                source_revision=source_revision,
+                ready_only=True,
+            )
+            records, _ = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=gen_filter,
+                limit=1,
+                with_payload=True,
+                with_vectors=False,
+            )
+            if not records:
+                return None
+            payload = dict(records[0].payload or {})
+            chunk_count = int(
+                self.client.count(
+                    collection_name=self.collection_name,
+                    count_filter=gen_filter,
+                    exact=True,
+                ).count
+            )
+            return self._summarize_generation_payload(repository_key, payload, chunk_count)
+
+        if source_revision:
+            try:
+                commit_matches = self.list_ready_generations(
+                    repository_key,
+                    source_revision=source_revision,
+                )
+            except Exception as exc:
+                # Read-only strict-mode collections may lack source_revision payload index
+                # prior to writable ECS startup; fall back to repository scan + Python match.
+                if "source_revision" not in str(exc):
+                    raise
+                commit_matches = [
+                    item
+                    for item in self.list_ready_generations(repository_key)
+                    if (item.get("source_revision") or "").lower()
+                    == source_revision.lower()
+                ]
+            if commit_matches:
+                return commit_matches[0]
+
+        all_ready = self.list_ready_generations(repository_key)
+        return all_ready[0] if all_ready else None
 
     def get_vectors_by_ids(self, point_ids: List[str]) -> Dict[str, np.ndarray]:
         """Fetch existing vectors from Qdrant by point ID in bounded batches."""
@@ -428,14 +572,31 @@ class QdrantVectorStore:
         profile_observe("qdrant.query_points.returned_points", len(hits))
         return hits
 
+    def get_collection_capacity_info(self, max_points: int = 180_000) -> dict:
+        stats = self.get_stats()
+        total = int(stats.get("total_vectors") or 0)
+        cap = max(1, int(max_points))
+        return {
+            "total_vectors": total,
+            "max_collection_points": cap,
+            "utilization_ratio": round(total / cap, 4),
+            "headroom_points": max(0, cap - total),
+            "near_capacity": total >= int(cap * 0.85),
+        }
+
     def activate_repository_generation(
         self,
         repository_key: str,
         generation: str,
         *,
         expected_count: Optional[int] = None,
-    ) -> None:
-        """Publish one complete generation, then remove every older generation."""
+        expected_source_revision: Optional[str] = None,
+        retain_previous_generations: int = 0,
+        protected_generations: Optional[Set[str]] = None,
+        max_collection_points: int = 180_000,
+        prune_old_generations: bool = True,
+    ) -> dict:
+        """Publish one complete generation after verification; prune older generations only when enabled."""
         self._require_writable()
         self._require_collection()
         generation_filter = self._repository_filter(
@@ -443,11 +604,13 @@ class QdrantVectorStore:
             generation=generation,
             ready_only=False,
         )
-        staged_count = self.client.count(
-            collection_name=self.collection_name,
-            count_filter=generation_filter,
-            exact=True,
-        ).count
+        staged_count = int(
+            self.client.count(
+                collection_name=self.collection_name,
+                count_filter=generation_filter,
+                exact=True,
+            ).count
+        )
         if staged_count <= 0:
             raise RuntimeError("Cannot activate an empty repository index")
         if expected_count is not None and staged_count != int(expected_count):
@@ -456,22 +619,118 @@ class QdrantVectorStore:
                 f"expected {expected_count}, found {staged_count}"
             )
 
+        activated_at = datetime.utcnow().isoformat()
         self.client.set_payload(
             collection_name=self.collection_name,
-            payload={"cache_ready": True},
+            payload={"cache_ready": True, "activated_at": activated_at},
             points=generation_filter,
             wait=True,
         )
-        self.client.delete(
-            collection_name=self.collection_name,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(
-                    must=[self._match("repository_key", repository_key)],
-                    must_not=[self._match("cache_generation", generation)],
-                )
-            ),
-            wait=True,
+        verified_ready_count = int(
+            self.client.count(
+                collection_name=self.collection_name,
+                count_filter=self._repository_filter(
+                    repository_key,
+                    generation=generation,
+                    ready_only=True,
+                ),
+                exact=True,
+            ).count
         )
+        if verified_ready_count != staged_count:
+            raise RuntimeError(
+                f"Generation {generation} readiness verification failed: "
+                f"expected {staged_count}, ready {verified_ready_count}"
+            )
+
+        summary = self.get_repository_index_summary(
+            repository_key,
+            generation=generation,
+        )
+        if summary is None or summary.get("cache_generation") != generation:
+            raise RuntimeError(
+                f"Generation {generation} identity verification failed after activation"
+            )
+        if (
+            expected_source_revision
+            and summary.get("source_revision")
+            and summary["source_revision"].lower() != expected_source_revision.lower()
+        ):
+            raise RuntimeError(
+                f"Generation {generation} commit mismatch: expected {expected_source_revision}, "
+                f"found {summary.get('source_revision')}"
+            )
+
+        capacity = self.get_collection_capacity_info(max_collection_points)
+        if capacity["near_capacity"]:
+            startup_logger.warning(
+                "Qdrant collection near capacity (%s/%s vectors)",
+                capacity["total_vectors"],
+                capacity["max_collection_points"],
+            )
+        if not prune_old_generations:
+            return {
+                "activated_generation": generation,
+                "verified_count": verified_ready_count,
+                "retained_generations": [generation],
+                "deleted_generations": [],
+                "capacity": capacity,
+                "auto_cleanup_enabled": False,
+            }
+
+        retain_extra = max(0, int(retain_previous_generations))
+        if capacity["near_capacity"]:
+            retain_extra = 0
+
+        if retain_extra == 0 and not protected_generations:
+            self.client.delete(
+                collection_name=self.collection_name,
+                points_selector=models.FilterSelector(
+                    filter=models.Filter(
+                        must=[self._match("repository_key", repository_key)],
+                        must_not=[self._match("cache_generation", generation)],
+                    )
+                ),
+                wait=True,
+            )
+            return {
+                "activated_generation": generation,
+                "verified_count": verified_ready_count,
+                "retained_generations": [generation],
+                "deleted_generations": [],
+                "capacity": capacity,
+            }
+
+        protected = set(protected_generations or ())
+        protected.add(generation)
+        existing = self.list_ready_generations(repository_key)
+        other_gens = [
+            item["cache_generation"]
+            for item in existing
+            if item["cache_generation"] != generation
+        ]
+        keep_gens = set(protected)
+        for gen in other_gens:
+            if len([g for g in keep_gens if g != generation]) >= retain_extra and gen not in protected:
+                continue
+            if gen in protected:
+                keep_gens.add(gen)
+            elif len([g for g in keep_gens if g != generation and g not in protected]) < retain_extra:
+                keep_gens.add(gen)
+
+        deleted: List[str] = []
+        for gen in other_gens:
+            if gen not in keep_gens:
+                self.remove_generation(repository_key, gen)
+                deleted.append(gen)
+
+        return {
+            "activated_generation": generation,
+            "verified_count": verified_ready_count,
+            "retained_generations": sorted(keep_gens),
+            "deleted_generations": deleted,
+            "capacity": capacity,
+        }
 
     def remove_generation(self, repository_key: str, generation: str) -> None:
         self._require_writable()
@@ -536,14 +795,23 @@ class QdrantVectorStore:
         repository_key: str,
         generation: Optional[str] = None,
         ready_only: bool = True,
+        source_revision: Optional[str] = None,
+        exclude_generations: Optional[List[str]] = None,
     ) -> models.Filter:
         must = [cls._match("repository_key", repository_key)]
         if generation is not None:
             must.append(cls._match("cache_generation", generation))
+        if source_revision is not None:
+            must.append(cls._match("source_revision", source_revision))
         if ready_only:
             must.append(cls._match("cache_ready", True))
+        must_not = [
+            cls._match("cache_generation", excluded)
+            for excluded in (exclude_generations or ())
+        ]
         return models.Filter(
             must=must,
+            must_not=must_not or None,
         )
 
     @staticmethod

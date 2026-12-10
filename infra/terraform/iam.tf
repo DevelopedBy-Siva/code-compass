@@ -80,6 +80,61 @@ resource "aws_iam_role_policy" "ecs_task_runtime" {
   })
 }
 
+resource "aws_iam_role_policy" "ecs_task_s3_artifacts" {
+  count = var.enable_s3_index_artifacts ? 1 : 0
+  name  = "ReadWriteS3IndexArtifacts"
+  role  = aws_iam_role.ecs_task.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "s3:GetObject",
+          "s3:PutObject",
+        ]
+        Resource = "${local.s3_index_bucket_arn}/${var.s3_index_prefix}/*"
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = local.s3_index_bucket_arn
+        Condition = {
+          StringLike = {
+            "s3:prefix" = ["${var.s3_index_prefix}/*"]
+          }
+        }
+      },
+    ]
+  })
+}
+
+resource "aws_iam_role_policy" "ecs_task_scale_in_protection" {
+  count = var.enable_ecs_scale_in_protection ? 1 : 0
+  name  = "ManageEcsTaskScaleInProtection"
+  role  = aws_iam_role.ecs_task.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect = "Allow"
+        Action = [
+          "ecs:UpdateTaskProtection",
+          "ecs:GetTaskProtection",
+        ]
+        Resource = "*"
+        Condition = {
+          ArnEquals = {
+            "ecs:cluster" = aws_ecs_cluster.main.arn
+          }
+        }
+      },
+    ]
+  })
+}
+
 resource "aws_iam_role" "sagemaker_execution" {
   name = "${local.name_prefix}-sagemaker-role"
 

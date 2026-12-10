@@ -78,3 +78,23 @@ output "redis_ec2_instance_id" {
 output "redis_ec2_private_ip" {
   value = var.enable_redis_ec2 ? aws_instance.redis[0].private_ip : ""
 }
+
+output "sagemaker_capacity_target_resource_id" {
+  value = var.enable_sagemaker_endpoint && (var.enable_sagemaker_capacity_target || var.enable_sagemaker_autoscaling) ? aws_appautoscaling_target.sagemaker[0].resource_id : ""
+}
+
+output "ecs_capacity_target_resource_id" {
+  value = var.enable_ecs_service && var.enable_ecs_autoscaling ? aws_appautoscaling_target.ecs[0].resource_id : ""
+}
+
+output "s3_index_artifact_bucket_name" {
+  value = var.enable_s3_index_artifacts ? aws_s3_bucket.index_artifacts[0].id : ""
+}
+
+output "s3_index_artifact_bucket_arn" {
+  value = local.s3_index_bucket_arn
+}
+
+output "s3_vpc_endpoint_id" {
+  value = var.enable_s3_index_artifacts && var.enable_s3_vpc_endpoint ? aws_vpc_endpoint.s3[0].id : ""
+}

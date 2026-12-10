@@ -78,8 +78,14 @@ class FastBM25Index:
         self.b = float(b)
         self.epsilon = float(epsilon)
         self.corpus_size = len(corpus_tokens)
-        self.idf: Dict[str, float] = {}
-        self.postings: Dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._idf_dict: Dict[str, float] = {}
+        self._postings_dict: Dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._vocab_list: Optional[List[str]] = None
+        self._vocab_to_id: Optional[Dict[str, int]] = None
+        self._idf_arr: Optional[np.ndarray] = None
+        self._indptr: Optional[np.ndarray] = None
+        self._doc_ids: Optional[np.ndarray] = None
+        self._tfs: Optional[np.ndarray] = None
 
         if self.corpus_size == 0:
             self.avgdl = 0.0
@@ -118,30 +124,170 @@ class FastBM25Index:
         for word, docs in token_docs.items():
             df = len(docs)
             idf = math.log(self.corpus_size - df + 0.5) - math.log(df + 0.5)
-            self.idf[word] = idf
+            self._idf_dict[word] = idf
             idf_sum += idf
             if idf < 0.0:
                 negative_idfs.append(word)
-            self.postings[word] = (
+            self._postings_dict[word] = (
                 np.asarray(docs, dtype=np.int32),
                 np.asarray(token_tfs[word], dtype=np.float64),
             )
 
-        average_idf = idf_sum / len(self.idf)
+        average_idf = idf_sum / len(self._idf_dict)
         eps = self.epsilon * average_idf
         for word in negative_idfs:
-            self.idf[word] = eps
+            self._idf_dict[word] = eps
+
+    @property
+    def idf(self) -> Dict[str, float]:
+        if self._idf_dict is None and self._vocab_list is not None and self._idf_arr is not None:
+            self._idf_dict = {
+                word: float(self._idf_arr[idx])
+                for idx, word in enumerate(self._vocab_list)
+            }
+        return self._idf_dict if self._idf_dict is not None else {}
+
+    @property
+    def postings(self) -> Dict[str, tuple[np.ndarray, np.ndarray]]:
+        if (
+            self._postings_dict is None
+            and self._vocab_list is not None
+            and self._indptr is not None
+            and self._doc_ids is not None
+            and self._tfs is not None
+        ):
+            rebuilt: Dict[str, tuple[np.ndarray, np.ndarray]] = {}
+            for idx, word in enumerate(self._vocab_list):
+                s = int(self._indptr[idx])
+                e = int(self._indptr[idx + 1])
+                rebuilt[word] = (
+                    self._doc_ids[s:e],
+                    self._tfs[s:e].astype(np.float64, copy=False),
+                )
+            self._postings_dict = rebuilt
+        return self._postings_dict if self._postings_dict is not None else {}
+
+    def to_csr_arrays(self) -> tuple[List[str], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
+        """Serialize BM25 structures into safe CSR NumPy arrays (no pickle)."""
+        meta = {
+            "k1": self.k1,
+            "b": self.b,
+            "epsilon": self.epsilon,
+            "corpus_size": int(self.corpus_size),
+            "avgdl": float(self.avgdl),
+        }
+        if (
+            self._vocab_list is not None
+            and self._idf_arr is not None
+            and self._indptr is not None
+            and self._doc_ids is not None
+            and self._tfs is not None
+        ):
+            return (
+                list(self._vocab_list),
+                self._idf_arr,
+                self.doc_norm,
+                self._indptr,
+                self._doc_ids,
+                self._tfs,
+                meta,
+            )
+
+        vocab = list(self._idf_dict.keys())
+        idf_arr = np.array([self._idf_dict[w] for w in vocab], dtype=np.float64)
+        indptr = np.empty(len(vocab) + 1, dtype=np.int64)
+        indptr[0] = 0
+        doc_parts = []
+        tf_parts = []
+        offset = 0
+        for idx, word in enumerate(vocab):
+            docs, tfs = self._postings_dict[word]
+            doc_parts.append(np.asarray(docs, dtype=np.int32))
+            tf_parts.append(np.asarray(tfs, dtype=np.uint32))
+            offset += len(docs)
+            indptr[idx + 1] = offset
+        doc_ids = np.concatenate(doc_parts) if doc_parts else np.zeros(0, dtype=np.int32)
+        tfs_arr = np.concatenate(tf_parts) if tf_parts else np.zeros(0, dtype=np.uint32)
+        return vocab, idf_arr, self.doc_norm, indptr, doc_ids, tfs_arr, meta
+
+    @classmethod
+    def from_csr_arrays(
+        cls,
+        vocab: List[str],
+        idf_arr: np.ndarray,
+        doc_norm: np.ndarray,
+        indptr: np.ndarray,
+        doc_ids: np.ndarray,
+        tfs_arr: np.ndarray,
+        meta: dict,
+    ) -> "FastBM25Index":
+        """Reconstruct a zero-copy CSR-backed FastBM25Index without re-tokenizing."""
+        obj = cls.__new__(cls)
+        obj.k1 = float(meta["k1"])
+        obj.b = float(meta["b"])
+        obj.epsilon = float(meta["epsilon"])
+        obj.corpus_size = int(meta["corpus_size"])
+        obj.avgdl = float(meta["avgdl"])
+        obj.doc_norm = np.asarray(doc_norm, dtype=np.float64)
+        obj._vocab_list = list(vocab)
+        obj._vocab_to_id = {word: idx for idx, word in enumerate(obj._vocab_list)}
+        obj._idf_arr = np.asarray(idf_arr, dtype=np.float64)
+        obj._indptr = np.asarray(indptr, dtype=np.int64)
+        obj._doc_ids = np.asarray(doc_ids, dtype=np.int32)
+        obj._tfs = np.asarray(tfs_arr, dtype=np.uint32)
+        obj._idf_dict = None
+        obj._postings_dict = None
+        return obj
+
+    def estimated_bytes(self) -> int:
+        if self._vocab_to_id is not None:
+            total = int(self.doc_norm.nbytes)
+            for arr in (self._idf_arr, self._indptr, self._doc_ids, self._tfs):
+                if arr is not None:
+                    total += int(arr.nbytes)
+            total += sum(len(tok) + 64 for tok in (self._vocab_list or ()))
+            return total
+        total = int(self.doc_norm.nbytes)
+        for docs, tfs in self._postings_dict.values():
+            total += int(docs.nbytes) + int(tfs.nbytes) + 96
+        total += sum(len(tok) + 48 for tok in self._idf_dict)
+        return total
 
     def get_scores(self, tokens: List[str]) -> np.ndarray:
         scores = np.zeros(self.corpus_size, dtype=np.float64)
         if self.corpus_size == 0 or not tokens or self.avgdl == 0.0:
             return scores
         k1_plus_1 = self.k1 + 1.0
+        if self._vocab_to_id is not None and self._idf_arr is not None:
+            vocab_to_id = self._vocab_to_id
+            idf_arr = self._idf_arr
+            indptr = self._indptr
+            doc_ids = self._doc_ids
+            tfs = self._tfs
+            doc_norm = self.doc_norm
+            for token, query_count in Counter(tokens).items():
+                tid = vocab_to_id.get(token)
+                if tid is None:
+                    continue
+                idf = float(idf_arr[tid])
+                if not idf:
+                    continue
+                s = int(indptr[tid])
+                e = int(indptr[tid + 1])
+                doc_indices = doc_ids[s:e]
+                term_freqs = tfs[s:e]
+                scores[doc_indices] += (
+                    (query_count * idf)
+                    * (term_freqs * k1_plus_1)
+                    / (term_freqs + doc_norm[doc_indices])
+                )
+            return scores
+
         for token, query_count in Counter(tokens).items():
-            idf = self.idf.get(token)
+            idf = self._idf_dict.get(token)
             if not idf:
                 continue
-            doc_indices, term_freqs = self.postings[token]
+            doc_indices, term_freqs = self._postings_dict[token]
             scores[doc_indices] += (
                 (query_count * idf)
                 * (term_freqs * k1_plus_1)
@@ -274,6 +420,7 @@ class HybridSearchEngine:
         top_k: int = 12,
         repo_id: Optional[int] = None,
         generation: Optional[str] = None,
+        bm25_index: Optional[FastBM25Index] = None,
     ) -> List[dict]:
         if not chunks:
             return []
@@ -282,11 +429,11 @@ class HybridSearchEngine:
         if not tokens:
             return []
 
-        bm25 = None
+        bm25 = bm25_index
         source_chunks = chunks
-        cache_hit = False
+        cache_hit = bm25 is not None
 
-        if repo_id is not None:
+        if bm25 is None and repo_id is not None:
             with self._index_lock:
                 cached = self._repo_indexes.get(repo_id)
             if (

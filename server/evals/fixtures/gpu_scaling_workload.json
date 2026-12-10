@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "description": "Fixed, replayable GPU scaling baseline workload for SageMaker inference endpoint (1x vs 2x ml.g5.xlarge comparison).",
+  "embedding_workload": {
+    "action": "embed_batch",
+    "batch_size": 16,
+    "texts": [
+      "def verify_proxy_secret(x_proxy_secret: str | None, configured_secret: str | None) -> None:\n    if configured_secret:\n        if not x_proxy_secret or not hmac.compare_digest(x_proxy_secret.strip(), configured_secret):\n            raise HTTPException(status_code=403, detail='Forbidden')\n",
+      "class FastBM25Index:\n    def __init__(self, corpus_tokens: list[list[str]], k1: float = 1.5, b: float = 0.75):\n        self.corpus_size = len(corpus_tokens)\n        self.k1 = k1\n        self.b = b\n",
+      "def reciprocal_rank_fusion(ranked_lists: list[list[dict]], k: int = 60) -> list[dict]:\n    scores = defaultdict(float)\n    for results in ranked_lists:\n        for rank, item in enumerate(results, start=1):\n            scores[item['id']] += 1.0 / (k + rank)\n    return sorted(scores.items(), key=lambda pair: pair[1], reverse=True)\n",
+      "export function buildUpstreamHeaders({ method, sessionId, sharedSecret, streaming = false }) {\n  const headers = { accept: streaming ? 'text/event-stream' : 'application/json', 'x-proxy-secret': sharedSecret };\n  if (sessionId) headers['x-session-id'] = sessionId;\n  if (method === 'POST') headers['content-type'] = 'application/json';\n  return headers;\n}\n",
+      "resource \"aws_sagemaker_endpoint\" \"inference\" {\n  name = var.sagemaker_endpoint_name\n  endpoint_config_name = aws_sagemaker_endpoint_configuration.inference[0].name\n  lifecycle { create_before_destroy = false }\n}\n",
+      "def get_query_embedding(self, cache_key: str, *, expected_dim: int) -> Optional[np.ndarray]:\n    raw = self._client.get(cache_key)\n    if raw is None:\n        return None\n    vector = np.frombuffer(raw, dtype=_VECTOR_DTYPE).astype('float32', copy=True)\n    return vector if vector.shape[0] == expected_dim else None\n",
+      "async def event_stream():\n    while True:\n        if await request.is_disconnected():\n            cancel_event.set()\n            break\n        event_type, payload = await asyncio.wait_for(event_queue.get(), timeout=0.5)\n        yield _encode_sse_frame(event_type, payload or {})\n",
+      "def _attach_citations(answer_text: str, sources: list[dict]) -> tuple[str, list[dict]]:\n    ordered = []\n    for idx in sorted(set(int(m) for m in re.findall(r'\\[(\\d+)\\]', answer_text))):\n        if 1 <= idx <= len(sources):\n            ordered.append(sources[idx - 1])\n    return answer_text.strip(), ordered\n",
+      "def _score_relevance_batch(self, query: str, documents: list[str]) -> list[float]:\n    max_batch_tokens = max(1, int(os.getenv('RAG_RERANK_MAX_BATCH_TOKENS', '16384')))\n    sorted_pairs = sorted(enumerate(documents), key=lambda pair: len(pair[1]))\n    return [0.5 for _ in sorted_pairs]\n",
+      "def iter_source_files(self, repo_path: Path) -> list[Path]:\n    files = []\n    for root, dirs, filenames in os.walk(repo_path):\n        dirs[:] = [d for d in dirs if d not in IGNORED_DIRS]\n        for name in filenames:\n            files.append(Path(root) / name)\n    return files\n",
+      "def _enforce_rate_limit(bucket: str, session_id: str) -> None:\n    if not _RATE_LIMITER.allow(bucket, session_id, 120) or not _RATE_LIMITER.allow(f'{bucket}_global', '__global__', 300):\n        raise HTTPException(status_code=429, detail='Rate limit exceeded', headers={'Retry-After': '60'})\n",
+      "class _InferenceGate:\n    def acquire(self, *, priority: int) -> bool:\n        with self._cond:\n            head = self._peek_live_head()\n            if (head is None or priority < head[0]) and self._slots.acquire(blocking=False):\n                return True\n            return False\n",
+      "def get_repository_chunks(self, repository_key: str, generation: Optional[str] = None) -> list[dict]:\n    chunks = []\n    offset = None\n    while True:\n        records, next_offset = self.client.scroll(collection_name=self.collection_name, limit=512, offset=offset)\n        chunks.extend(r.payload for r in records)\n        if next_offset is None:\n            break\n        offset = next_offset\n    return chunks\n",
+      "def _normalize_history(history: list[object]) -> list[dict]:\n    normalized = []\n    for turn in history[-8:]:\n        role = getattr(turn, 'role', None) or turn.get('role')\n        content = (getattr(turn, 'content', None) or turn.get('content') or '').strip()\n        if role in {'user', 'assistant'} and content:\n            normalized.append({'role': role, 'content': content[:4000]})\n    return normalized\n",
+      "def _build_retrieval_query(self, rewritten_query: str, history: list[dict]) -> str:\n    expanded = self._expand_query_for_intent(rewritten_query)\n    return f'{rewritten_query} {expanded}'.strip() if expanded else rewritten_query\n",
+      "def _classify_bedrock_error(exc: Exception) -> str:\n    code = getattr(exc, 'response', {}).get('Error', {}).get('Code', '')\n    if code in {'ThrottlingException', 'ServiceUnavailableException'}:\n        return 'rate_limited'\n    return 'generation_error'\n"
+    ]
+  },
+  "reranking_workload": {
+    "action": "score_relevance_batch",
+    "pair_count": 16,
+    "query": "How does FastAPI SSE streaming handle client disconnects and cancellation?",
+    "documents": [
+      "server/server_app.py: async def event_stream(): checks await request.is_disconnected() on each poll tick, sets cancel_event, and breaks cleanly while waiting up to 2.0s for worker_task cleanup.",
+      "server/src/rag_system.py: answer_question_stream checks cancel_event.is_set() before status events, before Bedrock ConverseStream, and on every stream delta yielded from _stream_markdown_response.",
+      "ui/api/proxy.js: attaches res.on('close', onClose) to trigger abortController.abort() and calls reader.cancel() when the browser disconnects mid-stream.",
+      "server/src/rag_system.py: _stream_markdown_response iterates Bedrock ConverseStream events and yields {'type': 'cancelled'} as soon as cancel_event is set.",
+      "server/src/redis_cache.py: get_retrieval_result reads canonical SHA-256 hashed retrieval payloads from Redis with fail-open 1.0s socket timeout.",
+      "server/src/hybrid_search.py: FastBM25Index computes inverted posting array BM25 scores and selects top-k indices using np.partition.",
+      "server/src/vector_store.py: QdrantVectorStore.search queries dense cosine similarity filtered by repository_key, cache_generation, and cache_ready=True.",
+      "server/inference_app.py: _InferenceGate uses a bounded priority heap so interactive embed_text and score_relevance_batch calls preempt embed_batch.",
+      "infra/terraform/cloudfront_alb.tf: configures Managed-CachingDisabled, Managed-AllViewerExceptHostHeader, and origin_read_timeout = 120 seconds.",
+      "server/src/embeddings.py: EmbeddingGenerator extracts last-token pooled embeddings and normalizes vectors to unit L2 norm.",
+      "server/src/code_parser.py: Tree-sitter parser chunks Python, TypeScript, and JavaScript files by top-level functions and classes.",
+      "server/src/repo_fetcher.py: RepoFetcher clones GitHub repositories shallowly with GIT_TERMINAL_PROMPT=0 and enforces file size and total byte limits.",
+      "server/src/generation_context.py: assembles numbered [1]..[N] code snippets within token budgets before sending prompts to Bedrock.",
+      "server/src/config.py: Settings.from_env resolves secrets from AWS Secrets Manager ARNs when direct env vars are unset.",
+      "infra/terraform/redis.tf: runs redis:7.4.8-alpine on t4g.micro with --maxmemory 256mb --maxmemory-policy allkeys-lru and persistence disabled.",
+      "server/src/performance.py: PerformanceProfile uses contextvars to capture request-local span durations, CPU times, and counters."
+    ]
+  }
+}

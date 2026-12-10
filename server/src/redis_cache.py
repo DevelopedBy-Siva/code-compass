@@ -1,4 +1,4 @@
-"""Bounded, fail-open Redis cache and temporary job-state store."""
+"""Bounded Redis cache, temporary session/conversation store, and shared rate limiter."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import threading
 import time
 from collections import defaultdict
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 import redis
@@ -20,6 +20,44 @@ cache_logger = get_logger("error")
 
 CACHE_SCHEMA_VERSION = "1"
 _VECTOR_DTYPE = np.dtype("<f4")
+_CAS_MAX_RETRIES = 12
+
+_LUA_RELEASE_LEASE = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+  return redis.call('del', KEYS[1])
+end
+return 0
+"""
+
+_LUA_RENEW_LEASE = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+  return redis.call('expire', KEYS[1], tonumber(ARGV[2]))
+end
+return 0
+"""
+
+_LUA_SLIDING_RATE_LIMIT = """
+local cur_key = KEYS[1]
+local prev_key = KEYS[2]
+local limit = tonumber(ARGV[1])
+local elapsed_fraction = tonumber(ARGV[2])
+local ttl_seconds = tonumber(ARGV[3])
+local cur_count = tonumber(redis.call('get', cur_key) or '0')
+local prev_count = tonumber(redis.call('get', prev_key) or '0')
+local weighted = cur_count + prev_count * (1.0 - elapsed_fraction)
+if weighted >= limit then
+  return 0
+end
+local next_count = redis.call('incr', cur_key)
+if next_count == 1 then
+  redis.call('expire', cur_key, ttl_seconds)
+end
+return 1
+"""
+
+
+class RedisUnavailableError(RuntimeError):
+    """Raised when a state-dependent Redis operation fails due to Redis outage/timeout."""
 
 
 def canonical_hash(payload: Any) -> str:
@@ -47,6 +85,10 @@ class RedisCache:
         retrieval_ttl_seconds: int = 1800,
         repo_metadata_ttl_seconds: int = 3600,
         job_ttl_seconds: int = 3600,
+        session_ttl_seconds: int = 3600,
+        session_max_lifetime_seconds: int = 86400,
+        conversation_max_turns: int = 10,
+        conversation_max_chars: int = 24000,
         max_value_bytes: int = 1_048_576,
         max_connections: int = 16,
         ssl_ca_certs: Optional[str] = None,
@@ -59,7 +101,14 @@ class RedisCache:
         self.retrieval_ttl_seconds = max(1, int(retrieval_ttl_seconds))
         self.repo_metadata_ttl_seconds = max(1, int(repo_metadata_ttl_seconds))
         self.job_ttl_seconds = max(1, int(job_ttl_seconds))
+        self.session_ttl_seconds = max(1, int(session_ttl_seconds))
+        self.session_max_lifetime_seconds = max(
+            self.session_ttl_seconds, int(session_max_lifetime_seconds)
+        )
+        self.conversation_max_turns = max(1, int(conversation_max_turns))
+        self.conversation_max_chars = max(512, int(conversation_max_chars))
         self.max_value_bytes = max(1024, int(max_value_bytes))
+        self._cas_local_lock = threading.Lock()
 
         self._metrics_lock = threading.Lock()
         self._metrics: Dict[str, Dict[str, float]] = defaultdict(
@@ -200,8 +249,20 @@ class RedisCache:
     def _job_key(self, repository_key: str) -> str:
         return f"{self.namespace}:job:{canonical_hash(repository_key)}"
 
+    def _job_id_key(self, job_id: str) -> str:
+        return f"{self.namespace}:job:id:{canonical_hash(job_id)}"
+
     def _lease_key(self, repository_key: str) -> str:
         return f"{self.namespace}:lease:{canonical_hash(repository_key)}"
+
+    def _session_key(self, session_key: str) -> str:
+        return f"{self.namespace}:sess:{canonical_hash(session_key)}"
+
+    def _conversation_key(self, session_key: str, repo_id: int) -> str:
+        return f"{self.namespace}:conv:{canonical_hash(session_key)}:{int(repo_id)}"
+
+    def _rate_limit_key(self, bucket: str, key: str, window_id: int) -> str:
+        return f"{self.namespace}:rl:{bucket}:{canonical_hash(key)}:{window_id}"
 
     def get_query_embedding(
         self,
@@ -343,15 +404,28 @@ class RedisCache:
             self._record_error("retrieval", "invalidate", exc, started)
 
     def set_indexing_job(self, repository_key: str, job_payload: dict) -> bool:
-        return self._set_json(
+        ok = self._set_json(
             "job_state",
             self._job_key(repository_key),
             job_payload,
             ttl_seconds=self.job_ttl_seconds,
         )
+        job_id = str(job_payload.get("job_id") or "").strip()
+        if job_id:
+            self._set_json(
+                "job_state",
+                self._job_id_key(job_id),
+                job_payload,
+                ttl_seconds=self.job_ttl_seconds,
+            )
+        return ok
 
     def get_indexing_job(self, repository_key: str) -> Optional[dict]:
         data = self._get_json("job_state", self._job_key(repository_key))
+        return data if isinstance(data, dict) else None
+
+    def get_indexing_job_by_id(self, job_id: str) -> Optional[dict]:
+        data = self._get_json("job_state", self._job_id_key(job_id))
         return data if isinstance(data, dict) else None
 
     def acquire_indexing_lease(
@@ -380,20 +454,531 @@ class RedisCache:
             self._record_error("job_state", "acquire_lease", exc, started)
             return True
 
+    def renew_indexing_lease(
+        self,
+        repository_key: str,
+        owner_token: str,
+        *,
+        ttl_seconds: Optional[int] = None,
+    ) -> bool:
+        if self._client is None:
+            return True
+        started = time.perf_counter()
+        key = self._lease_key(repository_key)
+        lease_ttl = max(30, int(ttl_seconds or self.job_ttl_seconds))
+        try:
+            eval_fn = getattr(self._client, "eval", None)
+            if callable(eval_fn):
+                res = int(eval_fn(_LUA_RENEW_LEASE, 1, key, owner_token, str(lease_ttl)) or 0)
+            else:
+                current = self._client.get(key)
+                if current is not None and current.decode("utf-8", errors="ignore") == owner_token:
+                    res = 1 if self._client.expire(key, lease_ttl) else 0
+                else:
+                    res = 0
+            self._record_op("job_state", (time.perf_counter() - started) * 1000)
+            return bool(res)
+        except Exception as exc:
+            self._record_error("job_state", "renew_lease", exc, started)
+            return False
+
     def release_indexing_lease(self, repository_key: str, owner_token: str) -> bool:
         if self._client is None:
             return True
         started = time.perf_counter()
         key = self._lease_key(repository_key)
         try:
-            current = self._client.get(key)
-            if current is not None and current.decode("utf-8", errors="ignore") == owner_token:
-                self._client.delete(key)
+            eval_fn = getattr(self._client, "eval", None)
+            if callable(eval_fn):
+                eval_fn(_LUA_RELEASE_LEASE, 1, key, owner_token)
+            else:
+                current = self._client.get(key)
+                if current is not None and current.decode("utf-8", errors="ignore") == owner_token:
+                    self._client.delete(key)
             self._record_op("job_state", (time.perf_counter() - started) * 1000)
             return True
         except Exception as exc:
             self._record_error("job_state", "release_lease", exc, started)
             return False
+
+    def get_indexing_lease_owner(self, repository_key: str) -> Optional[str]:
+        if self._client is None:
+            return None
+        try:
+            raw = self._client.get(self._lease_key(repository_key))
+            if raw is None:
+                return None
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", errors="ignore")
+            return str(raw)
+        except Exception:
+            return None
+
+    def _effective_session_ttl(self, payload: dict, now: float) -> int:
+        hard_exp = float(payload.get("hard_expires_at") or (now + self.session_max_lifetime_seconds))
+        remaining = int(hard_exp - now)
+        if remaining <= 0:
+            return 0
+        return max(1, min(self.session_ttl_seconds, remaining))
+
+    def _cas_json_update(
+        self,
+        namespace: str,
+        key: str,
+        mutator: Callable[[Optional[dict], float], Optional[dict]],
+    ) -> Optional[dict]:
+        """Atomically read-modify-write a JSON object using WATCH/MULTI/EXEC."""
+        if self._client is None:
+            return None
+        pipeline_fn = getattr(self._client, "pipeline", None)
+        supports_watch = callable(pipeline_fn) and hasattr(self._client, "watch")
+
+        started = time.perf_counter()
+        try:
+            if supports_watch:
+                for _attempt in range(_CAS_MAX_RETRIES):
+                    now = time.time()
+                    pipe = self._client.pipeline(transaction=True)
+                    try:
+                        pipe.watch(key)
+                        raw = pipe.get(key)
+                        current = json.loads(raw.decode("utf-8")) if raw is not None else None
+                        if isinstance(current, dict):
+                            hard_exp = current.get("hard_expires_at")
+                            if hard_exp is not None and now >= float(hard_exp):
+                                current = None
+                        updated = mutator(current, now)
+                        if updated is None:
+                            pipe.unwatch()
+                            self._record_op(namespace, (time.perf_counter() - started) * 1000)
+                            return None
+                        ttl = self._effective_session_ttl(updated, now)
+                        if ttl <= 0:
+                            pipe.multi()
+                            pipe.delete(key)
+                            pipe.execute()
+                            self._record_op(namespace, (time.perf_counter() - started) * 1000)
+                            return None
+                        encoded = json.dumps(
+                            updated, ensure_ascii=False, separators=(",", ":")
+                        ).encode("utf-8")
+                        if len(encoded) > self.max_value_bytes:
+                            pipe.unwatch()
+                            self._inc(namespace, "skips")
+                            raise ValueError(
+                                f"State payload for {namespace} exceeds {self.max_value_bytes} bytes"
+                            )
+                        pipe.multi()
+                        pipe.set(key, encoded, ex=ttl)
+                        pipe.execute()
+                        elapsed_ms = (time.perf_counter() - started) * 1000
+                        self._record_op(namespace, elapsed_ms)
+                        self._inc(namespace, "writes")
+                        profile_duration_ms(f"cache.redis.set_{namespace}_ms", elapsed_ms)
+                        return updated
+                    except redis.exceptions.WatchError:
+                        continue
+                    finally:
+                        try:
+                            pipe.reset()
+                        except Exception:
+                            pass
+                raise RedisUnavailableError(
+                    f"Concurrent update contention exceeded retries for {namespace}"
+                )
+
+            # Fallback for minimal fake clients without WATCH/MULTI (test doubles only).
+            with self._cas_local_lock:
+                now = time.time()
+                raw = self._client.get(key)
+                current = json.loads(raw.decode("utf-8")) if raw is not None else None
+                if isinstance(current, dict):
+                    hard_exp = current.get("hard_expires_at")
+                    if hard_exp is not None and now >= float(hard_exp):
+                        current = None
+                updated = mutator(current, now)
+                if updated is None:
+                    self._record_op(namespace, (time.perf_counter() - started) * 1000)
+                    return None
+                ttl = self._effective_session_ttl(updated, now)
+                if ttl <= 0:
+                    self._client.delete(key)
+                    self._record_op(namespace, (time.perf_counter() - started) * 1000)
+                    return None
+                encoded = json.dumps(
+                    updated, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
+                if len(encoded) > self.max_value_bytes:
+                    self._inc(namespace, "skips")
+                    raise ValueError(
+                        f"State payload for {namespace} exceeds {self.max_value_bytes} bytes"
+                    )
+                self._client.set(key, encoded, ex=ttl)
+                elapsed_ms = (time.perf_counter() - started) * 1000
+                self._record_op(namespace, elapsed_ms)
+                self._inc(namespace, "writes")
+                return updated
+        except (RedisUnavailableError, ValueError):
+            raise
+        except Exception as exc:
+            self._record_error(namespace, "cas", exc, started)
+            raise RedisUnavailableError(f"Redis unavailable during {namespace} update") from exc
+
+    def get_session(self, session_key: str, *, touch: bool = True) -> Optional[dict]:
+        """Read temporary session metadata, refreshing sliding TTL while respecting hard cap."""
+        if self._client is None:
+            return None
+        key = self._session_key(session_key)
+        started = time.perf_counter()
+        try:
+            raw = self._client.get(key)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            self._record_op("session", elapsed_ms)
+            profile_duration_ms("cache.redis.get_session_ms", elapsed_ms)
+            if raw is None:
+                self._inc("session", "misses")
+                return None
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                self._inc("session", "misses")
+                return None
+            now = time.time()
+            hard_exp = data.get("hard_expires_at")
+            if hard_exp is not None and now >= float(hard_exp):
+                try:
+                    self._client.delete(key)
+                except Exception:
+                    pass
+                self._inc("session", "misses")
+                return None
+            self._inc("session", "hits")
+            if not touch:
+                return data
+            # Refresh sliding TTL without overwriting concurrent mutations.
+            ttl = self._effective_session_ttl(data, now)
+            if ttl > 0:
+                try:
+                    self._client.expire(key, ttl)
+                except Exception:
+                    pass
+            return data
+        except Exception as exc:
+            self._record_error("session", "get", exc, started)
+            raise RedisUnavailableError("Redis unavailable during session lookup") from exc
+
+    def mutate_session(
+        self,
+        session_key: str,
+        mutator: Callable[[dict, float], dict],
+    ) -> dict:
+        """Atomically create or update temporary session metadata in Redis."""
+        if self._client is None:
+            raise RedisUnavailableError("Redis client is not configured")
+        session_hash = canonical_hash(session_key)
+        key = self._session_key(session_key)
+
+        def _apply(current: Optional[dict], now: float) -> Optional[dict]:
+            if current is None:
+                base = {
+                    "version": 0,
+                    "session_hash": session_hash,
+                    "created_at": now,
+                    "last_activity_at": now,
+                    "hard_expires_at": now + self.session_max_lifetime_seconds,
+                    "next_repo_id": 1,
+                    "repos": {},
+                }
+            else:
+                base = dict(current)
+                base.setdefault("created_at", now)
+                base.setdefault(
+                    "hard_expires_at",
+                    float(base["created_at"]) + self.session_max_lifetime_seconds,
+                )
+                base.setdefault("next_repo_id", 1)
+                base["repos"] = dict(base.get("repos") or {})
+            updated = dict(mutator(base, now))
+            updated["session_hash"] = session_hash
+            updated["last_activity_at"] = now
+            updated["version"] = int(base.get("version") or 0) + 1
+            return updated
+
+        result = self._cas_json_update("session", key, _apply)
+        if result is None:
+            raise RedisUnavailableError("Session expired before update could complete")
+        return result
+
+    def delete_session(self, session_key: str) -> bool:
+        """Delete temporary session metadata and any bound conversation histories."""
+        if self._client is None:
+            return False
+        key = self._session_key(session_key)
+        started = time.perf_counter()
+        try:
+            raw = self._client.get(key)
+            keys_to_delete = [key]
+            if raw is not None:
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                    repos = data.get("repos") or {}
+                    for repo_id_str in repos:
+                        try:
+                            keys_to_delete.append(
+                                self._conversation_key(session_key, int(repo_id_str))
+                            )
+                        except (TypeError, ValueError):
+                            pass
+                except Exception:
+                    pass
+            self._client.delete(*keys_to_delete)
+            self._record_op("session", (time.perf_counter() - started) * 1000)
+            self._inc("session", "invalidations")
+            return True
+        except Exception as exc:
+            self._record_error("session", "delete", exc, started)
+            raise RedisUnavailableError("Redis unavailable during session deletion") from exc
+
+    def get_conversation(
+        self,
+        session_key: str,
+        repo_id: int,
+        *,
+        touch: bool = False,
+    ) -> Optional[dict]:
+        """Read bounded conversation history for (session, repo_id) from Redis."""
+        if self._client is None:
+            return None
+        key = self._conversation_key(session_key, repo_id)
+        started = time.perf_counter()
+        try:
+            raw = self._client.get(key)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            self._record_op("conversation", elapsed_ms)
+            profile_duration_ms("cache.redis.get_conversation_ms", elapsed_ms)
+            if raw is None:
+                self._inc("conversation", "misses")
+                return None
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                self._inc("conversation", "misses")
+                return None
+            now = time.time()
+            hard_exp = data.get("hard_expires_at")
+            if hard_exp is not None and now >= float(hard_exp):
+                try:
+                    self._client.delete(key)
+                except Exception:
+                    pass
+                self._inc("conversation", "misses")
+                return None
+            self._inc("conversation", "hits")
+            if touch:
+                ttl = self._effective_session_ttl(data, now)
+                if ttl > 0:
+                    try:
+                        self._client.expire(key, ttl)
+                    except Exception:
+                        pass
+            return data
+        except Exception as exc:
+            self._record_error("conversation", "get", exc, started)
+            raise RedisUnavailableError("Redis unavailable during conversation lookup") from exc
+
+    def append_conversation_turn(
+        self,
+        session_key: str,
+        repo_id: int,
+        *,
+        request_id: Optional[str],
+        user_text: str,
+        assistant_text: str,
+        repository_key: str,
+        branch: str,
+        source_revision: Optional[str],
+        cache_generation: Optional[str],
+        session_hard_expires_at: Optional[float] = None,
+        max_turns: Optional[int] = None,
+        max_chars: Optional[int] = None,
+    ) -> Optional[dict]:
+        """Atomically append one finalized turn to temporary Redis conversation history."""
+        if self._client is None:
+            return None
+        key = self._conversation_key(session_key, repo_id)
+        session_hash = canonical_hash(session_key)
+        turn_cap = max(1, int(max_turns or self.conversation_max_turns))
+        char_cap = max(512, int(max_chars or self.conversation_max_chars))
+        req_id = (request_id or "").strip() or None
+        u_text = (user_text or "").strip()[:4000]
+        a_text = (assistant_text or "").strip()[:8000]
+        if not u_text or not a_text:
+            return None
+
+        def _apply(current: Optional[dict], now: float) -> Optional[dict]:
+            if current is None:
+                hard_exp = (
+                    float(session_hard_expires_at)
+                    if session_hard_expires_at is not None
+                    else now + self.session_max_lifetime_seconds
+                )
+                state = {
+                    "version": 0,
+                    "session_hash": session_hash,
+                    "repo_id": int(repo_id),
+                    "repository_key": repository_key,
+                    "branch": branch,
+                    "source_revision": source_revision,
+                    "cache_generation": cache_generation,
+                    "created_at": now,
+                    "last_activity_at": now,
+                    "hard_expires_at": hard_exp,
+                    "processed_request_ids": [],
+                    "turns": [],
+                }
+            else:
+                state = dict(current)
+                state["turns"] = list(state.get("turns") or [])
+                state["processed_request_ids"] = list(
+                    state.get("processed_request_ids") or []
+                )
+                if session_hard_expires_at is not None:
+                    state["hard_expires_at"] = min(
+                        float(state.get("hard_expires_at") or session_hard_expires_at),
+                        float(session_hard_expires_at),
+                    )
+
+            if req_id and req_id in state["processed_request_ids"]:
+                # Idempotent retry: do not duplicate an already committed turn.
+                state["last_activity_at"] = now
+                return state
+
+            turns = list(state["turns"])
+            turns.append(
+                {
+                    "turn_id": req_id or f"turn-{int(now * 1000)}-{len(turns) + 1}",
+                    "user": u_text,
+                    "assistant": a_text,
+                    "completed_at": now,
+                    "source_revision": source_revision,
+                    "cache_generation": cache_generation,
+                }
+            )
+            turns = turns[-turn_cap:]
+            while len(turns) > 1 and sum(
+                len(t.get("user", "")) + len(t.get("assistant", "")) for t in turns
+            ) > char_cap:
+                turns.pop(0)
+
+            processed = list(state["processed_request_ids"])
+            if req_id:
+                processed.append(req_id)
+                processed = processed[-32:]
+
+            state["turns"] = turns
+            state["processed_request_ids"] = processed
+            state["repository_key"] = repository_key
+            state["branch"] = branch
+            state["source_revision"] = source_revision
+            state["cache_generation"] = cache_generation
+            state["last_activity_at"] = now
+            state["version"] = int(state.get("version") or 0) + 1
+            return state
+
+        return self._cas_json_update("conversation", key, _apply)
+
+    def reset_conversation(
+        self,
+        session_key: str,
+        *,
+        repo_id: Optional[int] = None,
+        repo_ids: Optional[list[int]] = None,
+    ) -> bool:
+        """Clear temporary conversation turns for New Chat without deleting repo data."""
+        if self._client is None:
+            return False
+        targets: list[int] = []
+        if repo_id is not None:
+            targets.append(int(repo_id))
+        if repo_ids:
+            targets.extend(int(rid) for rid in repo_ids)
+        if not targets:
+            sess = self.get_session(session_key, touch=False)
+            if sess and isinstance(sess.get("repos"), dict):
+                for rid_str in sess["repos"]:
+                    try:
+                        targets.append(int(rid_str))
+                    except (TypeError, ValueError):
+                        pass
+        if not targets:
+            return True
+        keys = [self._conversation_key(session_key, rid) for rid in set(targets)]
+        started = time.perf_counter()
+        try:
+            self._client.delete(*keys)
+            self._record_op("conversation", (time.perf_counter() - started) * 1000)
+            self._inc("conversation", "invalidations")
+            return True
+        except Exception as exc:
+            self._record_error("conversation", "reset", exc, started)
+            raise RedisUnavailableError("Redis unavailable during conversation reset") from exc
+
+    def check_rate_limit(
+        self,
+        bucket: str,
+        key: str,
+        limit_per_minute: int,
+    ) -> tuple[str, bool]:
+        """Atomic shared 60s sliding-window counter. Returns (backend_status, allowed)."""
+        if limit_per_minute <= 0:
+            return "ok", True
+        if self._client is None:
+            return "disabled", False
+
+        now = time.time()
+        window_size = 60
+        cur_win = int(now // window_size)
+        prev_win = cur_win - 1
+        elapsed_fraction = (now % window_size) / float(window_size)
+        cur_key = self._rate_limit_key(bucket, key, cur_win)
+        prev_key = self._rate_limit_key(bucket, key, prev_win)
+        ttl_seconds = window_size * 2 + 10
+
+        started = time.perf_counter()
+        try:
+            eval_fn = getattr(self._client, "eval", None)
+            if callable(eval_fn):
+                allowed = bool(
+                    int(
+                        eval_fn(
+                            _LUA_SLIDING_RATE_LIMIT,
+                            2,
+                            cur_key,
+                            prev_key,
+                            str(int(limit_per_minute)),
+                            f"{elapsed_fraction:.6f}",
+                            str(ttl_seconds),
+                        )
+                        or 0
+                    )
+                )
+            else:
+                # Minimal test client fallback without EVAL.
+                cur_raw = self._client.get(cur_key)
+                prev_raw = self._client.get(prev_key)
+                cur_val = int(cur_raw) if cur_raw is not None else 0
+                prev_val = int(prev_raw) if prev_raw is not None else 0
+                weighted = cur_val + prev_val * (1.0 - elapsed_fraction)
+                if weighted >= limit_per_minute:
+                    allowed = False
+                else:
+                    nxt = self._client.incr(cur_key)
+                    if nxt == 1:
+                        self._client.expire(cur_key, ttl_seconds)
+                    allowed = True
+            self._record_op("rate_limit", (time.perf_counter() - started) * 1000)
+            return "ok", allowed
+        except Exception as exc:
+            self._record_error("rate_limit", "check", exc, started)
+            return "unavailable", False
 
     def get_metrics(self) -> dict:
         with self._metrics_lock:

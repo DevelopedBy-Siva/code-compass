@@ -136,6 +136,34 @@ test("buildUpstreamRequest maps supported routes and blocks restricted routes", 
     },
   );
 
+  assert.deepEqual(
+    buildUpstreamRequest({
+      method: "POST",
+      query: { path: ["session", "reset"], repo_id: "3" },
+      headers: { "x-session-id": "session-12345678" },
+    }),
+    {
+      method: "POST",
+      path: "/api/session/reset?repo_id=3",
+      sessionId: "session-12345678",
+      requiresSession: true,
+    },
+  );
+
+  assert.deepEqual(
+    buildUpstreamRequest({
+      method: "GET",
+      query: { path: ["session", "history"], repo_id: "3" },
+      headers: { "x-session-id": "session-12345678" },
+    }),
+    {
+      method: "GET",
+      path: "/api/session/history?repo_id=3",
+      sessionId: "session-12345678",
+      requiresSession: true,
+    },
+  );
+
   for (const blocked of [
     ["metrics", "cache"],
     ["invocations"],

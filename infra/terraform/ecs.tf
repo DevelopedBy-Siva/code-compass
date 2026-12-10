@@ -71,6 +71,15 @@ locals {
     { name = "RERANKER_LOGITS_MODE", value = var.reranker_logits_mode },
     { name = "RAG_RERANK_BATCH_SIZE", value = tostring(var.rag_rerank_batch_size) },
     { name = "RAG_RERANK_MAX_BATCH_TOKENS", value = tostring(var.rag_rerank_max_batch_tokens) },
+    { name = "S3_INDEX_ARTIFACTS_ENABLED", value = tostring(var.enable_s3_index_artifacts) },
+    { name = "S3_INDEX_BUCKET", value = var.enable_s3_index_artifacts ? local.s3_index_bucket_name : "" },
+    { name = "S3_INDEX_PREFIX", value = var.s3_index_prefix },
+    { name = "QDRANT_RETAIN_GENERATIONS", value = tostring(var.qdrant_retain_generations) },
+    { name = "QDRANT_AUTO_CLEANUP_ENABLED", value = tostring(var.qdrant_auto_cleanup_enabled) },
+    { name = "QDRANT_MAX_COLLECTION_POINTS", value = "180000" },
+    { name = "ECS_SCALE_IN_PROTECTION_ENABLED", value = tostring(var.enable_ecs_scale_in_protection) },
+    { name = "LOCAL_INDEX_MAX_BYTES", value = "1073741824" },
+    { name = "MAX_CONCURRENT_HYDRATIONS", value = "2" },
   ]
 
   api_secrets_base = [
@@ -142,6 +151,17 @@ resource "aws_ecs_task_definition" "api" {
     operating_system_family = "LINUX"
   }
 
+  lifecycle {
+    precondition {
+      condition = (
+        (var.ecs_task_cpu == 1024 && var.ecs_task_memory <= 8192) ||
+        (var.ecs_task_cpu == 2048 && var.ecs_task_memory >= 4096 && var.ecs_task_memory <= 16384) ||
+        (var.ecs_task_cpu == 4096 && var.ecs_task_memory >= 8192)
+      )
+      error_message = "ecs_task_cpu and ecs_task_memory must form a valid AWS Fargate CPU/memory combination."
+    }
+  }
+
   container_definitions = jsonencode(concat(
     local.redis_sidecar_containers,
     [local.api_container],
@@ -154,11 +174,11 @@ resource "aws_ecs_service" "api" {
   name                               = var.ecs_service_name
   cluster                            = aws_ecs_cluster.main.id
   task_definition                    = aws_ecs_task_definition.api[0].arn
-  desired_count                      = 1
+  desired_count                      = var.ecs_desired_count
   launch_type                        = "FARGATE"
   health_check_grace_period_seconds  = 60
-  deployment_minimum_healthy_percent = 0
-  deployment_maximum_percent         = 100
+  deployment_minimum_healthy_percent = var.ecs_deployment_minimum_healthy_percent
+  deployment_maximum_percent         = var.ecs_deployment_maximum_percent
 
   network_configuration {
     subnets          = var.public_subnet_ids
@@ -172,5 +192,56 @@ resource "aws_ecs_service" "api" {
     container_port   = 8000
   }
 
+  lifecycle {
+    ignore_changes = [desired_count]
+
+    precondition {
+      condition = var.enable_ecs_multi_replica || (
+        var.ecs_desired_count == 1 &&
+        !var.enable_ecs_autoscaling &&
+        var.ecs_deployment_minimum_healthy_percent == 0 &&
+        var.ecs_deployment_maximum_percent == 100
+      )
+      error_message = "Multi-replica or overlapping ECS deployments are blocked until distributed session state and indexing coordination are validated (enable_ecs_multi_replica = false)."
+    }
+  }
+
   depends_on = [aws_lb_listener.http]
+}
+
+resource "aws_appautoscaling_target" "ecs" {
+  count = var.enable_ecs_service && var.enable_ecs_autoscaling ? 1 : 0
+
+  max_capacity       = var.ecs_max_capacity
+  min_capacity       = var.ecs_min_capacity
+  resource_id        = "service/${aws_ecs_cluster.main.name}/${aws_ecs_service.api[0].name}"
+  scalable_dimension = "ecs:service:DesiredCount"
+  service_namespace  = "ecs"
+
+  lifecycle {
+    precondition {
+      condition     = var.enable_ecs_multi_replica && var.ecs_min_capacity <= var.ecs_max_capacity
+      error_message = "ECS autoscaling requires enable_ecs_multi_replica = true and ecs_min_capacity <= ecs_max_capacity."
+    }
+  }
+}
+
+resource "aws_appautoscaling_policy" "ecs_cpu" {
+  count = var.enable_ecs_service && var.enable_ecs_autoscaling ? 1 : 0
+
+  name               = "${local.name_prefix}-ecs-cpu-target-tracking"
+  policy_type        = "TargetTrackingScaling"
+  resource_id        = aws_appautoscaling_target.ecs[0].resource_id
+  scalable_dimension = aws_appautoscaling_target.ecs[0].scalable_dimension
+  service_namespace  = aws_appautoscaling_target.ecs[0].service_namespace
+
+  target_tracking_scaling_policy_configuration {
+    target_value       = var.ecs_cpu_target_value
+    scale_out_cooldown = var.ecs_scale_out_cooldown_seconds
+    scale_in_cooldown  = var.ecs_scale_in_cooldown_seconds
+
+    predefined_metric_specification {
+      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+    }
+  }
 }

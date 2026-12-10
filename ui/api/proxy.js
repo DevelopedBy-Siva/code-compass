@@ -105,6 +105,31 @@ export function buildUpstreamRequest(req) {
       streaming: true,
     };
   }
+  if (method === "POST" && joined === "session/reset") {
+    const repoId = req?.query?.repo_id;
+    const suffix =
+      repoId !== undefined && /^[1-9]\d*$/.test(String(repoId))
+        ? `?repo_id=${encodeURIComponent(String(repoId))}`
+        : "";
+    return {
+      method: "POST",
+      path: `/api/session/reset${suffix}`,
+      sessionId,
+      requiresSession: true,
+    };
+  }
+  if (method === "GET" && joined === "session/history") {
+    const repoId = req?.query?.repo_id;
+    if (repoId === undefined || !/^[1-9]\d*$/.test(String(repoId))) {
+      return { error: [400, "Invalid repository id"] };
+    }
+    return {
+      method: "GET",
+      path: `/api/session/history?repo_id=${encodeURIComponent(String(repoId))}`,
+      sessionId,
+      requiresSession: true,
+    };
+  }
   if (method === "POST" && joined === "session/end") {
     return {
       method: "POST",

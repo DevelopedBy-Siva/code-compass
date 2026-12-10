@@ -7,6 +7,13 @@ from typing import Optional
 import boto3
 
 
+def _bool_env(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _positive_int(name: str, default: int) -> int:
     raw_value = os.getenv(name, str(default))
     try:
@@ -94,8 +101,25 @@ class Settings:
     redis_query_embedding_ttl_seconds: int = 86400
     redis_repo_metadata_ttl_seconds: int = 3600
     redis_retrieval_ttl_seconds: int = 1800
+    redis_session_ttl_seconds: int = 3600
+    redis_session_max_lifetime_seconds: int = 86400
+    conversation_max_turns: int = 10
+    conversation_max_chars: int = 24000
     redis_ssl_ca_certs: Optional[str] = None
     redis_url: Optional[str] = None
+    s3_index_artifacts_enabled: bool = False
+    s3_index_bucket: Optional[str] = None
+    s3_index_prefix: str = "index-artifacts"
+    s3_endpoint_url: Optional[str] = None
+    s3_timeout_seconds: float = 10.0
+    s3_max_artifact_bytes: int = 134_217_728
+    local_index_max_bytes: int = 1_073_741_824
+    local_index_max_repos: int = 16
+    max_concurrent_hydrations: int = 2
+    qdrant_retain_generations: int = 2
+    qdrant_auto_cleanup_enabled: bool = False
+    qdrant_max_collection_points: int = 180_000
+    ecs_scale_in_protection_enabled: bool = False
 
     @classmethod
     def from_env(cls, *, require_external_services: bool = True) -> "Settings":
@@ -168,6 +192,15 @@ class Settings:
         if not origins:
             raise RuntimeError("CORS_ORIGINS must contain at least one origin")
 
+        s3_index_bucket = os.getenv("S3_INDEX_BUCKET", "").strip() or None
+        s3_index_artifacts_enabled = _bool_env(
+            "S3_INDEX_ARTIFACTS_ENABLED",
+            default=False,
+        )
+        s3_endpoint_url = os.getenv("S3_ENDPOINT_URL", "").strip() or None
+        if s3_endpoint_url and not s3_endpoint_url.startswith(("http://", "https://")):
+            raise RuntimeError("S3_ENDPOINT_URL must start with http:// or https://")
+
         return cls(
             app_env=app_env,
             aws_region=region,
@@ -226,8 +259,40 @@ class Settings:
             redis_retrieval_ttl_seconds=_positive_int(
                 "REDIS_RETRIEVAL_TTL_SECONDS", 1800
             ),
+            redis_session_ttl_seconds=_positive_int(
+                "REDIS_SESSION_TTL_SECONDS", 3600
+            ),
+            redis_session_max_lifetime_seconds=_positive_int(
+                "REDIS_SESSION_MAX_LIFETIME_SECONDS", 86400
+            ),
+            conversation_max_turns=_positive_int("CONVERSATION_MAX_TURNS", 10),
+            conversation_max_chars=_positive_int("CONVERSATION_MAX_CHARS", 24000),
             redis_ssl_ca_certs=os.getenv("REDIS_SSL_CA_CERTS", "").strip() or None,
             redis_url=redis_url,
+            s3_index_artifacts_enabled=s3_index_artifacts_enabled,
+            s3_index_bucket=s3_index_bucket,
+            s3_index_prefix=(
+                os.getenv("S3_INDEX_PREFIX", "index-artifacts").strip().strip("/")
+                or "index-artifacts"
+            ),
+            s3_endpoint_url=s3_endpoint_url,
+            s3_timeout_seconds=_positive_float("S3_TIMEOUT_SECONDS", 10.0),
+            s3_max_artifact_bytes=_positive_int("S3_MAX_ARTIFACT_BYTES", 134_217_728),
+            local_index_max_bytes=_positive_int("LOCAL_INDEX_MAX_BYTES", 1_073_741_824),
+            local_index_max_repos=_positive_int("LOCAL_INDEX_MAX_REPOS", 16),
+            max_concurrent_hydrations=_positive_int("MAX_CONCURRENT_HYDRATIONS", 2),
+            qdrant_retain_generations=_positive_int("QDRANT_RETAIN_GENERATIONS", 2),
+            qdrant_auto_cleanup_enabled=_bool_env(
+                "QDRANT_AUTO_CLEANUP_ENABLED",
+                default=False,
+            ),
+            qdrant_max_collection_points=_positive_int(
+                "QDRANT_MAX_COLLECTION_POINTS", 180_000
+            ),
+            ecs_scale_in_protection_enabled=_bool_env(
+                "ECS_SCALE_IN_PROTECTION_ENABLED",
+                default=False,
+            ),
         )
 
 

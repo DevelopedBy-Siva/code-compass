@@ -22,3 +22,16 @@ cpu_image_uri      = ""
 # Stage 2: enable_redis_ec2 = true, use_external_redis = true  (switches ECS to Secrets Manager REDIS_URL)
 enable_redis_ec2   = true
 use_external_redis = false
+
+# Scalability parameterization (defaults remain single-instance; keep ECS multi-replica disabled until live validation):
+# enable_sagemaker_capacity_target = false  # Set true with min=2, max=2 for Phase 3 fixed dual-GPU benchmarking
+# enable_sagemaker_autoscaling     = false  # Set true for TargetTrackingScaling (min=1, max=2, target=300/min)
+# enable_ecs_multi_replica         = false  # Safety gate for ECS >1 replica or overlapping deploys
+# enable_ecs_autoscaling           = false  # Requires enable_ecs_multi_replica = true
+
+# Phase 5: S3 prebuilt lexical index artifacts & bounded ECS task protection
+# enable_s3_index_artifacts      = false  # Private S3 bucket in us-east-2 for cold lexical hydration
+# enable_s3_vpc_endpoint         = false  # $0 S3 Gateway VPC Endpoint (no NAT Gateway charges)
+# s3_artifact_retention_days     = 30
+# enable_ecs_scale_in_protection = false
+# qdrant_retain_generations      = 2

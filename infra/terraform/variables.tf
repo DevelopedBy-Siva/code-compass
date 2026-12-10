@@ -106,6 +106,117 @@ variable "ecs_task_memory" {
   }
 }
 
+variable "ecs_desired_count" {
+  description = "Initial/baseline ECS Fargate task count (kept at 1 until distributed state and indexing coordination are enabled)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.ecs_desired_count >= 1 && var.ecs_desired_count <= 10
+    error_message = "ecs_desired_count must be between 1 and 10."
+  }
+}
+
+variable "ecs_uvicorn_workers" {
+  description = "Number of Uvicorn workers per ECS container (must remain 1 with local in-memory BM25 cache)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.ecs_uvicorn_workers == 1
+    error_message = "ecs_uvicorn_workers must remain 1 until process-local repository and job state are externalized."
+  }
+}
+
+variable "ecs_deployment_minimum_healthy_percent" {
+  description = "ECS deployment minimum healthy percent (0 prevents overlapping tasks in single-replica mode)."
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.ecs_deployment_minimum_healthy_percent >= 0 && var.ecs_deployment_minimum_healthy_percent <= 100
+    error_message = "ecs_deployment_minimum_healthy_percent must be between 0 and 100."
+  }
+}
+
+variable "ecs_deployment_maximum_percent" {
+  description = "ECS deployment maximum percent (100 prevents overlapping tasks in single-replica mode)."
+  type        = number
+  default     = 100
+
+  validation {
+    condition     = var.ecs_deployment_maximum_percent >= 100 && var.ecs_deployment_maximum_percent <= 200
+    error_message = "ecs_deployment_maximum_percent must be between 100 and 200."
+  }
+}
+
+variable "enable_ecs_multi_replica" {
+  description = "Explicit safety gate: must remain false until distributed session state and indexing coordination are implemented and validated."
+  type        = bool
+  default     = false
+}
+
+variable "enable_ecs_autoscaling" {
+  description = "Enable Application Auto Scaling for the ECS service (requires enable_ecs_multi_replica = true)."
+  type        = bool
+  default     = false
+}
+
+variable "ecs_min_capacity" {
+  description = "Minimum ECS task count when ECS autoscaling is enabled."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.ecs_min_capacity >= 1 && var.ecs_min_capacity <= 10
+    error_message = "ecs_min_capacity must be between 1 and 10."
+  }
+}
+
+variable "ecs_max_capacity" {
+  description = "Maximum ECS task count when ECS autoscaling is enabled (future Phase 4+ target: 3)."
+  type        = number
+  default     = 3
+
+  validation {
+    condition     = var.ecs_max_capacity >= 1 && var.ecs_max_capacity <= 10
+    error_message = "ecs_max_capacity must be between 1 and 10."
+  }
+}
+
+variable "ecs_cpu_target_value" {
+  description = "Target average ECS service CPU utilization percentage for TargetTrackingScaling."
+  type        = number
+  default     = 60
+
+  validation {
+    condition     = var.ecs_cpu_target_value >= 10 && var.ecs_cpu_target_value <= 90
+    error_message = "ecs_cpu_target_value must be between 10 and 90."
+  }
+}
+
+variable "ecs_scale_out_cooldown_seconds" {
+  description = "ECS scale-out cooldown in seconds."
+  type        = number
+  default     = 60
+
+  validation {
+    condition     = var.ecs_scale_out_cooldown_seconds >= 0
+    error_message = "ecs_scale_out_cooldown_seconds must be non-negative."
+  }
+}
+
+variable "ecs_scale_in_cooldown_seconds" {
+  description = "ECS scale-in cooldown in seconds."
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.ecs_scale_in_cooldown_seconds >= 0
+    error_message = "ecs_scale_in_cooldown_seconds must be non-negative."
+  }
+}
+
 variable "enable_ecs_service" {
   description = "Stage C toggle: set true after Secrets Manager values are populated, CPU image is pushed, and SageMaker is ready."
   type        = bool
@@ -191,6 +302,122 @@ variable "sagemaker_instance_type" {
   description = "SageMaker GPU instance type."
   type        = string
   default     = "ml.g5.xlarge"
+
+  validation {
+    condition     = contains(["ml.g5.xlarge", "ml.g5.2xlarge", "ml.g5.4xlarge", "ml.g5.12xlarge", "ml.g6.xlarge", "ml.g6.2xlarge"], var.sagemaker_instance_type)
+    error_message = "sagemaker_instance_type must be a supported NVIDIA GPU instance type (e.g., ml.g5.xlarge, ml.g5.2xlarge)."
+  }
+}
+
+variable "sagemaker_variant_name" {
+  description = "SageMaker production variant name."
+  type        = string
+  default     = "AllTraffic"
+
+  validation {
+    condition     = length(trimspace(var.sagemaker_variant_name)) > 0
+    error_message = "sagemaker_variant_name must not be empty."
+  }
+}
+
+variable "sagemaker_initial_instance_count" {
+  description = "Initial instance count in SageMaker endpoint configuration (keep at 1; manage runtime replicas via Application Auto Scaling to avoid endpoint config replacement)."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.sagemaker_initial_instance_count >= 1 && var.sagemaker_initial_instance_count <= 4
+    error_message = "sagemaker_initial_instance_count must be between 1 and 4."
+  }
+}
+
+variable "sagemaker_endpoint_quota_limit" {
+  description = "Verified AWS account SageMaker endpoint instance quota (L-1928E07B in us-east-2 = 2)."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.sagemaker_endpoint_quota_limit >= 1 && var.sagemaker_endpoint_quota_limit <= 16
+    error_message = "sagemaker_endpoint_quota_limit must be between 1 and 16."
+  }
+}
+
+variable "enable_sagemaker_capacity_target" {
+  description = "Register an Application Auto Scaling target for SageMaker runtime capacity management without replacing endpoint config (e.g., min=2, max=2 for fixed dual-GPU benchmarking)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_sagemaker_autoscaling" {
+  description = "Enable dynamic TargetTrackingScaling policy for the SageMaker inference variant."
+  type        = bool
+  default     = false
+}
+
+variable "sagemaker_min_capacity" {
+  description = "Minimum SageMaker inference replica count when capacity management or autoscaling is enabled."
+  type        = number
+  default     = 1
+
+  validation {
+    condition     = var.sagemaker_min_capacity >= 1 && var.sagemaker_min_capacity <= 4
+    error_message = "sagemaker_min_capacity must be between 1 and 4."
+  }
+}
+
+variable "sagemaker_max_capacity" {
+  description = "Maximum SageMaker inference replica count when capacity management or autoscaling is enabled."
+  type        = number
+  default     = 2
+
+  validation {
+    condition     = var.sagemaker_max_capacity >= 1 && var.sagemaker_max_capacity <= 4
+    error_message = "sagemaker_max_capacity must be between 1 and 4."
+  }
+}
+
+variable "sagemaker_target_tracking_metric" {
+  description = "Predefined Application Auto Scaling metric for SageMaker real-time endpoint target tracking."
+  type        = string
+  default     = "SageMakerVariantInvocationsPerInstance"
+
+  validation {
+    condition     = contains(["SageMakerVariantInvocationsPerInstance", "SageMakerVariantProvisionedConcurrencyUtilization"], var.sagemaker_target_tracking_metric)
+    error_message = "sagemaker_target_tracking_metric must be a supported SageMaker predefined scaling metric."
+  }
+}
+
+variable "sagemaker_target_tracking_value" {
+  description = "Target value for SageMakerVariantInvocationsPerInstance (invocations per minute per instance; 300 = 5.0 req/s, ~50% of single-A10G saturation)."
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.sagemaker_target_tracking_value > 0
+    error_message = "sagemaker_target_tracking_value must be greater than zero."
+  }
+}
+
+variable "sagemaker_scale_out_cooldown_seconds" {
+  description = "SageMaker scale-out cooldown in seconds."
+  type        = number
+  default     = 60
+
+  validation {
+    condition     = var.sagemaker_scale_out_cooldown_seconds >= 0
+    error_message = "sagemaker_scale_out_cooldown_seconds must be non-negative."
+  }
+}
+
+variable "sagemaker_scale_in_cooldown_seconds" {
+  description = "SageMaker scale-in cooldown in seconds."
+  type        = number
+  default     = 300
+
+  validation {
+    condition     = var.sagemaker_scale_in_cooldown_seconds >= 0
+    error_message = "sagemaker_scale_in_cooldown_seconds must be non-negative."
+  }
 }
 
 variable "sagemaker_startup_timeout_seconds" {
@@ -327,4 +554,52 @@ variable "log_retention_days" {
   description = "CloudWatch Log Group retention in days."
   type        = number
   default     = 14
+}
+
+variable "enable_s3_index_artifacts" {
+  description = "Create and wire the private S3 prebuilt lexical index artifact bucket for fast cold ECS hydration."
+  type        = bool
+  default     = false
+}
+
+variable "s3_index_prefix" {
+  description = "Key prefix inside the S3 index artifact bucket."
+  type        = string
+  default     = "index-artifacts"
+}
+
+variable "s3_artifact_retention_days" {
+  description = "Conservative S3 lifecycle expiration window (days) for old lexical index artifacts."
+  type        = number
+  default     = 30
+}
+
+variable "s3_artifact_force_destroy" {
+  description = "Allow Terraform teardown to empty and destroy the disposable S3 lexical artifact bucket."
+  type        = bool
+  default     = true
+}
+
+variable "enable_s3_vpc_endpoint" {
+  description = "Attach a $0 AWS S3 Gateway VPC Endpoint to VPC route tables when S3 artifacts are enabled (no NAT Gateway charges)."
+  type        = bool
+  default     = false
+}
+
+variable "enable_ecs_scale_in_protection" {
+  description = "Grant ECS task protection permissions and allow active indexing jobs to renew bounded scale-in protection."
+  type        = bool
+  default     = false
+}
+
+variable "qdrant_retain_generations" {
+  description = "Number of completed commit generations retained in Qdrant when automatic cleanup is explicitly enabled."
+  type        = number
+  default     = 2
+}
+
+variable "qdrant_auto_cleanup_enabled" {
+  description = "Enable automatic deletion of older Qdrant generations upon activation (keep false during initial multi-replica deployment)."
+  type        = bool
+  default     = false
 }

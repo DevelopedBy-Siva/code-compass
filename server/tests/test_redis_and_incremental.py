@@ -843,8 +843,14 @@ class LiveRedisIntegrationTests(unittest.TestCase):
                 self.assertEqual(metrics["namespaces"]["retrieval"]["hits"], 1)
                 self.assertEqual(metrics["namespaces"]["retrieval"]["misses"], 1)
 
-                # Simulate Redis restart / flush: client recovers cleanly and re-populates
+                # Simulate Redis restart / flush: temporary session expires explicitly,
+                # and explicit repository reconnection recovers cleanly and re-populates cache
+                from src.rag_system import SessionExpiredError
+
                 live_client.flushdb()
+                with self.assertRaises(SessionExpiredError):
+                    rag.answer_question(repo.id, "sess-live", q, retrieval_only=True)
+                repo = rag.create_or_reset_repository(url, "sess-live")
                 res_post_flush = rag.answer_question(repo.id, "sess-live", q, retrieval_only=True)
                 self.assertTrue(res_post_flush["sources"])
                 metrics_after = rag.get_cache_metrics()

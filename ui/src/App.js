@@ -16,7 +16,14 @@ import typescript from "react-syntax-highlighter/dist/esm/languages/prism/typesc
 import yaml from "react-syntax-highlighter/dist/esm/languages/prism/yaml";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
 import { ArrowRight, ChevronDown, ChevronUp, Code2, Compass, Files, Plus, Square } from "lucide-react";
-import { API_URL, getSessionHeaders, getSessionId, resetSessionId } from "./config";
+import {
+  API_URL,
+  getLastRepoUrl,
+  getSessionHeaders,
+  getSessionId,
+  resetSessionId,
+  setLastRepoUrl,
+} from "./config";
 import { consumeSseResponse } from "./streaming";
 
 [
@@ -50,6 +57,7 @@ function App() {
   const [loadingRepos, setLoadingRepos] = useState(true);
   const [asking, setAsking] = useState(false);
   const [formError, setFormError] = useState("");
+  const [sessionExpiredNotice, setSessionExpiredNotice] = useState("");
   const [stage, setStage] = useState("landing");
   const sessionHeaders = useMemo(() => getSessionHeaders(sessionId), [sessionId]);
 
@@ -62,6 +70,34 @@ function App() {
     [messagesByRepo, selectedRepoId],
   );
 
+  const loadRepoConversation = useCallback(async (repoId) => {
+    const requestSessionId = activeSessionIdRef.current;
+    try {
+      const { data } = await axios.get(
+        `${API_URL}/api/session/history?repo_id=${encodeURIComponent(repoId)}`,
+        { headers: getSessionHeaders(requestSessionId) },
+      );
+      if (activeSessionIdRef.current !== requestSessionId) return;
+      const turns = Array.isArray(data?.history) ? data.history : [];
+      if (turns.length === 0) return;
+      setMessagesByRepo((current) => {
+        if ((current[repoId] || []).length > 1) return current;
+        const hydrated = turns.map((turn, idx) => ({
+          id: `restored-${repoId}-${idx}`,
+          role: turn.role,
+          content: turn.content,
+          answerData:
+            turn.role === "assistant"
+              ? { answer: turn.content, direct_answer: turn.content }
+              : null,
+        }));
+        return { ...current, [repoId]: hydrated };
+      });
+    } catch {
+      // Fail-open if temporary history is unavailable.
+    }
+  }, []);
+
   const refreshRepos = useCallback(async (preserveSelection = true) => {
     const requestSessionId = sessionId;
     setLoadingRepos(true);
@@ -71,6 +107,19 @@ function App() {
       });
       if (activeSessionIdRef.current !== requestSessionId) return;
       setRepos(data);
+
+      if (data.length === 0) {
+        const lastUrl = getLastRepoUrl();
+        if (lastUrl && stage === "workspace") {
+          setSessionExpiredNotice(
+            "Temporary session expired or was reset. Reconnect to reload your repository index.",
+          );
+          setRepoUrl((current) => current || lastUrl);
+          setStage("landing");
+        }
+      } else {
+        setSessionExpiredNotice("");
+      }
 
       setSelectedRepoId((currentRepoId) => {
         if (data.length === 0) return null;
@@ -87,11 +136,20 @@ function App() {
         setLoadingRepos(false);
       }
     }
-  }, [sessionHeaders, sessionId]);
+  }, [sessionHeaders, sessionId, stage]);
 
   useEffect(() => {
     refreshRepos(false);
   }, [refreshRepos]);
+
+  useEffect(() => {
+    if (selectedRepo?.status === "indexed" && selectedRepoId) {
+      setLastRepoUrl(selectedRepo.github_url);
+      if (!messagesByRepo[selectedRepoId]?.length) {
+        loadRepoConversation(selectedRepoId);
+      }
+    }
+  }, [loadRepoConversation, messagesByRepo, selectedRepo, selectedRepoId]);
 
   useEffect(() => {
     if (stage === "landing" && !indexing && !selectedRepoId) {
@@ -125,8 +183,8 @@ function App() {
     return () => clearInterval(timer);
   }, [indexing, refreshRepos, selectedRepo, selectedRepoId, stage]);
 
-  const startIndexing = async () => {
-    const value = repoUrl.trim();
+  const startIndexing = async (overrideUrl) => {
+    const value = (typeof overrideUrl === "string" ? overrideUrl : repoUrl).trim();
     if (!value) {
       setFormError("Enter a GitHub repository URL.");
       return;
@@ -134,6 +192,8 @@ function App() {
 
     setIndexing(true);
     setFormError("");
+    setSessionExpiredNotice("");
+    setLastRepoUrl(value);
 
     try {
       const { data } = await axios.post(
@@ -244,11 +304,13 @@ function App() {
           && typeof message.content === "string"
           && message.content.trim(),
       )
-      .slice(-6)
+      .slice(-20)
       .map((message) => ({
         role: message.role,
         content: message.content,
       }));
+    const clientRequestId =
+      window.crypto?.randomUUID?.() || `req-${timestamp}-${Math.random().toString(16).slice(2)}`;
 
     updateRepoMessages(targetRepoId, (current) => [
       ...current,
@@ -320,19 +382,33 @@ function App() {
           question: value,
           top_k: 8,
           history: completedHistory,
+          request_id: clientRequestId,
         }),
         signal: abortController.signal,
       });
 
       if (!response.ok) {
         let errorDetail = "Query failed.";
+        let errorCode = "";
         try {
           const errorJson = await response.json();
           if (errorJson?.detail) {
             errorDetail = errorJson.detail;
           }
+          if (errorJson?.code) {
+            errorCode = errorJson.code;
+          }
         } catch {
           // Keep generic fallback message if body is not JSON.
+        }
+        if (response.status === 404 || errorCode === "session_expired") {
+          setSessionExpiredNotice(
+            "Temporary session expired. Reconnect below to reload the repository index.",
+          );
+          if (targetRepo?.github_url) {
+            setLastRepoUrl(targetRepo.github_url);
+            setRepoUrl(targetRepo.github_url);
+          }
         }
         throw new Error(errorDetail);
       }
@@ -594,6 +670,33 @@ function App() {
     setStage("workspace");
   };
 
+  const newChat = async () => {
+    abortActiveStream();
+    if (!selectedRepoId) return;
+    setFormError("");
+    setSessionExpiredNotice("");
+    setQuestion("");
+    setMessagesByRepo((current) => ({
+      ...current,
+      [selectedRepoId]: [
+        {
+          id: `system-${Date.now()}`,
+          role: "system",
+          content: "Hey, what question do you have for me today?",
+        },
+      ],
+    }));
+    try {
+      await axios.post(
+        `${API_URL}/api/session/reset?repo_id=${encodeURIComponent(selectedRepoId)}`,
+        {},
+        { headers: sessionHeaders },
+      );
+    } catch {
+      // Clear local chat cleanly even if temporary session already expired.
+    }
+  };
+
   const endSession = () => {
     abortActiveStream();
     const endingSessionId = sessionId;
@@ -605,6 +708,8 @@ function App() {
     setRepoUrl("");
     setReindex(false);
     setFormError("");
+    setSessionExpiredNotice("");
+    setLastRepoUrl("");
     setIndexing(false);
     setStage("landing");
     const nextSessionId = resetSessionId();
@@ -626,6 +731,7 @@ function App() {
         reindex={reindex}
         repos={repos}
         selectedRepo={selectedRepo}
+        sessionExpiredNotice={sessionExpiredNotice}
         setReindex={setReindex}
         setRepoUrl={setRepoUrl}
         startIndexing={startIndexing}
@@ -640,11 +746,14 @@ function App() {
       endSession={endSession}
       formError={formError}
       messages={messages}
+      newChat={newChat}
       openAddRepository={openAddRepository}
       question={question}
+      reconnectRepository={() => startIndexing(selectedRepo?.github_url || getLastRepoUrl())}
       repos={repos}
       selectedRepo={selectedRepo}
       sendQuestion={sendQuestion}
+      sessionExpiredNotice={sessionExpiredNotice}
       setQuestion={setQuestion}
       stopGenerating={stopGenerating}
       switchRepository={switchRepository}
@@ -660,6 +769,7 @@ function LandingScreen({
   reindex,
   repos,
   selectedRepo,
+  sessionExpiredNotice,
   setReindex,
   setRepoUrl,
   startIndexing,
@@ -736,6 +846,9 @@ function LandingScreen({
               </button>
             </div>
 
+            {sessionExpiredNotice && (
+              <p className="mt-4 text-sm text-amber-300">{sessionExpiredNotice}</p>
+            )}
             {formError && <p className="mt-4 text-sm text-rose-400">{formError}</p>}
             {!indexing && repos?.some((item) => item.status === "indexed") ? (
               <div className="mt-4 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
@@ -780,11 +893,14 @@ function WorkspaceScreen({
   endSession,
   formError,
   messages,
+  newChat,
   openAddRepository,
   question,
+  reconnectRepository,
   repos,
   selectedRepo,
   sendQuestion,
+  sessionExpiredNotice,
   setQuestion,
   stopGenerating,
   switchRepository,
@@ -838,6 +954,14 @@ function WorkspaceScreen({
             <div className="flex items-center gap-2">
               <button
                 className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-2 text-sm font-medium text-zinc-200 transition hover:bg-white/15"
+                onClick={newChat}
+                type="button"
+                aria-label="New chat"
+              >
+                New Chat
+              </button>
+              <button
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-2 text-sm font-medium text-zinc-200 transition hover:bg-white/15"
                 onClick={openAddRepository}
                 type="button"
                 aria-label="Add repository"
@@ -855,6 +979,21 @@ function WorkspaceScreen({
               </button>
             </div>
           </div>
+
+          {sessionExpiredNotice && (
+            <div className="border-b border-amber-400/20 bg-amber-500/10 px-5 py-2.5 text-xs text-amber-200 md:px-8">
+              <div className="mx-auto flex max-w-5xl items-center justify-between gap-3">
+                <span>{sessionExpiredNotice}</span>
+                <button
+                  type="button"
+                  onClick={reconnectRepository}
+                  className="shrink-0 rounded-full border border-amber-300/40 bg-amber-400/20 px-3 py-1 font-medium text-amber-100 transition hover:bg-amber-400/30"
+                >
+                  Reconnect repository
+                </button>
+              </div>
+            </div>
+          )}
 
           <div
             ref={messagesContainerRef}
