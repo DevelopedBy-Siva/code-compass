@@ -17,3 +17,9 @@ resource "aws_secretsmanager_secret" "metrics_api_token" {
   description             = "Token required in X-Metrics-Token for /api/metrics/cache (populate out-of-band)"
   recovery_window_in_days = 0
 }
+
+resource "aws_secretsmanager_secret" "redis_url" {
+  name                    = "code-compass/${var.environment}/redis-url"
+  description             = "Authenticated Redis URL (redis://:<password>@<private-ip>:6379/0) shared by dedicated Redis EC2 and ECS (populate out-of-band)"
+  recovery_window_in_days = 0
+}

@@ -14,7 +14,8 @@ All protected repository and query operations require `X-Proxy-Secret` when `PRO
 | `GET` | `/api/repos/{repo_id}` | Read indexing status and metadata |
 | `GET` | `/api/jobs/{job_id}` | Read asynchronous indexing job status and reuse counts |
 | `GET` | `/api/metrics/cache` | Read Redis cache hit/miss/error metrics (requires `X-Metrics-Token` in production) |
-| `POST` | `/api/query` | Ask a grounded question about an indexed repository |
+| `POST` | `/api/query` | Ask a grounded question synchronously (used by regression & benchmarks) |
+| `POST` | `/api/query/stream` | Stream a grounded answer incrementally over SSE (`status`, `sources`, `delta`, `done`, `error`) |
 | `POST` | `/api/session/end` | Clear session state; persistent vectors remain cached |
 
 Local example:
@@ -65,7 +66,7 @@ curl -X POST http://localhost:8000/api/repos/index \
 | `GPU_QUEUE_WAIT_SECONDS` | `15.0` | `15.0` (SageMaker) | Queue wait timeout before HTTP 503 |
 | `REQUIRE_CUDA` | `0` | `1` (SageMaker) | Require CUDA at inference startup |
 | `MAX_CONCURRENT_INDEX_JOBS` | `2` | `2` (ECS) | Bounded background indexing pool size |
-| `REDIS_URL` | `redis://127.0.0.1:6379/0` | `redis://127.0.0.1:6379/0` (ECS sidecar) | Redis URL (`rediss://` TLS verification preserved) |
+| `REDIS_URL` | `redis://127.0.0.1:6379/0` | Secrets Manager (`code-compass/prod/redis-url`) when `use_external_redis=true` (or sidecar loopback in Stage 1) | Redis URL (`rediss://` TLS verification preserved) |
 | `REDIS_KEY_PREFIX` | `cc:v2` | `cc:v2` | Versioned Redis key prefix |
 | `REDIS_MAX_CONNECTIONS` | `16` | `16` | Redis connection pool limit |
 | `RATE_LIMIT_QUERY_PER_MINUTE` | `120` | `120` | Per-session `/api/query` limit |
@@ -91,10 +92,10 @@ Internal Application Load Balancer (private subnets, idle_timeout=120s)
   │ HTTP :8000 (ALB SG -> ECS SG only)
   ▼
 ECS Fargate Task (1 task in public subnets, Linux/amd64, 2 vCPU, 8 GB RAM)
-  ├── code-compass-api (FastAPI CPU, port 8000, --workers 1, Essential=true)
-  └── redis sidecar (public.ecr.aws/docker/library/redis:7.4.8-alpine, 127.0.0.1:6379, 256MB allkeys-lru, Essential=false)
+  └── code-compass-api (FastAPI CPU, port 8000, --workers 1, Essential=true)
+        ├── Dedicated Redis EC2 (t4g.micro ARM64, private IP :6379, requirepass, 256 MB LRU)
         ├── Qdrant Cloud (HTTPS :6333, authoritative indexes)
-        ├── Amazon Bedrock (qwen.qwen3-coder-30b-a3b-v1:0 in us-east-2)
+        ├── Amazon Bedrock (qwen.qwen3-coder-30b-a3b-v1:0 Converse + ConverseStream)
         ├── SageMaker Inference Endpoint (1x ml.g5.xlarge, Qwen3-Embedding-0.6B + Reranker)
         └── CloudWatch Logs (/ecs/code-compass-api)
 ```
@@ -106,25 +107,26 @@ ECS Fargate Task (1 task in public subnets, Linux/amd64, 2 vCPU, 8 GB RAM)
 - **Caching & forwarding**: CloudFront uses `Managed-CachingDisabled`, `Managed-AllViewerExceptHostHeader` (forwards `X-Proxy-Secret`, `X-Session-Id`, `Content-Type`, and query parameters), `AllowedMethods` (`GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE`), `ViewerProtocolPolicy: https-only`, `ConnectionAttempts: 1`, and `origin_read_timeout = 120` (within verified account quota `L-AECE9FA7 = 120s`).
 - **No NAT Gateway**: The ECS Fargate task runs in existing public subnets (`subnet-098ab2d13ff8c5d70`, `subnet-0d4371b686b526ad7`) with `assign_public_ip = true` for outbound GitHub, Qdrant Cloud, and AWS API egress, while `aws_security_group.ecs` restricts inbound port `8000` strictly to `aws_security_group.alb`.
 
-### Redis Sidecar & Task Replacement Behavior
+### Dedicated Redis EC2 Instance & Sidecar Migration
 
-- Both containers share the `awsvpc` task network namespace (`127.0.0.1:6379`). No Redis port is exposed in security groups or registered with the ALB.
-- Redis runs with `--maxmemory 256mb --maxmemory-policy allkeys-lru --save "" --appendonly no` inside a `512 MB` container memory limit.
-- `code-compass-api` declares `dependsOn: [{ containerName = "redis", condition = "HEALTHY" }]` so Redis (`redis-cli -h 127.0.0.1 -p 6379 ping`) becomes healthy before FastAPI starts. Because Redis has `essential = false`, a subsequent Redis crash never kills the FastAPI task (`RedisCache` fails open).
-- **After task replacement or cache eviction**: All Redis cache keys are cleared and repopulated lazily on demand. Qdrant Cloud remains authoritative (`cache_ready=True`, `cache_generation`, `source_revision`), and in-process `repo_lock` / `_active_jobs` coordinate active indexing jobs without relying on Redis.
+- **Hardware & OS**: `t4g.micro` (ARM64, 1 GB RAM, 8 GB encrypted `gp3`, Amazon Linux 2023 ARM64 via SSM parameter lookup), IMDSv2 mandatory (`http_tokens = "required"`), no SSH keys or inbound SSH (managed via SSM Session Manager).
+- **Container & Cache Limits**: Official `public.ecr.aws/docker/library/redis:7.4.8-alpine` pinned by Linux ARM64 manifest digest (`sha256:d6550289...`), `512m` Docker memory limit, `--maxmemory 256mb --maxmemory-policy allkeys-lru --save "" --appendonly no`, `systemd` service restarting idempotently until `code-compass/prod/redis-url` is populated.
+- **Security & Transport Risk**: Inbound TCP `6379` is allowed strictly from `aws_security_group.ecs`; ECS outbound TCP `6379` goes strictly to `aws_security_group.redis`; Redis requires `requirepass` retrieved from Secrets Manager via the EC2 instance role (`ReadRedisUrlSecretOnly`). Intra-VPC traffic over the EC2 private IP uses authenticated plaintext TCP (`redis://`) — residual risk is unencrypted wire traffic inside the VPC perimeter. External `rediss://` deployments preserve full TLS certificate and hostname verification.
+- **Persistence & Task Replacement**: Redis persistence is disabled; restarting EC2 or evicting keys clears ephemeral cache entries cleanly while Qdrant Cloud (`cache_ready=True`) remains authoritative. Set `use_external_redis = false` at any time to roll back immediately to the localhost ECS sidecar.
 
 ## Vercel Hobby Configuration
 
 1. Deploy `ui/` on Vercel Hobby (`Root Directory: ui`). Leave `REACT_APP_API_URL` **unset**.
-2. `ui/vercel.json` sets `"regions": ["cle1"]` (Cleveland / `us-east-2` proximity) and `"maxDuration": 120` (ensure **Fluid Compute** is enabled in Vercel Project Settings -> Functions so Hobby functions support >60s up to 300s).
+2. `ui/vercel.json` sets `"regions": ["cle1"]` (Cleveland / `us-east-2` proximity) and `"maxDuration": 120` (ensure **Fluid Compute** is enabled in Vercel Project Settings -> Functions so Hobby functions support >60s up to 300s). `ui/api/proxy.js` streams `/api/query/stream` incrementally via `response.body` without full-body JSON buffering.
 3. Set Vercel server-side Environment Variables (Production):
    - `BACKEND_API_URL=<backend_api_url Terraform output (https://d....cloudfront.net)>`
    - `PROXY_SHARED_SECRET=<value written to Secrets Manager code-compass/prod/proxy-shared-secret>`
 
 ## GitHub Actions (`v4`) & SageMaker Quota Procedure
 
-- `.github/workflows/ci-cd.yml` runs Terraform fmt/validate, backend + Redis tests, frontend build + proxy tests, CPU container smoke tests, and GPU inference contract checks (`PRELOAD_MODELS=1`) on `push` to `v4` and `pull_request`.
-- Immutable ECR image publishing (`push-ecr`) runs **only** on explicit `workflow_dispatch` from `refs/heads/v4` with `deploy=true` and the protected `production` GitHub environment, outputting immutable `@sha256:...` digests in `$GITHUB_STEP_SUMMARY`.
+- `.github/workflows/ci-cd.yml` runs Terraform fmt/validate, backend + Redis + streaming + migration tests, frontend build + proxy/SSE tests, CPU container smoke tests, and GPU inference contract checks (`PRELOAD_MODELS=1`) on `push` to `v4` and `pull_request`.
+- Immutable ECR image publishing (`push-ecr`) runs **only** on explicit `workflow_dispatch` from `refs/heads/v4` with `deploy=true` and `publish_target=cpu-only` (default, leaves live SageMaker image untouched) or `cpu-and-inference` inside the protected `production` GitHub environment.
+- `scripts/build.sh` builds with `--provenance=false --sbom=false --output type=docker,oci-mediatypes=false` and `scripts/push.sh` asserts `application/vnd.docker.distribution.manifest.v2+json` for `inference` images so SageMaker never receives an OCI image index.
 - Terraform is the **single source of truth** for AWS infrastructure (`apply` and `destroy` are explicit local operations).
 - **Quota-safe SageMaker update (`L-1928E07B = 1.0`)**: Because account quota allows only one `ml.g5.xlarge` endpoint instance at a time, never use `create_before_destroy`. To update the SageMaker image or env vars, first set `enable_sagemaker_endpoint = false` -> `terraform apply`, wait for deletion, then set `enable_sagemaker_endpoint = true` with the new `inference_image_uri` -> `terraform apply`.
 
@@ -136,52 +138,40 @@ ECS Fargate Task (1 task in public subnets, Linux/amd64, 2 vCPU, 8 GB RAM)
 |---|---|---:|---:|---:|
 | SageMaker `ml.g5.xlarge` (1 instance) | ~$1.408 / hr | ~$5.63 | ~$11.26 | ~$33.79 |
 | ECS Fargate (2 vCPU + 8 GB) | ~$0.1165 / hr | ~$0.47 | ~$0.93 | ~$2.80 |
+| Redis EC2 (`t4g.micro` + 8 GB gp3) | ~$0.0095 / hr | ~$0.04 | ~$0.08 | ~$0.23 |
 | Internal ALB (hourly + minimal LCUs) | ~$0.0225 / hr + LCUs | ~$0.10 | ~$0.20 | ~$0.60 |
-| Public IPv4 (1 ECS task IP; internal ALB has 0) | $0.005 / hr | ~$0.02 | ~$0.04 | ~$0.12 |
+| Public IPv4 (1 ECS task IP + 1 Redis EC2 IP) | $0.005 / hr each | ~$0.04 | ~$0.08 | ~$0.24 |
 | CloudFront + VPC Origin (Free Tier covers 1 TB / 10M reqs) | $0.00 within Free Tier | ~$0.00 | ~$0.00 | ~$0.00 |
-| Secrets Manager (3 secrets) + ECR + Logs + Bedrock | Usage-dependent | ~$0.25–$1.50 | ~$0.40–$2.00 | ~$0.50–$3.00 |
-| **Estimated Total** | | **~$6.50–$7.80** | **~$12.80–$14.50** | **~$37.80–$40.30** |
+| Secrets Manager (4 secrets) + ECR + Logs + Bedrock | Usage-dependent | ~$0.30–$1.55 | ~$0.45–$2.05 | ~$0.55–$3.05 |
+| **Estimated Total** | | **~$6.60–$7.85** | **~$13.00–$14.60** | **~$38.20–$40.70** |
 
 *Qdrant Cloud (free cluster) and Vercel Hobby ($0) add $0. AWS Budgets sends email alerts only and never stops running resources.*
 
-### Staged Terraform Deployment Commands (`us-east-2`)
+### Staged Migration Commands (Live Deployment -> Streaming + Redis EC2)
 
-1. **Stage A — Bootstrap** (`enable_sagemaker_endpoint = false`, `enable_ecs_service = false`):
+1. **Publish new CPU image (`publish_target=cpu-only`)** via `.github/workflows/ci-cd.yml` on `v4` (`deploy=true`), keeping the live SageMaker `inference_image_uri` unchanged.
+2. **Stage 1 — Provision EC2 Redis & Streaming IAM while keeping ECS sidecar running** (`enable_redis_ec2 = true`, `use_external_redis = false`):
    ```bash
-   cd infra/terraform
-   cp terraform.tfvars.example terraform.tfvars
-   # Fill cors_origins, qdrant_url, alert_email
-   terraform init
-   terraform plan -out=bootstrap.tfplan
-   terraform apply bootstrap.tfplan
+   terraform -chdir=infra/terraform plan -out=redis-stage1.tfplan
+   terraform -chdir=infra/terraform apply redis-stage1.tfplan
    ```
-2. **Populate Secrets Manager out-of-band** (never stored in Terraform state):
+3. **Populate `code-compass/prod/redis-url` out-of-band and verify Redis via SSM**:
    ```bash
-   aws secretsmanager put-secret-value --region us-east-2 --secret-id code-compass/prod/qdrant-api-key --secret-string '<QDRANT_API_KEY>'
-   aws secretsmanager put-secret-value --region us-east-2 --secret-id code-compass/prod/proxy-shared-secret --secret-string "$(openssl rand -hex 32)"
-   aws secretsmanager put-secret-value --region us-east-2 --secret-id code-compass/prod/metrics-api-token --secret-string "$(openssl rand -hex 24)"
+   REDIS_PRIVATE_IP="$(terraform -chdir=infra/terraform output -raw redis_ec2_private_ip)"
+   REDIS_PASSWORD="$(openssl rand -hex 24)"
+   aws secretsmanager put-secret-value --region us-east-2 \
+     --secret-id code-compass/prod/redis-url \
+     --secret-string "redis://:${REDIS_PASSWORD}@${REDIS_PRIVATE_IP}:6379/0"
    ```
-3. **Publish immutable images to ECR**:
-   Trigger `.github/workflows/ci-cd.yml` via `workflow_dispatch` on `v4` (`deploy=true`), or push from workstation:
+   Wait ~30s for `code-compass-redis.service` to start on EC2 (`aws ssm start-session --target "$(terraform -chdir=infra/terraform output -raw redis_ec2_instance_id)"` -> `systemctl status code-compass-redis && docker ps`).
+4. **Stage 2 — Cut over ECS to External Redis + new Streaming CPU Digest** (set `use_external_redis = true` and update `cpu_image_uri` in `terraform.tfvars`):
    ```bash
-   export AWS_REGION=us-east-2
-   SERVICE=cpu ./scripts/build.sh && SERVICE=cpu ECR_CPU_REPOSITORY=code-compass-cpu ./scripts/push.sh
-   SERVICE=inference ./scripts/build.sh && SERVICE=inference ECR_INFERENCE_REPOSITORY=code-compass-inference ./scripts/push.sh
+   terraform -chdir=infra/terraform plan -out=redis-stage2.tfplan
+   terraform -chdir=infra/terraform apply redis-stage2.tfplan
    ```
-4. **Stage B — Deploy SageMaker GPU Inference** (`ml.g5.xlarge`):
-   Set `enable_sagemaker_endpoint = true` and `inference_image_uri = "<account>.dkr.ecr.us-east-2.amazonaws.com/code-compass-inference@sha256:..."` in `terraform.tfvars`, then:
-   ```bash
-   terraform -chdir=infra/terraform apply
-   AWS_REGION=us-east-2 SAGEMAKER_INFERENCE_ENDPOINT_NAME=code-compass-inference ./scripts/test-inference-endpoint.sh
-   ```
-5. **Stage C — Deploy ECS Task (FastAPI + Redis Sidecar)**:
-   Set `enable_ecs_service = true` and `cpu_image_uri = "<account>.dkr.ecr.us-east-2.amazonaws.com/code-compass-cpu@sha256:..."` in `terraform.tfvars`, then:
-   ```bash
-   terraform -chdir=infra/terraform apply
-   ```
-6. **Configure Vercel** (`BACKEND_API_URL` = `backend_api_url` Terraform output, `PROXY_SHARED_SECRET`) and redeploy UI.
-7. **Complete Terraform Teardown**:
+5. **Redeploy Vercel UI** (`vercel --prod` or Git push to `v4`) so `ui/api/proxy.js` and `ui/src/App.js` serve SSE streaming.
+6. **Complete Terraform Teardown**:
    ```bash
    terraform -chdir=infra/terraform destroy
    ```
-   `terraform destroy` removes the ECS service/task, SageMaker endpoint/config/model, non-empty ECR repositories (`force_delete = true`), CloudFront distribution and VPC origin, internal ALB, private subnets, security groups, Secrets Manager secrets (`recovery_window_in_days = 0`), CloudWatch log groups/alarms, Budgets, and application IAM roles/OIDC provider, while preserving the default VPC, public subnets, Qdrant Cloud, GitHub repository, and Vercel project.
+   `terraform destroy` removes the ECS service/task, Redis EC2 instance + encrypted EBS volume, SageMaker endpoint/config/model, non-empty ECR repositories (`force_delete = true`), CloudFront distribution and VPC origin, internal ALB, private subnets, security groups, Secrets Manager secrets (`recovery_window_in_days = 0`), CloudWatch log groups/alarms, Budgets, and application IAM roles/OIDC provider, while preserving the default VPC, public subnets, Qdrant Cloud, GitHub repository, and Vercel project.

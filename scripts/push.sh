@@ -45,18 +45,24 @@ aws ecr get-login-password --region "$AWS_REGION" \
 docker tag "$image_name:$image_tag" "$remote_image"
 docker push "$remote_image"
 
-image_digest="$(aws ecr describe-images \
+read -r image_digest manifest_media_type < <(aws ecr describe-images \
   --region "$AWS_REGION" \
   --repository-name "$ecr_repository" \
   --image-ids "imageTag=$image_tag" \
-  --query 'imageDetails[0].imageDigest' \
-  --output text)"
+  --query 'imageDetails[0].[imageDigest,imageManifestMediaType]' \
+  --output text)
+
+if [[ "$service" == "inference" && "$manifest_media_type" != "application/vnd.docker.distribution.manifest.v2+json" ]]; then
+  printf 'ERROR: SageMaker requires an individual Docker V2 Schema 2 manifest (application/vnd.docker.distribution.manifest.v2+json), got: %s\n' "$manifest_media_type" >&2
+  exit 1
+fi
 
 immutable_uri="$registry/$ecr_repository@$image_digest"
-printf 'Pushed %s (immutable: %s)\n' "$remote_image" "$immutable_uri"
+printf 'Pushed %s (immutable: %s, media_type: %s)\n' "$remote_image" "$immutable_uri" "$manifest_media_type"
 
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'image_tag_uri=%s\n' "$remote_image" >> "$GITHUB_OUTPUT"
   printf 'image_digest=%s\n' "$image_digest" >> "$GITHUB_OUTPUT"
   printf 'image_uri=%s\n' "$immutable_uri" >> "$GITHUB_OUTPUT"
+  printf 'manifest_media_type=%s\n' "$manifest_media_type" >> "$GITHUB_OUTPUT"
 fi

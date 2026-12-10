@@ -9,11 +9,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from threading import Lock, RLock
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 import boto3
 from botocore.config import Config as BotoConfig
+from botocore.exceptions import BotoCoreError, ClientError
 import numpy as np
 
 from src.app_logging import fields, get_logger
@@ -88,6 +89,76 @@ class _RepoPathIndex:
     is_fallback: List[bool]
     has_error_tokens: List[bool]
     has_setup_tokens: List[bool]
+
+
+class _HiddenTagStreamFilter:
+    """Suppress <think>...</think> and <reasoning>...</reasoning> across chunks."""
+
+    _OPEN_TAGS = ("<think>", "<reasoning>")
+    _CLOSE_TAGS = {"<think>": "</think>", "<reasoning>": "</reasoning>"}
+
+    def __init__(self):
+        self._buffer = ""
+        self._active_close: Optional[str] = None
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        self._buffer += chunk
+        out: List[str] = []
+
+        while self._buffer:
+            lower = self._buffer.lower()
+            if self._active_close is not None:
+                end_idx = lower.find(self._active_close)
+                if end_idx == -1:
+                    # Keep only a suffix that might partially match the closing tag.
+                    keep = len(self._active_close) - 1
+                    if len(self._buffer) > keep:
+                        self._buffer = self._buffer[-keep:]
+                    break
+                self._buffer = self._buffer[end_idx + len(self._active_close):]
+                self._active_close = None
+                continue
+
+            lt_idx = self._buffer.find("<")
+            if lt_idx == -1:
+                out.append(self._buffer)
+                self._buffer = ""
+                break
+
+            if lt_idx > 0:
+                out.append(self._buffer[:lt_idx])
+                self._buffer = self._buffer[lt_idx:]
+                lower = self._buffer.lower()
+
+            matched_open = None
+            possible_prefix = False
+            for open_tag in self._OPEN_TAGS:
+                if lower.startswith(open_tag):
+                    matched_open = open_tag
+                    break
+                if open_tag.startswith(lower):
+                    possible_prefix = True
+            if matched_open is not None:
+                self._active_close = self._CLOSE_TAGS[matched_open]
+                self._buffer = self._buffer[len(matched_open):]
+                continue
+            if possible_prefix:
+                break
+
+            out.append(self._buffer[0])
+            self._buffer = self._buffer[1:]
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._active_close is not None:
+            self._buffer = ""
+            return ""
+        rem = self._buffer
+        self._buffer = ""
+        return rem
 
 
 class SessionCancelledError(RuntimeError):
@@ -1536,6 +1607,377 @@ class CodebaseRAGSystem:
         debug_retrieval: bool = False,
         retrieval_only: bool = False,
     ) -> dict:
+        prepared = self._prepare_question_execution(
+            repo_id=repo_id,
+            session_key=session_key,
+            question=question,
+            top_k=top_k,
+            history=history,
+            debug_retrieval=debug_retrieval,
+            retrieval_only=retrieval_only,
+        )
+        if prepared["kind"] == "immediate":
+            return prepared["response"]
+
+        answer = self._generate_answer(
+            prepared["repo"],
+            prepared["question"],
+            prepared["final_sources"],
+            prepared["normalized_history"],
+            rewritten_query=prepared["rewritten_query"],
+            trace=prepared["trace"],
+        )
+        if debug_retrieval:
+            answer["retrieval_debug"] = prepared["retrieval_debug"]
+            answer["conversation_trace"] = dict(prepared["trace"])
+        return answer
+
+    def answer_question_stream(
+        self,
+        repo_id: int,
+        session_key: str,
+        question: str,
+        top_k: int = 8,
+        history=None,
+        cancel_event=None,
+    ):
+        """Yield SSE-ready RAG events using genuine Bedrock ConverseStream tokens."""
+        request_started_at = time.perf_counter()
+        metrics: Dict[str, Any] = {
+            "retrieval_ms": None,
+            "bedrock_ttft_ms": None,
+            "e2e_ttft_ms": None,
+            "generation_ms": None,
+            "citation_validation_ms": None,
+            "total_ms": None,
+            "input_tokens": None,
+            "output_tokens": None,
+            "output_tokens_source": "unavailable",
+            "output_tokens_per_sec": None,
+            "stop_reason": None,
+            "repaired": False,
+            "cancelled": False,
+            "incomplete": False,
+        }
+
+        def _is_cancelled() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
+
+        yield {
+            "type": "status",
+            "stage": "retrieving",
+            "message": "Searching indexed codebase...",
+        }
+        status_events: List[dict] = []
+        prepared = self._prepare_question_execution(
+            repo_id=repo_id,
+            session_key=session_key,
+            question=question,
+            top_k=top_k,
+            history=history,
+            debug_retrieval=False,
+            retrieval_only=False,
+            on_status=lambda stage, message: status_events.append(
+                {"type": "status", "stage": stage, "message": message}
+            ),
+        )
+        retrieval_completed_at = time.perf_counter()
+        metrics["retrieval_ms"] = round((retrieval_completed_at - request_started_at) * 1000, 2)
+
+        for status_event in status_events:
+            if _is_cancelled():
+                metrics["cancelled"] = True
+                metrics["incomplete"] = True
+                yield {
+                    "type": "error",
+                    "error": "Generation cancelled by client",
+                    "code": "cancelled",
+                    "incomplete": True,
+                    "partial_answer": "",
+                    "metrics": metrics,
+                }
+                return
+            yield status_event
+
+        if _is_cancelled():
+            metrics["cancelled"] = True
+            metrics["incomplete"] = True
+            yield {
+                "type": "error",
+                "error": "Generation cancelled by client",
+                "code": "cancelled",
+                "incomplete": True,
+                "partial_answer": "",
+                "metrics": metrics,
+            }
+            return
+
+        if prepared["kind"] == "immediate":
+            immediate = prepared["response"]
+            if "sources" in immediate:
+                yield {
+                    "type": "sources",
+                    "sources": immediate.get("sources", []),
+                    "implementation_snippets": immediate.get("implementation_snippets", []),
+                    "related_files": immediate.get("related_files", []),
+                    "confidence": immediate.get("confidence", "high"),
+                    "answer_mode": immediate.get("answer_mode"),
+                    "repo": immediate.get("repo"),
+                }
+            answer_text = immediate.get("answer", "")
+            if answer_text:
+                yield {"type": "delta", "text": answer_text}
+            metrics["total_ms"] = round((time.perf_counter() - request_started_at) * 1000, 2)
+            yield {
+                "type": "done",
+                **immediate,
+                "validated": True,
+                "incomplete": False,
+                "metrics": metrics,
+            }
+            return
+
+        repo = prepared["repo"]
+        final_sources = prepared["final_sources"]
+        normalized_history = prepared["normalized_history"]
+        rewritten_query = prepared["rewritten_query"]
+        trace = prepared["trace"]
+        standalone_question = rewritten_query or prepared["question"]
+        answer_mode = self._answer_mode(standalone_question)
+
+        if not final_sources:
+            empty_payload = self._build_empty_sources_response(repo, answer_mode)
+            yield {
+                "type": "sources",
+                "sources": [],
+                "implementation_snippets": [],
+                "related_files": [],
+                "confidence": "low",
+                "answer_mode": answer_mode,
+                "repo": empty_payload["repo"],
+            }
+            yield {"type": "delta", "text": empty_payload["answer"]}
+            metrics["total_ms"] = round((time.perf_counter() - request_started_at) * 1000, 2)
+            yield {
+                "type": "done",
+                **empty_payload,
+                "validated": True,
+                "incomplete": False,
+                "metrics": metrics,
+            }
+            return
+
+        prompt_bundle = self._prepare_generation_prompt(
+            repo=repo,
+            question=prepared["question"],
+            sources=final_sources,
+            history=normalized_history,
+            rewritten_query=rewritten_query,
+            trace=trace,
+        )
+
+        yield {
+            "type": "sources",
+            "sources": prompt_bundle["slim_sources"],
+            "implementation_snippets": prompt_bundle["initial_snippets"],
+            "related_files": self._build_related_files(standalone_question, final_sources),
+            "confidence": self._estimate_confidence(final_sources),
+            "answer_mode": prompt_bundle["answer_mode"],
+            "repo": self._serialize_repo(repo),
+        }
+
+        yield {
+            "type": "status",
+            "stage": "generating",
+            "message": "Generating grounded answer...",
+        }
+
+        if _is_cancelled():
+            metrics["cancelled"] = True
+            metrics["incomplete"] = True
+            yield {
+                "type": "error",
+                "error": "Generation cancelled by client",
+                "code": "cancelled",
+                "incomplete": True,
+                "partial_answer": "",
+                "metrics": metrics,
+            }
+            return
+
+        bedrock_started_at = time.perf_counter()
+        first_delta_at = None
+        collected_chunks: List[str] = []
+        stop_reason = ""
+        usage: Dict[str, Any] = {}
+        stream_started = False
+
+        try:
+            for stream_event in self._stream_markdown_response(
+                prompt_bundle["system_prompt"],
+                prompt_bundle["user_prompt"],
+                trace=trace,
+                cancel_event=cancel_event,
+            ):
+                stream_started = True
+                kind = stream_event["type"]
+                if kind == "delta":
+                    chunk = stream_event["text"]
+                    if not chunk:
+                        continue
+                    now = time.perf_counter()
+                    if first_delta_at is None:
+                        first_delta_at = now
+                        metrics["bedrock_ttft_ms"] = round(
+                            (first_delta_at - bedrock_started_at) * 1000, 2
+                        )
+                        metrics["e2e_ttft_ms"] = round(
+                            (first_delta_at - request_started_at) * 1000, 2
+                        )
+                        profile_duration_ms(
+                            "generation.bedrock_ttft", metrics["bedrock_ttft_ms"]
+                        )
+                        profile_duration_ms(
+                            "generation.e2e_ttft", metrics["e2e_ttft_ms"]
+                        )
+                    collected_chunks.append(chunk)
+                    yield {"type": "delta", "text": chunk}
+                elif kind == "meta":
+                    if stream_event.get("stop_reason"):
+                        stop_reason = stream_event["stop_reason"]
+                    if stream_event.get("usage"):
+                        usage = stream_event["usage"]
+                elif kind == "cancelled":
+                    metrics["cancelled"] = True
+                    metrics["incomplete"] = True
+                    metrics["generation_ms"] = round(
+                        (time.perf_counter() - bedrock_started_at) * 1000, 2
+                    )
+                    metrics["total_ms"] = round(
+                        (time.perf_counter() - request_started_at) * 1000, 2
+                    )
+                    yield {
+                        "type": "error",
+                        "error": "Generation cancelled by client",
+                        "code": "cancelled",
+                        "incomplete": True,
+                        "partial_answer": "".join(collected_chunks).strip(),
+                        "metrics": metrics,
+                    }
+                    return
+        except Exception as exc:
+            error_code = self._classify_bedrock_error(exc)
+            metrics["incomplete"] = True
+            metrics["generation_ms"] = round(
+                (time.perf_counter() - bedrock_started_at) * 1000, 2
+            )
+            metrics["total_ms"] = round(
+                (time.perf_counter() - request_started_at) * 1000, 2
+            )
+            error_logger.warning(
+                "%s",
+                fields(
+                    operation="query_stream",
+                    error_type=type(exc).__name__,
+                    error_code=error_code,
+                    stream_started=stream_started,
+                ),
+            )
+            yield {
+                "type": "error",
+                "error": self._public_stream_error_message(error_code),
+                "code": error_code,
+                "incomplete": True,
+                "partial_answer": "".join(collected_chunks).strip(),
+                "metrics": metrics,
+            }
+            return
+
+        generation_completed_at = time.perf_counter()
+        generation_ms = (generation_completed_at - bedrock_started_at) * 1000
+        metrics["generation_ms"] = round(generation_ms, 2)
+        metrics["stop_reason"] = stop_reason or None
+
+        input_tokens = usage.get("inputTokens")
+        output_tokens = usage.get("outputTokens")
+        if isinstance(input_tokens, int) and input_tokens > 0:
+            metrics["input_tokens"] = input_tokens
+            profile_increment("generation.bedrock_input_tokens", input_tokens)
+        if isinstance(output_tokens, int) and output_tokens > 0:
+            metrics["output_tokens"] = output_tokens
+            metrics["output_tokens_source"] = "actual"
+            profile_increment("generation.bedrock_output_tokens", output_tokens)
+            if generation_ms > 0:
+                metrics["output_tokens_per_sec"] = round(
+                    output_tokens / (generation_ms / 1000.0), 2
+                )
+
+        raw_answer_text = "".join(collected_chunks)
+        if not raw_answer_text.strip():
+            metrics["incomplete"] = True
+            metrics["total_ms"] = round((time.perf_counter() - request_started_at) * 1000, 2)
+            yield {
+                "type": "error",
+                "error": "Model completed without returning visible answer text.",
+                "code": "empty_response",
+                "incomplete": True,
+                "partial_answer": "",
+                "metrics": metrics,
+            }
+            return
+
+        yield {
+            "type": "status",
+            "stage": "validating",
+            "message": "Validating citations and finalizing response...",
+        }
+
+        citation_started_at = time.perf_counter()
+        normalized_answer = self._normalize_markdown_answer(raw_answer_text)
+        finalized_answer = self._finalize_answer(normalized_answer)
+        with profile_span("generation.citation_validation"):
+            validated_answer, citations = self._attach_citations(
+                finalized_answer, final_sources
+            )
+        citation_validation_ms = (time.perf_counter() - citation_started_at) * 1000
+        metrics["citation_validation_ms"] = round(citation_validation_ms, 2)
+        metrics["repaired"] = (
+            finalized_answer != normalized_answer
+            or validated_answer != raw_answer_text.strip()
+        )
+        profile_duration_ms("generation.citation_validation_ms", citation_validation_ms)
+
+        payload = self._build_answer_payload(
+            repo=repo,
+            standalone_question=standalone_question,
+            answer_mode=prompt_bundle["answer_mode"],
+            answer_text=validated_answer,
+            citations=citations,
+            sources=final_sources,
+            slim_sources=prompt_bundle["slim_sources"],
+        )
+        metrics["total_ms"] = round((time.perf_counter() - request_started_at) * 1000, 2)
+        profile_duration_ms("generation.stream_total", metrics["total_ms"])
+
+        yield {
+            "type": "done",
+            **payload,
+            "validated": True,
+            "incomplete": False,
+            "metrics": metrics,
+        }
+
+    def _prepare_question_execution(
+        self,
+        repo_id: int,
+        session_key: str,
+        question: str,
+        top_k: int = 8,
+        history=None,
+        debug_retrieval: bool = False,
+        retrieval_only: bool = False,
+        on_status=None,
+    ) -> dict:
         with self.repo_lock:
             self._cleanup_expired_sessions()
             repo = self.repositories.get(repo_id)
@@ -1595,7 +2037,7 @@ class CodebaseRAGSystem:
             answer = self._casual_response(repo, question)
             if debug_retrieval:
                 answer["conversation_trace"] = dict(trace)
-            return answer
+            return {"kind": "immediate", "response": answer}
 
         if conversation_plan.route == "clarify":
             answer = self._clarification_response(
@@ -1604,7 +2046,7 @@ class CodebaseRAGSystem:
             )
             if debug_retrieval:
                 answer["conversation_trace"] = dict(trace)
-            return answer
+            return {"kind": "immediate", "response": answer}
 
         if not repo_ready:
             raise ValueError("Repository is not ready for questions yet")
@@ -1789,6 +2231,8 @@ class CodebaseRAGSystem:
             )
 
             rerank_pool = min(len(merged), max(50, top_k * 8))
+            if on_status is not None:
+                on_status("reranking", "Reranking candidate code evidence...")
             with profile_span("retrieval.reranking"):
                 reranked = self.hybrid_search.rerank(
                     rerank_query,
@@ -1873,20 +2317,18 @@ class CodebaseRAGSystem:
             if debug_retrieval:
                 answer["retrieval_debug"] = retrieval_debug
                 answer["conversation_trace"] = dict(trace)
-            return answer
+            return {"kind": "immediate", "response": answer}
 
-        answer = self._generate_answer(
-            repo,
-            question,
-            final_sources,
-            normalized_history,
-            rewritten_query=rewritten_query,
-            trace=trace,
-        )
-        if debug_retrieval:
-            answer["retrieval_debug"] = retrieval_debug
-            answer["conversation_trace"] = dict(trace)
-        return answer
+        return {
+            "kind": "ready",
+            "repo": repo,
+            "question": question,
+            "final_sources": final_sources,
+            "normalized_history": normalized_history,
+            "rewritten_query": rewritten_query,
+            "trace": trace,
+            "retrieval_debug": retrieval_debug,
+        }
 
     def end_session(self, session_key: str):
         with self.repo_lock:
@@ -1898,7 +2340,31 @@ class CodebaseRAGSystem:
             self._delete_repositories(repos)
 
 
-    def _generate_answer(
+    def _build_empty_sources_response(self, repo, answer_mode: str) -> dict:
+        empty_answer = (
+            "I could not find enough grounded evidence in the indexed codebase "
+            "to answer that confidently."
+        )
+        return {
+            "answer": empty_answer,
+            "direct_answer": empty_answer,
+            "answer_mode": answer_mode,
+            "answer_sections": [
+                {
+                    "key": "explanation",
+                    "title": "Explanation",
+                    "type": "markdown",
+                    "content": empty_answer,
+                }
+            ],
+            "implementation_snippets": [],
+            "related_files": [],
+            "confidence": "low",
+            "sources": [],
+            "repo": self._serialize_repo(repo),
+        }
+
+    def _prepare_generation_prompt(
         self,
         repo,
         question: str,
@@ -1910,30 +2376,6 @@ class CodebaseRAGSystem:
         prompt_started_at = time.perf_counter()
         standalone_question = rewritten_query or question
         answer_mode = self._answer_mode(standalone_question)
-        if not sources:
-            empty_answer = (
-                "I could not find enough grounded evidence in the indexed codebase "
-                "to answer that confidently."
-            )
-            return {
-                "answer": empty_answer,
-                "direct_answer": empty_answer,
-                "answer_mode": answer_mode,
-                "answer_sections": [
-                    {
-                        "key": "explanation",
-                        "title": "Explanation",
-                        "type": "markdown",
-                        "content": empty_answer,
-                    }
-                ],
-                "implementation_snippets": [],
-                "related_files": [],
-                "confidence": "low",
-                "sources": [],
-                "repo": self._serialize_repo(repo),
-            }
-
         generation_context = GenerationContextBuilder().build(
             sources,
             standalone_question,
@@ -2018,28 +2460,25 @@ Explain this question from the implementation:
             "generation.prompt_construction",
             (time.perf_counter() - prompt_started_at) * 1000,
         )
-        answer_text, finish_reason = self._generate_markdown_response(
-            system_prompt,
-            user_prompt,
-            trace=trace,
-        )
+        return {
+            "standalone_question": standalone_question,
+            "answer_mode": answer_mode,
+            "slim_sources": slim_sources,
+            "initial_snippets": implementation_snippets,
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+        }
 
-        if self._looks_incomplete(answer_text, finish_reason):
-            profile_increment("generation.answer_repair_invocations")
-            repair_started_at = time.perf_counter()
-            answer_text, _ = self._generate_markdown_response(
-                system_prompt,
-                f"{user_prompt.strip()}\n\nRewrite the answer more concisely so it is complete.",
-                trace=trace,
-            )
-            profile_duration_ms(
-                "generation.answer_repair",
-                (time.perf_counter() - repair_started_at) * 1000,
-            )
-
-        answer_text = self._finalize_answer(answer_text)
-        with profile_span("generation.citation_validation"):
-            answer_text, citations = self._attach_citations(answer_text, sources)
+    def _build_answer_payload(
+        self,
+        repo,
+        standalone_question: str,
+        answer_mode: str,
+        answer_text: str,
+        citations: List[dict],
+        sources: List[dict],
+        slim_sources: List[dict],
+    ) -> dict:
         implementation_snippets = self._select_implementation_snippets(
             standalone_question,
             sources,
@@ -2089,6 +2528,62 @@ Explain this question from the implementation:
             "sources": slim_sources,
             "repo": self._serialize_repo(repo),
         }
+
+    def _generate_answer(
+        self,
+        repo,
+        question: str,
+        sources: list,
+        history=None,
+        rewritten_query: Optional[str] = None,
+        trace: Optional[dict] = None,
+    ) -> dict:
+        standalone_question = rewritten_query or question
+        answer_mode = self._answer_mode(standalone_question)
+        if not sources:
+            return self._build_empty_sources_response(repo, answer_mode)
+
+        prompt_bundle = self._prepare_generation_prompt(
+            repo=repo,
+            question=question,
+            sources=sources,
+            history=history,
+            rewritten_query=rewritten_query,
+            trace=trace,
+        )
+        system_prompt = prompt_bundle["system_prompt"]
+        user_prompt = prompt_bundle["user_prompt"]
+        answer_text, finish_reason = self._generate_markdown_response(
+            system_prompt,
+            user_prompt,
+            trace=trace,
+        )
+
+        if self._looks_incomplete(answer_text, finish_reason):
+            profile_increment("generation.answer_repair_invocations")
+            repair_started_at = time.perf_counter()
+            answer_text, _ = self._generate_markdown_response(
+                system_prompt,
+                f"{user_prompt.strip()}\n\nRewrite the answer more concisely so it is complete.",
+                trace=trace,
+            )
+            profile_duration_ms(
+                "generation.answer_repair",
+                (time.perf_counter() - repair_started_at) * 1000,
+            )
+
+        answer_text = self._finalize_answer(answer_text)
+        with profile_span("generation.citation_validation"):
+            answer_text, citations = self._attach_citations(answer_text, sources)
+        return self._build_answer_payload(
+            repo=repo,
+            standalone_question=standalone_question,
+            answer_mode=prompt_bundle["answer_mode"],
+            answer_text=answer_text,
+            citations=citations,
+            sources=sources,
+            slim_sources=prompt_bundle["slim_sources"],
+        )
 
     def _configure_llm(self):
         bedrock_region = (
@@ -2163,6 +2658,124 @@ Explain this question from the implementation:
         if not text.strip():
             raise RuntimeError("Bedrock Qwen returned an empty response.")
         return self._normalize_markdown_answer(text), response.get("stopReason", "")
+
+    def _stream_markdown_response(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        trace: Optional[dict] = None,
+        cancel_event=None,
+    ):
+        """Stream visible answer text deltas from Bedrock ConverseStream."""
+        if trace is not None:
+            trace["final_prompt"] = self._format_bedrock_prompt(
+                system_prompt,
+                user_prompt,
+            )
+        response = self.llm_client.converse_stream(
+            modelId=self.llm_model,
+            system=[{"text": system_prompt.strip()}],
+            messages=[
+                {
+                    "role": "user",
+                    "content": [{"text": user_prompt.strip()}],
+                }
+            ],
+            inferenceConfig={
+                "temperature": 0.1,
+                "maxTokens": 2200,
+            },
+        )
+        stream = response.get("stream")
+        if stream is None:
+            raise RuntimeError("Bedrock ConverseStream did not return an event stream.")
+
+        hidden_filter = _HiddenTagStreamFilter()
+        try:
+            for event in stream:
+                if cancel_event is not None and cancel_event.is_set():
+                    yield {"type": "cancelled"}
+                    return
+                if not isinstance(event, dict):
+                    continue
+                for err_key in (
+                    "internalServerException",
+                    "modelStreamErrorException",
+                    "validationException",
+                    "throttlingException",
+                    "serviceUnavailableException",
+                ):
+                    if err_key in event:
+                        detail = event[err_key]
+                        msg = (
+                            detail.get("message")
+                            if isinstance(detail, dict)
+                            else str(detail)
+                        )
+                        raise RuntimeError(f"{err_key}: {msg}")
+
+                if "contentBlockDelta" in event:
+                    delta = event["contentBlockDelta"].get("delta", {})
+                    # Ignore reasoningContent deltas completely; never expose internal reasoning.
+                    raw_text = delta.get("text")
+                    if raw_text:
+                        visible = hidden_filter.feed(raw_text)
+                        if visible:
+                            yield {"type": "delta", "text": visible}
+                elif "messageStop" in event:
+                    stop_reason = event["messageStop"].get("stopReason", "")
+                    if stop_reason:
+                        yield {"type": "meta", "stop_reason": stop_reason}
+                elif "metadata" in event:
+                    usage = event["metadata"].get("usage") or {}
+                    if usage:
+                        yield {"type": "meta", "usage": usage}
+
+            trailing = hidden_filter.flush()
+            if trailing:
+                yield {"type": "delta", "text": trailing}
+        finally:
+            close_fn = getattr(stream, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    @staticmethod
+    def _classify_bedrock_error(exc: Exception) -> str:
+        if isinstance(exc, ClientError):
+            code = (
+                exc.response.get("Error", {}).get("Code", "")
+                if hasattr(exc, "response") and isinstance(exc.response, dict)
+                else ""
+            )
+            lowered = code.lower()
+            if "throttl" in lowered or "too_many" in lowered:
+                return "throttled"
+            if "accessdenied" in lowered or "unauthorized" in lowered:
+                return "access_denied"
+            if "validation" in lowered:
+                return "validation_error"
+            return "bedrock_client_error"
+        if isinstance(exc, BotoCoreError):
+            return "bedrock_transport_error"
+        msg = str(exc).lower()
+        if "throttl" in msg:
+            return "throttled"
+        return "stream_error"
+
+    @staticmethod
+    def _public_stream_error_message(error_code: str) -> str:
+        messages = {
+            "throttled": "Generation was rate-limited by Bedrock. Please retry shortly.",
+            "access_denied": "Streaming generation permission is not enabled on the backend role.",
+            "validation_error": "Bedrock rejected the generation request parameters.",
+            "bedrock_transport_error": "Upstream Bedrock stream interrupted before completion.",
+        }
+        return messages.get(
+            error_code, "Answer generation failed before completion."
+        )
 
     @staticmethod
     def _format_bedrock_prompt(system_prompt: str, user_prompt: str) -> str:

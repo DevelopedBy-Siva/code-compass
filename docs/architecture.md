@@ -5,16 +5,17 @@ Code Compass supports a monolithic runtime (`INFERENCE_MODE=local`) and a split 
 ```text
 Browser
   -> React on Vercel Hobby (cle1)
-  -> Vercel API proxy (ui/api/proxy.js, server-side X-Proxy-Secret)
+  -> Vercel API proxy (ui/api/proxy.js, server-side X-Proxy-Secret, unbuffered SSE piping)
   -> Amazon CloudFront (HTTPS *.cloudfront.net, CachingDisabled, VPC Origin)
   -> Internal Application Load Balancer (HTTP :80 in private subnets)
   -> ECS Fargate Task (2 vCPU, 8 GB RAM, Linux x86-64, single task in public subnets)
        ├── FastAPI CPU orchestration (server_app:app, port 8000, --workers 1)
-       ├── Redis sidecar container (127.0.0.1:6379, 256 MB allkeys-lru, no persistence)
+       ├── Dedicated EC2 Redis host (t4g.micro ARM64, authenticated TCP :6379, 256 MB LRU, no persistence)
+       │     (sidecar 127.0.0.1:6379 retained via use_external_redis=false for Stage 1 / rollback)
        ├── Qdrant Cloud (repository chunks, vectors, and cache generations)
        ├── SageMaker ml.g5.xlarge endpoint or local HTTP GPU service (inference_app:app)
        │    └── Qwen3-Embedding-0.6B + Qwen3-Reranker-0.6B
-       └── Amazon Bedrock (rewrite and answer generation)
+       └── Amazon Bedrock (rewrite, Converse, and ConverseStream generation)
 ```
 
 `INFERENCE_MODE` selects the inference backend:
@@ -27,8 +28,15 @@ Container builds select `SERVICE=cpu` (torch-free `requirements-cpu.txt` + `serv
 ## Security & Single-Task Boundaries
 
 - **Server-to-server proxy authentication**: Vercel Hobby (`ui/api/proxy.js`) attaches `X-Proxy-Secret` (`PROXY_SHARED_SECRET`) from server-side environment variables and strips any client-supplied auth headers before forwarding to `BACKEND_API_URL`. ECS FastAPI rejects protected `/api/*` and `/invocations` requests without a matching `X-Proxy-Secret` (failing closed in `APP_ENV=production` with `INFERENCE_MODE=sagemaker`), while leaving `/api/health` and `/ping` open for ALB and container health checks.
-- **Network isolation without a NAT Gateway or custom domain**: CloudFront serves HTTPS (`*.cloudfront.net`) with caching disabled and forwards requests over a private CloudFront VPC Origin to an internal HTTP ALB (`port 80`) inside two private subnets (`172.31.48.0/24`, `172.31.49.0/24`). The ALB security group permits port `80` only from those private VPC-origin subnets (no public ALB IP). The ECS Fargate task runs in the default VPC's existing public subnets with `assignPublicIp: ENABLED` for outbound GitHub, Qdrant Cloud, and AWS API egress, while `EcsSecurityGroup` restricts inbound traffic strictly to port `8000` from `AlbSecurityGroup`. The Redis sidecar binds strictly to `127.0.0.1:6379` inside the shared `awsvpc` task network with no ALB target or security group ingress.
-- **Single-task deployment safety & sidecar cache loss**: Repository metadata, active sessions, in-memory chunk stores, `FastBM25Index`, `_RepoPathIndex`, and background indexing threads are process-local (`--workers 1`). ECS uses `DesiredCount: 1` with `minimumHealthyPercent: 0` and `maximumPercent: 100` so old tasks drain before a replacement starts. On task replacement, the ephemeral Redis sidecar cache is cleared; this is safe because Qdrant Cloud (`cache_ready=True`, `cache_generation`, `source_revision`) remains authoritative and in-process locks coordinate active jobs.
+- **Network isolation without a NAT Gateway or custom domain**: CloudFront serves HTTPS (`*.cloudfront.net`) with caching disabled and forwards requests over a private CloudFront VPC Origin to an internal HTTP ALB (`port 80`) inside two private subnets (`172.31.48.0/24`, `172.31.49.0/24`). The ALB security group permits port `80` only from those private VPC-origin subnets (no public ALB IP). The ECS Fargate task runs in the default VPC's existing public subnets with `assignPublicIp: ENABLED` for outbound GitHub, Qdrant Cloud, and AWS API egress, while `EcsSecurityGroup` restricts inbound traffic strictly to port `8000` from `AlbSecurityGroup`.
+- **Dedicated Redis EC2 isolation, security, and transport risk**: In Stage 2 (`use_external_redis = true`), Redis runs as an isolated Docker container (`public.ecr.aws/docker/library/redis:7.4.8-alpine` ARM64 digest) on a `t4g.micro` (1 GB RAM, 8 GB encrypted gp3, IMDSv2 required, SSM Session Manager only, no SSH). Inbound TCP `6379` is restricted strictly to `EcsSecurityGroup`, ECS outbound TCP `6379` is restricted strictly to the Redis security group, and `requirepass` is injected dynamically from Secrets Manager (`code-compass/prod/redis-url`). Traffic inside the AWS VPC between ECS and EC2 uses authenticated plaintext TCP (`redis://`) rather than mutually-authenticated TLS; residual risk is sniffing within the single-account private VPC (acceptable for ephemeral cache entries and non-authoritative job telemetry), while `RedisCache` preserves full TLS certificate and hostname verification for any external `rediss://` URL.
+- **Single-task boundaries & horizontal scaling limits**: Moving Redis onto EC2 isolates cache memory and lifecycle from the CPU container (`--workers 1`), and lets CPU, GPU (`ml.g5.xlarge`), and cache tier be modified independently. However, horizontal scaling of ECS remains blocked because repository metadata, active sessions, in-memory chunk stores, `FastBM25Index`, `_RepoPathIndex`, and background indexing leases still live in process-local memory. ECS keeps `DesiredCount: 1` with `minimumHealthyPercent: 0` and `maximumPercent: 100`. Cache loss or eviction is safe because Qdrant Cloud (`cache_ready=True`, `cache_generation`, `source_revision`) remains authoritative.
+
+## End-to-End Streaming & Citation Validation
+
+- `POST /api/query/stream` emits UTF-8 Server-Sent Events (`status`, `sources`, `delta`, `done`, `error`) bridged asynchronously from Bedrock `ConverseStream` via a bounded `asyncio.Queue(maxsize=64)`, periodic `: heartbeat\n\n` keepalives, and immediate `threading.Event` upstream cancellation when `request.is_disconnected()` triggers or the client invokes `AbortController` (`Stop`).
+- Any `reasoningContent` deltas or `<think>` / `<reasoning>` tag spans are stripped before emission.
+- **Provisional stream vs validated completion**: `ui/api/proxy.js` pipes `response.body` chunks without calling `.text()`/`.json()`. `ui/src/App.js` renders streamed tokens as a provisional Markdown answer while withholding final clickable citations/snippets until the `done` event delivers the post-stream `_finalize_answer` + `_attach_citations` reconciled response (`repaired` flag + measured TTFT, actual token throughput, and validation duration). Cancelled or failed streams stay marked incomplete and are omitted from follow-up `history`. `POST /api/query` remains intact for synchronous regression and benchmark runs.
 
 ## Indexing
 

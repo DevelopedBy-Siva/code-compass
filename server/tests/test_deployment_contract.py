@@ -41,10 +41,12 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertNotIn("refs/heads/main", workflow)
         self.assertIn("terraform fmt -check -recursive infra/terraform", workflow)
         self.assertIn("terraform -chdir=infra/terraform validate", workflow)
+        self.assertIn("cpu-only", workflow)
+        self.assertIn("cpu-and-inference", workflow)
         self.assertNotIn("deploy-infra.sh", workflow)
         self.assertNotIn("code-compass-infra.yaml", workflow)
 
-    def test_terraform_defines_cloudfront_vpc_origin_redis_sidecar_and_staged_toggles(self):
+    def test_terraform_defines_cloudfront_vpc_origin_redis_ec2_and_staged_toggles(self):
         tf_dir = REPOSITORY_ROOT / "infra/terraform"
         tf_text = "\n".join(
             path.read_text(encoding="utf-8") for path in sorted(tf_dir.glob("*.tf"))
@@ -63,16 +65,32 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertIn("default     = 2048", tf_text)
         self.assertIn("deployment_minimum_healthy_percent = 0", tf_text)
         self.assertIn("deployment_maximum_percent         = 100", tf_text)
-        self.assertIn('name              = "redis"', tf_text)
-        self.assertIn("memory            = 512", tf_text)
-        self.assertIn('"256mb"', tf_text)
-        self.assertIn('"allkeys-lru"', tf_text)
-        self.assertIn("redis-cli -h 127.0.0.1 -p 6379 ping", tf_text)
+        # Dedicated EC2 Redis + staged migration toggles and sidecar rollback support.
+        self.assertIn('resource "aws_instance" "redis"', tf_text)
+        self.assertIn('default     = "t4g.micro"', tf_text)
+        self.assertIn("http_tokens                 = \"required\"", tf_text)
+        self.assertIn("encrypted             = true", tf_text)
+        self.assertIn("AmazonSSMManagedInstanceCore", tf_text)
+        self.assertIn('resource "aws_secretsmanager_secret" "redis_url"', tf_text)
+        self.assertIn("code-compass/${var.environment}/redis-url", tf_text)
+        self.assertIn("--maxmemory 256mb --maxmemory-policy allkeys-lru", tf_text)
+        self.assertIn("var.use_external_redis ? []", tf_text)
+        self.assertIn('name = "REDIS_URL", valueFrom = aws_secretsmanager_secret.redis_url.arn', tf_text)
         self.assertIn('"redis://127.0.0.1:6379/0"', tf_text)
-        self.assertIn('condition     = "HEALTHY"', tf_text)
+        self.assertIn("bedrock:InvokeModelWithResponseStream", tf_text)
+        self.assertIn("enable_redis_ec2", tf_text)
+        self.assertIn("use_external_redis", tf_text)
         self.assertIn("enable_sagemaker_endpoint", tf_text)
         self.assertIn("enable_ecs_service", tf_text)
         self.assertIn("force_delete         = true", tf_text)
+
+    def test_sagemaker_build_and_push_enforce_docker_v2_manifest(self):
+        build_script = (REPOSITORY_ROOT / "scripts/build.sh").read_text(encoding="utf-8")
+        push_script = (REPOSITORY_ROOT / "scripts/push.sh").read_text(encoding="utf-8")
+        self.assertIn("--provenance=false", build_script)
+        self.assertIn("--sbom=false", build_script)
+        self.assertIn("oci-mediatypes=false", build_script)
+        self.assertIn("application/vnd.docker.distribution.manifest.v2+json", push_script)
 
     def test_cuda_requirement_is_scoped_to_sagemaker_deployment(self):
         dockerfile = (SERVER_ROOT / "Dockerfile").read_text(encoding="utf-8")

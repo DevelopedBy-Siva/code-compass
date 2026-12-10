@@ -48,11 +48,22 @@ if [[ "$service" != "cpu" ]]; then
   )
 fi
 
-docker build \
-  "${build_args[@]}" \
-  --file "$repo_root/server/$dockerfile" \
-  --tag "$image_name:$image_tag" \
-  "$repo_root/server"
+if docker buildx version >/dev/null 2>&1; then
+  docker buildx build \
+    --provenance=false \
+    --sbom=false \
+    --output "type=docker,oci-mediatypes=false" \
+    "${build_args[@]}" \
+    --file "$repo_root/server/$dockerfile" \
+    --tag "$image_name:$image_tag" \
+    "$repo_root/server"
+else
+  DOCKER_BUILDKIT=1 docker build \
+    "${build_args[@]}" \
+    --file "$repo_root/server/$dockerfile" \
+    --tag "$image_name:$image_tag" \
+    "$repo_root/server"
+fi
 
 printf 'Built %s:%s (%s) for %s\n' \
   "$image_name" "$image_tag" "$service" "$docker_platform"

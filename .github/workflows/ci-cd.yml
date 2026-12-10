@@ -11,6 +11,14 @@ on:
         required: true
         default: false
         type: boolean
+      publish_target:
+        description: Container images to publish when deploy is enabled
+        required: true
+        default: cpu-only
+        type: choice
+        options:
+          - cpu-only
+          - cpu-and-inference
 
 permissions:
   contents: read
@@ -245,13 +253,13 @@ jobs:
           PY
 
       - name: Package verified GPU inference image for ECR job
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' && inputs.publish_target == 'cpu-and-inference' }}
         run: |
           docker save "code-compass-inference:$IMAGE_TAG" | zstd -T0 -1 -o /tmp/code-compass-inference.tar.zst
           ls -lh /tmp/code-compass-inference.tar.zst
 
       - name: Upload verified GPU inference image
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' && inputs.publish_target == 'cpu-and-inference' }}
         uses: actions/upload-artifact@v4
         with:
           name: inference-image-${{ github.sha }}
@@ -293,6 +301,7 @@ jobs:
           path: /tmp
 
       - name: Download and load verified GPU inference image
+        if: ${{ inputs.publish_target == 'cpu-and-inference' }}
         uses: actions/download-artifact@v4
         with:
           name: inference-image-${{ github.sha }}
@@ -301,7 +310,9 @@ jobs:
       - name: Load Docker images
         run: |
           zstd -dc /tmp/code-compass-cpu.tar.zst | docker load
-          zstd -dc /tmp/code-compass-inference.tar.zst | docker load
+          if [[ "${{ inputs.publish_target }}" == "cpu-and-inference" ]]; then
+            zstd -dc /tmp/code-compass-inference.tar.zst | docker load
+          fi
 
       - name: Configure temporary AWS credentials through GitHub OIDC
         uses: aws-actions/configure-aws-credentials@v4
@@ -316,8 +327,9 @@ jobs:
           IMAGE_NAME: code-compass-cpu
         run: ./scripts/push.sh
 
-      - name: Push GPU inference image to ECR
+      - name: Push GPU inference image to ECR (validates Docker V2 Schema 2 manifest)
         id: push-inference
+        if: ${{ inputs.publish_target == 'cpu-and-inference' }}
         env:
           SERVICE: inference
           IMAGE_NAME: code-compass-inference
@@ -328,5 +340,9 @@ jobs:
           {
             echo "### Published Immutable ECR Images"
             echo "- \`cpu_image_uri\`: \`${{ steps.push-cpu.outputs.image_uri }}\`"
-            echo "- \`inference_image_uri\`: \`${{ steps.push-inference.outputs.image_uri }}\`"
+            if [[ "${{ inputs.publish_target }}" == "cpu-and-inference" ]]; then
+              echo "- \`inference_image_uri\`: \`${{ steps.push-inference.outputs.image_uri }}\` (\`${{ steps.push-inference.outputs.manifest_media_type }}\`)"
+            else
+              echo "- \`inference_image_uri\`: _(reused live digest; \`publish_target=cpu-only\`)_"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"

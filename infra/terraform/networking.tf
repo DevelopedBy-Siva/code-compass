@@ -142,6 +142,17 @@ resource "aws_security_group" "ecs" {
     cidr_blocks = ["0.0.0.0/0"]
   }
 
+  dynamic "egress" {
+    for_each = var.enable_redis_ec2 ? [1] : []
+    content {
+      description     = "Authenticated Redis TCP 6379 strictly to dedicated Redis EC2 security group"
+      from_port       = 6379
+      to_port         = 6379
+      protocol        = "tcp"
+      security_groups = [aws_security_group.redis[0].id]
+    }
+  }
+
   tags = {
     Name = "${local.name_prefix}-ecs-sg"
   }

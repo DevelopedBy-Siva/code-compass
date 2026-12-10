@@ -1,3 +1,5 @@
+import asyncio
+import concurrent.futures
 import hmac
 import json
 import os
@@ -11,7 +13,7 @@ from typing import Any, Dict, List, Literal, Optional
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field, HttpUrl, ValidationError
 
 from src import __version__
@@ -405,6 +407,189 @@ async def query_repository(
             ),
         )
         raise HTTPException(status_code=500, detail="Query failed") from exc
+
+
+def _encode_sse_frame(event_type: str, payload: Dict[str, Any]) -> bytes:
+    data = json.dumps(payload, ensure_ascii=False)
+    return f"event: {event_type}\ndata: {data}\n\n".encode("utf-8")
+
+
+@app.post("/api/query/stream", dependencies=[Depends(require_proxy_secret)])
+async def query_repository_stream(
+    request: Request,
+    body: QueryRequest,
+    session_id: str = Depends(require_session_id),
+    rag_system: CodebaseRAGSystem = Depends(get_rag_system),
+):
+    _enforce_rate_limit("query", session_id)
+    started_at = time.perf_counter()
+    question = body.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
+    query_logger.info("stream_question=%s", json.dumps(question, ensure_ascii=False))
+
+    stream_timeout_seconds = max(
+        10.0, float(os.getenv("QUERY_STREAM_TIMEOUT_SECONDS", "115.0"))
+    )
+    heartbeat_interval_seconds = max(
+        2.0, float(os.getenv("QUERY_STREAM_HEARTBEAT_SECONDS", "10.0"))
+    )
+    queue_maxsize = max(8, int(os.getenv("QUERY_STREAM_QUEUE_MAXSIZE", "64")))
+
+    loop = asyncio.get_running_loop()
+    event_queue: asyncio.Queue = asyncio.Queue(maxsize=queue_maxsize)
+    cancel_event = threading.Event()
+    deadline = time.monotonic() + stream_timeout_seconds
+
+    def _enqueue_blocking(item: tuple[str, Optional[Dict[str, Any]]]) -> bool:
+        fut = asyncio.run_coroutine_threadsafe(event_queue.put(item), loop)
+        while not cancel_event.is_set():
+            try:
+                fut.result(timeout=0.2)
+                return True
+            except concurrent.futures.TimeoutError:
+                if time.monotonic() >= deadline:
+                    cancel_event.set()
+                    fut.cancel()
+                    return False
+            except Exception:
+                fut.cancel()
+                return False
+        fut.cancel()
+        return False
+
+    def _enqueue_sentinel():
+        def _put_nowait_safe():
+            if event_queue.full():
+                try:
+                    event_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                event_queue.put_nowait(("__end__", None))
+            except asyncio.QueueFull:
+                pass
+
+        try:
+            loop.call_soon_threadsafe(_put_nowait_safe)
+        except RuntimeError:
+            pass
+
+    def _produce_stream():
+        try:
+            for event in rag_system.answer_question_stream(
+                repo_id=body.repo_id,
+                session_key=session_id,
+                question=question,
+                top_k=body.top_k,
+                history=body.history,
+                cancel_event=cancel_event,
+            ):
+                event_type = event.get("type", "status")
+                if not _enqueue_blocking((event_type, event)):
+                    break
+        except ValueError as exc:
+            if not cancel_event.is_set():
+                _enqueue_blocking(
+                    (
+                        "error",
+                        {
+                            "type": "error",
+                            "error": str(exc),
+                            "code": "invalid_request",
+                            "incomplete": True,
+                        },
+                    )
+                )
+        except Exception as exc:
+            error_logger.exception(
+                "%s",
+                fields(
+                    operation="query_stream",
+                    message="Streaming query failed",
+                    error_type=type(exc).__name__,
+                ),
+            )
+            if not cancel_event.is_set():
+                _enqueue_blocking(
+                    (
+                        "error",
+                        {
+                            "type": "error",
+                            "error": "Query failed before completion.",
+                            "code": "internal_error",
+                            "incomplete": True,
+                        },
+                    )
+                )
+        finally:
+            _enqueue_sentinel()
+
+    worker_task = asyncio.create_task(asyncio.to_thread(_produce_stream))
+
+    async def event_stream():
+        last_sent_at = time.monotonic()
+        try:
+            while True:
+                if await request.is_disconnected():
+                    cancel_event.set()
+                    break
+                now = time.monotonic()
+                if now >= deadline:
+                    cancel_event.set()
+                    yield _encode_sse_frame(
+                        "error",
+                        {
+                            "type": "error",
+                            "error": "Streaming query exceeded timeout before completion.",
+                            "code": "timeout",
+                            "incomplete": True,
+                        },
+                    )
+                    break
+
+                try:
+                    event_type, payload = await asyncio.wait_for(
+                        event_queue.get(), timeout=0.5
+                    )
+                except asyncio.TimeoutError:
+                    if time.monotonic() - last_sent_at >= heartbeat_interval_seconds:
+                        yield b": heartbeat\n\n"
+                        last_sent_at = time.monotonic()
+                    continue
+
+                if event_type == "__end__":
+                    break
+                yield _encode_sse_frame(event_type, payload or {})
+                last_sent_at = time.monotonic()
+                if event_type == "done" and payload:
+                    query_logger.info(
+                        "%s",
+                        fields(
+                            stream=True,
+                            retrieved=len(payload.get("sources", [])),
+                            latency=f"{time.perf_counter() - started_at:.2f}s",
+                        ),
+                    )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
+        finally:
+            cancel_event.set()
+            try:
+                await asyncio.wait_for(worker_task, timeout=2.0)
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post("/api/session/end", dependencies=[Depends(require_proxy_secret)])

@@ -66,3 +66,15 @@ output "proxy_shared_secret_arn" {
 output "metrics_api_token_secret_arn" {
   value = aws_secretsmanager_secret.metrics_api_token.arn
 }
+
+output "redis_url_secret_arn" {
+  value = aws_secretsmanager_secret.redis_url.arn
+}
+
+output "redis_ec2_instance_id" {
+  value = var.enable_redis_ec2 ? aws_instance.redis[0].id : ""
+}
+
+output "redis_ec2_private_ip" {
+  value = var.enable_redis_ec2 ? aws_instance.redis[0].private_ip : ""
+}

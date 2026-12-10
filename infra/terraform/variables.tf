@@ -124,9 +124,44 @@ variable "cpu_image_uri" {
 }
 
 variable "redis_image_uri" {
-  description = "Pinned Redis sidecar container image URI."
+  description = "Pinned Redis sidecar container image URI (retained for Stage 1 migration and rollback)."
   type        = string
   default     = "public.ecr.aws/docker/library/redis:7.4.8-alpine@sha256:7aec734b2bb298a1d769fd8729f13b8514a41bf90fcdd1f38ec52267fbaa8ee6"
+}
+
+variable "enable_redis_ec2" {
+  description = "Provision dedicated ARM64 EC2 Docker Redis instance, SG, and secret permissions."
+  type        = bool
+  default     = true
+}
+
+variable "use_external_redis" {
+  description = "Stage 2 Redis cutover: true removes ECS Redis sidecar and injects REDIS_URL from Secrets Manager; false retains sidecar for safe Stage 1 / rollback."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.use_external_redis || var.enable_redis_ec2
+    error_message = "use_external_redis requires enable_redis_ec2 to be true."
+  }
+}
+
+variable "redis_ec2_instance_type" {
+  description = "EC2 instance type for the dedicated Redis container host."
+  type        = string
+  default     = "t4g.micro"
+}
+
+variable "redis_ec2_root_volume_size_gb" {
+  description = "Encrypted gp3 root volume size (GiB) for the dedicated Redis EC2 instance."
+  type        = number
+  default     = 8
+}
+
+variable "redis_ec2_image_uri" {
+  description = "Pinned Linux ARM64 manifest digest for official Redis 7.4.8 Alpine on t4g.micro."
+  type        = string
+  default     = "public.ecr.aws/docker/library/redis:7.4.8-alpine@sha256:d6550289be540d3c543ffa836fce6e74c265773c0d833953d0461d347729bb70"
 }
 
 variable "enable_sagemaker_endpoint" {

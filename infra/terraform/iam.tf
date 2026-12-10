@@ -34,6 +34,7 @@ resource "aws_iam_role_policy" "ecs_execution_secrets" {
         aws_secretsmanager_secret.qdrant_api_key.arn,
         aws_secretsmanager_secret.proxy_shared_secret.arn,
         aws_secretsmanager_secret.metrics_api_token.arn,
+        aws_secretsmanager_secret.redis_url.arn,
       ]
     }]
   })
@@ -71,8 +72,8 @@ resource "aws_iam_role_policy" "ecs_task_runtime" {
           "bedrock:InvokeModelWithResponseStream",
         ]
         Resource = [
-          "arn:aws:bedrock:${local.bedrock_region}::foundation-model/*",
-          "arn:aws:bedrock:${local.bedrock_region}:${local.account_id}:inference-profile/*",
+          "arn:aws:bedrock:${local.bedrock_region}::foundation-model/${var.bedrock_model_id}",
+          "arn:aws:bedrock:${local.bedrock_region}:${local.account_id}:inference-profile/*${var.bedrock_model_id}*",
         ]
       },
     ]

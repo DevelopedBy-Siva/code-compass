@@ -42,7 +42,7 @@ Clone + code-aware parse
 Developer question
     │
     ▼
-React app + Vercel Hobby proxy (X-Proxy-Secret)
+React app + Vercel Hobby proxy (X-Proxy-Secret, unbuffered SSE)
     │  HTTPS (*.cloudfront.net)
     ▼
 Amazon CloudFront (VPC Origin) ──► Internal ALB (:80)
@@ -50,20 +50,20 @@ Amazon CloudFront (VPC Origin) ──► Internal ALB (:80)
                                       ▼
                                   ECS Fargate task (2 vCPU / 8 GB)
                                       ├── FastAPI CPU (--workers 1, port 8000)
-                                      │     ├── Redis sidecar (127.0.0.1:6379, 256 MB LRU)
+                                      │     ├── Dedicated EC2 Redis (t4g.micro ARM64, auth :6379, 256 MB LRU)
                                       │     ├── Qdrant Cloud (semantic + lexical search)
                                       │     ├── BM25 + path and intent signals
                                       │     ├── SageMaker ml.g5.xlarge GPU endpoint
                                       │     │      └── Qwen3 embeddings + reranking
-                                      │     └── Amazon Bedrock generation
-                                      │            └── answer with source citations
+                                      │     └── Amazon Bedrock ConverseStream
+                                      │            └── streamed answer + validated citations
 ```
 
-The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. The generation step receives selected evidence and returns citations linked to retrieved sources. Qdrant keeps repository indexes available across sessions.
+The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. `POST /api/query/stream` streams Bedrock `ConverseStream` tokens end-to-end over SSE (`status`, `sources`, `delta`, `done`, `error`), keeping streamed output provisional until deterministic citation validation and repair finish. Qdrant keeps repository indexes available across sessions.
 
-The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) forwards requests over HTTPS to the CloudFront VPC-origin entrypoint (`BackendApiUrl`) using a server-side shared secret (`PROXY_SHARED_SECRET`).
+The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) forwards requests and incremental SSE streams over HTTPS to the CloudFront VPC-origin entrypoint (`BackendApiUrl`) using a server-side shared secret (`PROXY_SHARED_SECRET`).
 
-The split runtime, container configurations, Terraform infrastructure (`infra/terraform/`), and consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) are implemented and tested locally, while live AWS provisioning, `ml.g5.xlarge` (A10G) GPU validation, live Bedrock testing, and end-to-end browser acceptance tests remain for the temporary deployment phase. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
+Terraform infrastructure (`infra/terraform/`) and the consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) support staged deployment and validation without modifying live GPU inference resources during CPU updates. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
 
 ### Deployment evidence
 

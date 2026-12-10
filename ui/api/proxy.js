@@ -95,6 +95,16 @@ export function buildUpstreamRequest(req) {
       requiresSession: true,
     };
   }
+  if (method === "POST" && joined === "query/stream") {
+    return {
+      method: "POST",
+      path: "/api/query/stream",
+      sessionId,
+      body: req.body ?? {},
+      requiresSession: true,
+      streaming: true,
+    };
+  }
   if (method === "POST" && joined === "session/end") {
     return {
       method: "POST",
@@ -107,11 +117,11 @@ export function buildUpstreamRequest(req) {
   return { error: [404, "Route not found"] };
 }
 
-export function buildUpstreamHeaders({ method, sessionId, sharedSecret }) {
+export function buildUpstreamHeaders({ method, sessionId, sharedSecret, streaming = false }) {
   // Always construct a clean allowlisted header set so user-supplied headers
   // (including X-Proxy-Secret or Authorization) cannot override proxy auth.
   const headers = {
-    accept: "application/json",
+    accept: streaming ? "text/event-stream" : "application/json",
     "x-proxy-secret": sharedSecret,
   };
   if (sessionId) {
@@ -151,12 +161,31 @@ export default async function handler(req, res) {
     method: upstream.method,
     sessionId: upstream.sessionId,
     sharedSecret,
+    streaming: Boolean(upstream.streaming),
   });
+
+  const abortController = new AbortController();
+  let timedOut = false;
+  let clientDisconnected = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    abortController.abort();
+  }, timeoutMs);
+
+  const onClose = () => {
+    if (!res.writableFinished) {
+      clientDisconnected = true;
+      abortController.abort();
+    }
+  };
+  if (typeof res.on === "function") {
+    res.on("close", onClose);
+  }
 
   const fetchOptions = {
     method: upstream.method,
     headers,
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: abortController.signal,
   };
   if (upstream.method === "POST" && upstream.body !== undefined) {
     fetchOptions.body =
@@ -167,6 +196,71 @@ export default async function handler(req, res) {
 
   try {
     const response = await fetch(`${baseUrl}${upstream.path}`, fetchOptions);
+
+    if (upstream.streaming && response.ok && response.body) {
+      res.status(response.status);
+      if (typeof res.setHeader === "function") {
+        res.setHeader(
+          "Content-Type",
+          response.headers.get("content-type") || "text/event-stream; charset=utf-8",
+        );
+        res.setHeader("Cache-Control", "no-cache, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+      }
+      if (typeof res.flushHeaders === "function") {
+        res.flushHeaders();
+      }
+
+      const reader = response.body.getReader();
+      const abortReader = () => {
+        reader.cancel().catch(() => {});
+      };
+      abortController.signal.addEventListener("abort", abortReader, { once: true });
+      try {
+        while (!abortController.signal.aborted) {
+          const { done, value } = await reader.read();
+          if (done || abortController.signal.aborted) {
+            break;
+          }
+          if (!value || value.length === 0) {
+            continue;
+          }
+          const ok = res.write(Buffer.from(value));
+          if (typeof res.flush === "function") {
+            res.flush();
+          }
+          if (!ok && typeof res.once === "function") {
+            await new Promise((resolve) => {
+              let settled = false;
+              const finish = () => {
+                if (settled) return;
+                settled = true;
+                res.off?.("drain", finish);
+                res.off?.("close", finish);
+                abortController.signal.removeEventListener("abort", finish);
+                resolve();
+              };
+              res.once("drain", finish);
+              res.once("close", finish);
+              abortController.signal.addEventListener("abort", finish, { once: true });
+            });
+          }
+        }
+      } finally {
+        abortController.signal.removeEventListener("abort", abortReader);
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel cleanup errors on already-closed streams.
+        }
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+      return undefined;
+    }
+
     const responseText = await response.text();
     let responseBody = {};
     if (responseText) {
@@ -178,14 +272,33 @@ export default async function handler(req, res) {
     }
     return res.status(response.status).json(responseBody);
   } catch (error) {
+    if (clientDisconnected) {
+      if (!res.writableEnded) {
+        res.end();
+      }
+      return undefined;
+    }
     const isTimeout =
-      error?.name === "TimeoutError" || error?.name === "AbortError";
+      timedOut ||
+      error?.name === "TimeoutError" ||
+      (error?.name === "AbortError" && timedOut);
     console.error("Backend proxy request failed", {
       name: error?.name || "Error",
       path: upstream.path,
     });
+    if (res.headersSent) {
+      if (!res.writableEnded) {
+        res.end();
+      }
+      return undefined;
+    }
     return res
       .status(isTimeout ? 504 : 502)
       .json({ detail: isTimeout ? "Backend request timed out" : "Backend invocation failed" });
+  } finally {
+    clearTimeout(timeoutId);
+    if (typeof res.off === "function") {
+      res.off("close", onClose);
+    }
   }
 }

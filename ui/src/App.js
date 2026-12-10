@@ -15,8 +15,9 @@ import tsx from "react-syntax-highlighter/dist/esm/languages/prism/tsx";
 import typescript from "react-syntax-highlighter/dist/esm/languages/prism/typescript";
 import yaml from "react-syntax-highlighter/dist/esm/languages/prism/yaml";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
-import { ArrowRight, ChevronDown, ChevronUp, Code2, Compass, Files, Plus } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronUp, Code2, Compass, Files, Plus, Square } from "lucide-react";
 import { API_URL, getSessionHeaders, getSessionId, resetSessionId } from "./config";
+import { consumeSseResponse } from "./streaming";
 
 [
   ["bash", bash],
@@ -37,6 +38,8 @@ import { API_URL, getSessionHeaders, getSessionId, resetSessionId } from "./conf
 function App() {
   const [sessionId, setSessionId] = useState(() => getSessionId());
   const activeSessionIdRef = useRef(sessionId);
+  const streamAbortRef = useRef(null);
+  const activeRequestIdRef = useRef(0);
   const [repoUrl, setRepoUrl] = useState("");
   const [reindex, setReindex] = useState(false);
   const [repos, setRepos] = useState([]);
@@ -57,17 +60,6 @@ function App() {
   const messages = useMemo(
     () => (selectedRepoId ? messagesByRepo[selectedRepoId] || [] : []),
     [messagesByRepo, selectedRepoId],
-  );
-  const setMessages = useCallback(
-    (updater) => {
-      if (!selectedRepoId) return;
-      setMessagesByRepo((current) => {
-        const prev = current[selectedRepoId] || [];
-        const next = typeof updater === "function" ? updater(prev) : updater;
-        return { ...current, [selectedRepoId]: next };
-      });
-    },
-    [selectedRepoId],
   );
 
   const refreshRepos = useCallback(async (preserveSelection = true) => {
@@ -175,7 +167,31 @@ function App() {
     }
   };
 
+  const abortActiveStream = useCallback(() => {
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+    activeRequestIdRef.current += 1;
+    setAsking(false);
+  }, []);
+
+  const updateRepoMessages = useCallback((targetRepoId, updater) => {
+    if (!targetRepoId) return;
+    setMessagesByRepo((current) => {
+      const prev = current[targetRepoId] || [];
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      return { ...current, [targetRepoId]: next };
+    });
+  }, []);
+
+  const stopGenerating = useCallback(() => {
+    if (!streamAbortRef.current) return;
+    streamAbortRef.current.abort();
+  }, []);
+
   const sendQuestion = async () => {
+    if (asking) return;
     if (!selectedRepo) {
       setFormError("Index a repository first.");
       return;
@@ -189,61 +205,380 @@ function App() {
     const value = question.trim();
     if (!value) return;
 
+    const targetRepo = selectedRepo;
+    const targetRepoId = targetRepo.id;
+    const requestSessionId = activeSessionIdRef.current;
+    const requestId = activeRequestIdRef.current + 1;
+    activeRequestIdRef.current = requestId;
+
+    const abortController = new AbortController();
+    streamAbortRef.current = abortController;
+
+    const clientStartedAt = performance.now();
+    let firstTokenAt = null;
+
+    const timestamp = Date.now();
     const userMessage = {
-      id: `user-${Date.now()}`,
+      id: `user-${timestamp}`,
       role: "user",
       content: value,
     };
+    const assistantMessageId = `answer-${timestamp}`;
+    const placeholderMessage = {
+      id: assistantMessageId,
+      role: "assistant",
+      content: "",
+      streaming: true,
+      provisional: true,
+      incomplete: false,
+      statusStage: "retrieving",
+      statusMessage: "Searching indexed codebase...",
+      answerData: null,
+    };
 
-    setMessages((current) => [...current, userMessage]);
+    const completedHistory = messages
+      .filter(
+        (message) =>
+          (message.role === "user"
+            || (message.role === "assistant" && message.answerData && !message.incomplete))
+          && typeof message.content === "string"
+          && message.content.trim(),
+      )
+      .slice(-6)
+      .map((message) => ({
+        role: message.role,
+        content: message.content,
+      }));
+
+    updateRepoMessages(targetRepoId, (current) => [
+      ...current,
+      userMessage,
+      placeholderMessage,
+    ]);
     setQuestion("");
     setFormError("");
     setAsking(true);
 
+    let streamedText = "";
+    let pendingDeltaBuffer = "";
+    let flushTimer = null;
+    let receivedTerminalEvent = false;
+
+    const flushPendingDeltas = () => {
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!pendingDeltaBuffer) return;
+      streamedText += pendingDeltaBuffer;
+      pendingDeltaBuffer = "";
+      if (
+        activeRequestIdRef.current !== requestId
+        || activeSessionIdRef.current !== requestSessionId
+      ) {
+        return;
+      }
+      const nextText = streamedText;
+      updateRepoMessages(targetRepoId, (current) =>
+        current.map((item) => {
+          if (item.id !== assistantMessageId) return item;
+          return {
+            ...item,
+            content: nextText,
+            answerData: item.answerData
+              ? {
+                  ...item.answerData,
+                  answer: nextText,
+                  direct_answer: nextText,
+                }
+              : {
+                  answer: nextText,
+                  direct_answer: nextText,
+                  repo: targetRepo,
+                  provisional: true,
+                },
+          };
+        }),
+      );
+    };
+
+    const scheduleDeltaFlush = () => {
+      if (flushTimer !== null) return;
+      flushTimer = window.setTimeout(flushPendingDeltas, 35);
+    };
+
     try {
-      const { data } = await axios.post(
-        `${API_URL}/api/query`,
-        {
-          repo_id: selectedRepo.id,
+      const response = await fetch(`${API_URL}/api/query/stream`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "text/event-stream",
+          ...getSessionHeaders(requestSessionId),
+        },
+        body: JSON.stringify({
+          repo_id: targetRepoId,
           question: value,
           top_k: 8,
-          history: messages
-            .filter(
-              (message) =>
-                (message.role === "user" || message.role === "assistant")
-                && typeof message.content === "string"
-                && message.content.trim()
-                && (message.role !== "assistant" || message.answerData),
-            )
-            .slice(-6)
-            .map((message) => ({
-              role: message.role,
-              content: message.content,
-            })),
-        },
-        {
-          headers: sessionHeaders,
-        },
-      );
+          history: completedHistory,
+        }),
+        signal: abortController.signal,
+      });
 
-      const assistantMessage = {
-        id: `answer-${Date.now()}`,
-        role: "assistant",
-        content: data.answer,
-        answerData: data,
-      };
+      if (!response.ok) {
+        let errorDetail = "Query failed.";
+        try {
+          const errorJson = await response.json();
+          if (errorJson?.detail) {
+            errorDetail = errorJson.detail;
+          }
+        } catch {
+          // Keep generic fallback message if body is not JSON.
+        }
+        throw new Error(errorDetail);
+      }
 
-      setMessages((current) => [...current, assistantMessage]);
+      await consumeSseResponse(response, (eventType, eventData) => {
+        if (
+          activeRequestIdRef.current !== requestId
+          || activeSessionIdRef.current !== requestSessionId
+        ) {
+          return;
+        }
+
+        if (eventType === "status") {
+          flushPendingDeltas();
+          updateRepoMessages(targetRepoId, (current) =>
+            current.map((item) =>
+              item.id === assistantMessageId
+                ? {
+                    ...item,
+                    statusStage: eventData?.stage || item.statusStage,
+                    statusMessage: eventData?.message || item.statusMessage,
+                  }
+                : item,
+            ),
+          );
+          return;
+        }
+
+        if (eventType === "sources") {
+          flushPendingDeltas();
+          updateRepoMessages(targetRepoId, (current) =>
+            current.map((item) => {
+              if (item.id !== assistantMessageId) return item;
+              return {
+                ...item,
+                statusMessage: item.statusMessage || "Evidence selected",
+                answerData: {
+                  ...(eventData || {}),
+                  answer: streamedText,
+                  direct_answer: streamedText,
+                  provisional: true,
+                },
+              };
+            }),
+          );
+          return;
+        }
+
+        if (eventType === "delta") {
+          const chunk = eventData?.text || "";
+          if (!chunk) return;
+          if (firstTokenAt === null) {
+            firstTokenAt = performance.now();
+          }
+          pendingDeltaBuffer += chunk;
+          scheduleDeltaFlush();
+          return;
+        }
+
+        if (eventType === "done") {
+          flushPendingDeltas();
+          receivedTerminalEvent = true;
+          const clientTotalMs = Math.round(performance.now() - clientStartedAt);
+          const clientTtftMs =
+            firstTokenAt !== null ? Math.round(firstTokenAt - clientStartedAt) : null;
+          const finalPayload = {
+            ...(eventData || {}),
+            provisional: false,
+            client_metrics: {
+              client_ttft_ms: clientTtftMs,
+              client_total_ms: clientTotalMs,
+            },
+          };
+          updateRepoMessages(targetRepoId, (current) =>
+            current.map((item) =>
+              item.id === assistantMessageId
+                ? {
+                    ...item,
+                    content: finalPayload.answer || streamedText,
+                    answerData: finalPayload,
+                    streaming: false,
+                    provisional: false,
+                    incomplete: false,
+                    statusStage: "done",
+                    statusMessage: "",
+                  }
+                : item,
+            ),
+          );
+          return;
+        }
+
+        if (eventType === "error") {
+          flushPendingDeltas();
+          receivedTerminalEvent = true;
+          const partial = eventData?.partial_answer || streamedText;
+          if (!partial) {
+            updateRepoMessages(targetRepoId, (current) =>
+              current.filter(
+                (item) => item.id !== userMessage.id && item.id !== assistantMessageId,
+              ),
+            );
+            setQuestion(value);
+            setFormError(eventData?.error || "Query failed.");
+          } else {
+            updateRepoMessages(targetRepoId, (current) =>
+              current.map((item) =>
+                item.id === assistantMessageId
+                  ? {
+                      ...item,
+                      content: partial,
+                      answerData: {
+                        ...(item.answerData || {}),
+                        answer: partial,
+                        direct_answer: partial,
+                        provisional: true,
+                      },
+                      streaming: false,
+                      provisional: true,
+                      incomplete: true,
+                      incompleteReason:
+                        eventData?.error || "Response incomplete — stream interrupted.",
+                      statusStage: "error",
+                      statusMessage: "",
+                    }
+                  : item,
+              ),
+            );
+          }
+        }
+      });
+
+      flushPendingDeltas();
+      if (
+        !receivedTerminalEvent
+        && activeRequestIdRef.current === requestId
+        && activeSessionIdRef.current === requestSessionId
+      ) {
+        if (!streamedText) {
+          updateRepoMessages(targetRepoId, (current) =>
+            current.filter(
+              (item) => item.id !== userMessage.id && item.id !== assistantMessageId,
+            ),
+          );
+          setQuestion(value);
+          setFormError("Response stream closed before completion.");
+        } else {
+          updateRepoMessages(targetRepoId, (current) =>
+            current.map((item) =>
+              item.id === assistantMessageId
+                ? {
+                    ...item,
+                    streaming: false,
+                    incomplete: true,
+                    incompleteReason: "Response stream ended before final validation.",
+                    statusStage: "error",
+                    statusMessage: "",
+                  }
+                : item,
+            ),
+          );
+        }
+      }
     } catch (error) {
-      setMessages((current) => current.filter((item) => item.id !== userMessage.id));
-      setQuestion(value);
-      setFormError(error?.response?.data?.detail || "Query failed.");
+      flushPendingDeltas();
+      if (
+        activeRequestIdRef.current !== requestId
+        || activeSessionIdRef.current !== requestSessionId
+      ) {
+        return;
+      }
+      if (error?.name === "AbortError") {
+        if (!streamedText) {
+          updateRepoMessages(targetRepoId, (current) =>
+            current.filter(
+              (item) => item.id !== userMessage.id && item.id !== assistantMessageId,
+            ),
+          );
+          setQuestion(value);
+        } else {
+          updateRepoMessages(targetRepoId, (current) =>
+            current.map((item) =>
+              item.id === assistantMessageId
+                ? {
+                    ...item,
+                    content: streamedText,
+                    answerData: {
+                      ...(item.answerData || {}),
+                      answer: streamedText,
+                      direct_answer: streamedText,
+                      provisional: true,
+                    },
+                    streaming: false,
+                    provisional: true,
+                    incomplete: true,
+                    incompleteReason:
+                      "Generation stopped before validation — not saved to conversation history.",
+                    statusStage: "cancelled",
+                    statusMessage: "",
+                  }
+                : item,
+            ),
+          );
+        }
+      } else if (streamedText) {
+        updateRepoMessages(targetRepoId, (current) =>
+          current.map((item) =>
+            item.id === assistantMessageId
+              ? {
+                  ...item,
+                  streaming: false,
+                  incomplete: true,
+                  incompleteReason: error?.message || "Stream interrupted.",
+                  statusStage: "error",
+                  statusMessage: "",
+                }
+              : item,
+          ),
+        );
+      } else {
+        updateRepoMessages(targetRepoId, (current) =>
+          current.filter(
+            (item) => item.id !== userMessage.id && item.id !== assistantMessageId,
+          ),
+        );
+        setQuestion(value);
+        setFormError(error?.message || "Query failed.");
+      }
     } finally {
-      setAsking(false);
+      if (flushTimer !== null) {
+        window.clearTimeout(flushTimer);
+      }
+      if (streamAbortRef.current === abortController) {
+        streamAbortRef.current = null;
+      }
+      if (
+        activeRequestIdRef.current === requestId
+        && activeSessionIdRef.current === requestSessionId
+      ) {
+        setAsking(false);
+      }
     }
   };
 
   const openAddRepository = () => {
+    abortActiveStream();
     setRepoUrl("");
     setReindex(false);
     setFormError("");
@@ -252,6 +587,7 @@ function App() {
   };
 
   const switchRepository = (nextRepoId) => {
+    abortActiveStream();
     setFormError("");
     setQuestion("");
     setSelectedRepoId(Number(nextRepoId));
@@ -259,6 +595,7 @@ function App() {
   };
 
   const endSession = () => {
+    abortActiveStream();
     const endingSessionId = sessionId;
 
     setRepos([]);
@@ -309,6 +646,7 @@ function App() {
       selectedRepo={selectedRepo}
       sendQuestion={sendQuestion}
       setQuestion={setQuestion}
+      stopGenerating={stopGenerating}
       switchRepository={switchRepository}
     />
   );
@@ -448,6 +786,7 @@ function WorkspaceScreen({
   selectedRepo,
   sendQuestion,
   setQuestion,
+  stopGenerating,
   switchRepository,
 }) {
   const messagesContainerRef = useRef(null);
@@ -461,10 +800,13 @@ function WorkspaceScreen({
     if (!container) return undefined;
 
     const frame = window.requestAnimationFrame(() => {
-      container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: asking ? "auto" : "smooth",
+      });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [messages]);
+  }, [messages, asking]);
 
   return (
     <div
@@ -534,8 +876,21 @@ function WorkspaceScreen({
                         : "max-w-full border-white/10 bg-white/[0.03] text-white",
                     ].join(" ")}
                   >
-                    {message.answerData ? (
-                      <AnswerBlock answer={message.answerData} repo={selectedRepo} />
+                    {message.role === "assistant" && (message.streaming || message.answerData || message.incomplete) ? (
+                      <AnswerBlock
+                        answer={
+                          message.answerData || {
+                            answer: message.content || "",
+                            direct_answer: message.content || "",
+                            repo: selectedRepo,
+                          }
+                        }
+                        repo={selectedRepo}
+                        streaming={Boolean(message.streaming)}
+                        incomplete={Boolean(message.incomplete)}
+                        incompleteReason={message.incompleteReason}
+                        statusMessage={message.statusMessage}
+                      />
                     ) : (
                       <p className="text-sm leading-7">{message.content}</p>
                     )}
@@ -561,13 +916,26 @@ function WorkspaceScreen({
                       }
                     }}
                   />
-                  <button
-                    className="absolute bottom-4 right-4 flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white backdrop-blur-xl transition hover:bg-white/10 disabled:cursor-wait disabled:text-zinc-500"
-                    onClick={sendQuestion}
-                    disabled={asking}
-                  >
-                    {asking ? <SpinnerOnly /> : <ArrowRight className="h-5 w-5" strokeWidth={2.2} />}
-                  </button>
+                  {asking ? (
+                    <button
+                      type="button"
+                      className="absolute bottom-4 right-4 inline-flex h-9 items-center gap-1.5 rounded-full border border-rose-300/35 bg-rose-500/20 px-3 text-xs font-medium text-rose-100 backdrop-blur-xl transition hover:bg-rose-500/35"
+                      onClick={stopGenerating}
+                      aria-label="Stop generating"
+                    >
+                      <Square className="h-3.5 w-3.5 fill-current" />
+                      Stop
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="absolute bottom-4 right-4 flex h-9 w-9 items-center justify-center rounded-full bg-white/10 text-white backdrop-blur-xl transition hover:bg-white/20"
+                      onClick={sendQuestion}
+                      aria-label="Send question"
+                    >
+                      <ArrowRight className="h-5 w-5" strokeWidth={2.2} />
+                    </button>
+                  )}
                 </div>
                 <div className="text-sm text-rose-400">{formError || ""}</div>
               </div>
@@ -601,20 +969,51 @@ function buildGitHubSourceUrl(repo, filePath, lineStart, lineEnd) {
   return baseUrl;
 }
 
-function AnswerBlock({ answer, repo }) {
+function AnswerBlock({
+  answer,
+  repo,
+  streaming = false,
+  incomplete = false,
+  incompleteReason = "",
+  statusMessage = "",
+}) {
   const activeRepo = answer.repo || repo;
-  const snippets = answer.implementation_snippets || [];
-  const relatedFiles = answer.related_files || [];
+  const isProvisional = streaming || incomplete || Boolean(answer.provisional);
+  const snippets = isProvisional ? [] : answer.implementation_snippets || [];
+  const relatedFiles = isProvisional ? [] : answer.related_files || [];
   const isArchitecture = answer.answer_mode === "architecture";
-  const answerParts = splitArchitectureAnswer(answer.direct_answer || answer.answer || "");
+  const rawText = answer.direct_answer || answer.answer || "";
+  const answerParts = splitArchitectureAnswer(rawText);
+  const metrics = answer.metrics;
+  const clientMetrics = answer.client_metrics;
 
   return (
     <div className="space-y-7 text-sm leading-7 text-zinc-100">
-      <AnswerSection eyebrow={isArchitecture ? "Architecture walkthrough" : "Implementation"}>
-        <MarkdownAnswer
-          value={isArchitecture ? answerParts.walkthrough : answer.direct_answer || answer.answer}
-        />
-      </AnswerSection>
+      {streaming ? (
+        <div className="flex flex-wrap items-center gap-2.5 text-xs text-zinc-300">
+          <SpinnerOnly />
+          <span>{statusMessage || "Streaming response..."}</span>
+          {rawText ? (
+            <span className="rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-0.5 text-[11px] text-zinc-400">
+              Provisional stream (validating citations on completion)
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+
+      {incomplete ? (
+        <div className="rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-200">
+          {incompleteReason || "Incomplete response — citations not validated and turn not saved."}
+        </div>
+      ) : null}
+
+      {rawText ? (
+        <AnswerSection eyebrow={isArchitecture ? "Architecture walkthrough" : "Implementation"}>
+          <MarkdownAnswer
+            value={isArchitecture ? answerParts.walkthrough : rawText}
+          />
+        </AnswerSection>
+      ) : null}
 
       {snippets.length > 0 ? (
         <AnswerSection eyebrow="Relevant implementation">
@@ -679,6 +1078,29 @@ function AnswerBlock({ answer, repo }) {
             })}
           </div>
         </AnswerSection>
+      ) : null}
+
+      {!isProvisional && (metrics || clientMetrics) ? (
+        <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-white/10 pt-3 font-mono text-[11px] text-zinc-500">
+          {clientMetrics?.client_ttft_ms != null ? (
+            <span>Browser TTFT {clientMetrics.client_ttft_ms}ms</span>
+          ) : null}
+          {metrics?.retrieval_ms != null ? (
+            <span>Retrieval {metrics.retrieval_ms}ms</span>
+          ) : null}
+          {metrics?.generation_ms != null ? (
+            <span>Generation {metrics.generation_ms}ms</span>
+          ) : null}
+          {metrics?.output_tokens_source === "actual" && metrics?.output_tokens_per_sec != null ? (
+            <span>{metrics.output_tokens_per_sec} tok/s (actual {metrics.output_tokens} tok)</span>
+          ) : null}
+          {metrics?.citation_validation_ms != null ? (
+            <span>Citations {metrics.citation_validation_ms}ms</span>
+          ) : null}
+          {metrics?.total_ms != null ? (
+            <span>Validated {metrics.total_ms}ms</span>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );
