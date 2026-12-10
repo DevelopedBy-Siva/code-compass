@@ -5,7 +5,7 @@ Code Compass supports a monolithic runtime (`INFERENCE_MODE=local`) and a split 
 ```text
 Browser
   -> React on Vercel Hobby (cle1)
-  -> Vercel API proxy (ui/api/proxy.js, DEMO_ACCESS_PASSCODE cookie + X-Proxy-Secret)
+  -> Vercel API proxy (ui/api/proxy.js, server-side X-Proxy-Secret)
   -> Amazon CloudFront (HTTPS *.cloudfront.net, CachingDisabled, VPC Origin)
   -> Internal Application Load Balancer (HTTP :80 in private subnets)
   -> ECS Fargate Task (2 vCPU, 8 GB RAM, Linux x86-64, single task in public subnets)
@@ -26,7 +26,7 @@ Container builds select `SERVICE=cpu` (torch-free `requirements-cpu.txt` + `serv
 
 ## Security & Single-Task Boundaries
 
-- **Demo access gate & server-to-server proxy auth**: Vercel Hobby (`ui/api/proxy.js`) protects both the UI and API proxy using `DEMO_ACCESS_PASSCODE` (verified via SHA-256 constant-time comparison to issue a signed `HttpOnly` cookie) before attaching `X-Proxy-Secret` (`PROXY_SHARED_SECRET`) and stripping any client-supplied auth headers. ECS FastAPI rejects protected `/api/*` and `/invocations` requests without a matching `X-Proxy-Secret` (failing closed in `APP_ENV=production` with `INFERENCE_MODE=sagemaker`), while leaving `/api/health` and `/ping` open for ALB and container health checks.
+- **Server-to-server proxy authentication**: Vercel Hobby (`ui/api/proxy.js`) attaches `X-Proxy-Secret` (`PROXY_SHARED_SECRET`) from server-side environment variables and strips any client-supplied auth headers before forwarding to `BACKEND_API_URL`. ECS FastAPI rejects protected `/api/*` and `/invocations` requests without a matching `X-Proxy-Secret` (failing closed in `APP_ENV=production` with `INFERENCE_MODE=sagemaker`), while leaving `/api/health` and `/ping` open for ALB and container health checks.
 - **Network isolation without a NAT Gateway or custom domain**: CloudFront serves HTTPS (`*.cloudfront.net`) with caching disabled and forwards requests over a private CloudFront VPC Origin to an internal HTTP ALB (`port 80`) inside two private subnets (`172.31.48.0/24`, `172.31.49.0/24`). The ALB security group permits port `80` only from those private VPC-origin subnets (no public ALB IP). The ECS Fargate task runs in the default VPC's existing public subnets with `assignPublicIp: ENABLED` for outbound GitHub, Qdrant Cloud, and AWS API egress, while `EcsSecurityGroup` restricts inbound traffic strictly to port `8000` from `AlbSecurityGroup`. The Redis sidecar binds strictly to `127.0.0.1:6379` inside the shared `awsvpc` task network with no ALB target or security group ingress.
 - **Single-task deployment safety & sidecar cache loss**: Repository metadata, active sessions, in-memory chunk stores, `FastBM25Index`, `_RepoPathIndex`, and background indexing threads are process-local (`--workers 1`). ECS uses `DesiredCount: 1` with `minimumHealthyPercent: 0` and `maximumPercent: 100` so old tasks drain before a replacement starts. On task replacement, the ephemeral Redis sidecar cache is cleared; this is safe because Qdrant Cloud (`cache_ready=True`, `cache_generation`, `source_revision`) remains authoritative and in-process locks coordinate active jobs.
 

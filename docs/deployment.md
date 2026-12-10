@@ -81,7 +81,7 @@ curl -X POST http://localhost:8000/api/repos/index \
 Browser
   │ HTTPS
   ▼
-Vercel Hobby (React SPA + ui/api/proxy.js in cle1, maxDuration=120, DEMO_ACCESS_PASSCODE gate)
+Vercel Hobby (React SPA + ui/api/proxy.js in cle1, maxDuration=120)
   │ HTTPS (*.cloudfront.net) + X-Proxy-Secret
   ▼
 Amazon CloudFront (Managed-CachingDisabled, Managed-AllViewerExceptHostHeader, OriginReadTimeout=120s, VPC Origin)
@@ -113,15 +113,13 @@ ECS Fargate Task (1 task in public subnets, Linux/amd64, 2 vCPU, 8 GB RAM)
 - `code-compass-api` declares `dependsOn: [{ containerName = "redis", condition = "HEALTHY" }]` so Redis (`redis-cli -h 127.0.0.1 -p 6379 ping`) becomes healthy before FastAPI starts. Because Redis has `essential = false`, a subsequent Redis crash never kills the FastAPI task (`RedisCache` fails open).
 - **After task replacement or cache eviction**: All Redis cache keys are cleared and repopulated lazily on demand. Qdrant Cloud remains authoritative (`cache_ready=True`, `cache_generation`, `source_revision`), and in-process `repo_lock` / `_active_jobs` coordinate active indexing jobs without relying on Redis.
 
-## Vercel Hobby Configuration & Private Demo Access
+## Vercel Hobby Configuration
 
 1. Deploy `ui/` on Vercel Hobby (`Root Directory: ui`). Leave `REACT_APP_API_URL` **unset**.
 2. `ui/vercel.json` sets `"regions": ["cle1"]` (Cleveland / `us-east-2` proximity) and `"maxDuration": 120` (ensure **Fluid Compute** is enabled in Vercel Project Settings -> Functions so Hobby functions support >60s up to 300s).
 3. Set Vercel server-side Environment Variables (Production):
    - `BACKEND_API_URL=<backend_api_url Terraform output (https://d....cloudfront.net)>`
    - `PROXY_SHARED_SECRET=<value written to Secrets Manager code-compass/prod/proxy-shared-secret>`
-   - `DEMO_ACCESS_PASSCODE=<private passcode known only to you>`
-4. **Access Gate**: `ui/api/proxy.js` validates `DEMO_ACCESS_PASSCODE` at `/api/auth`, issues a signed `HttpOnly; Secure; SameSite=Lax` cookie (`cc_demo_auth`), and rejects unauthenticated `/api/*` requests (except `/api/health` and `/api/auth`) before forwarding to `BACKEND_API_URL`. `ui/src/App.js` prompts for the passcode before loading repositories.
 
 ## GitHub Actions (`v4`) & SageMaker Quota Procedure
 
@@ -181,7 +179,7 @@ ECS Fargate Task (1 task in public subnets, Linux/amd64, 2 vCPU, 8 GB RAM)
    ```bash
    terraform -chdir=infra/terraform apply
    ```
-6. **Configure Vercel** (`BACKEND_API_URL` = `backend_api_url` Terraform output, `PROXY_SHARED_SECRET`, `DEMO_ACCESS_PASSCODE`) and redeploy UI.
+6. **Configure Vercel** (`BACKEND_API_URL` = `backend_api_url` Terraform output, `PROXY_SHARED_SECRET`) and redeploy UI.
 7. **Complete Terraform Teardown**:
    ```bash
    terraform -chdir=infra/terraform destroy

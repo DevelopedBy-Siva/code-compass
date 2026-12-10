@@ -1,8 +1,4 @@
-import crypto from "node:crypto";
-
 const DEFAULT_TIMEOUT_MS = 115_000;
-const DEMO_COOKIE_NAME = "cc_demo_auth";
-const DEMO_COOKIE_TTL_SECONDS = 43_200; // 12 hours
 
 function getPathSegments(req) {
   const queryPath = req?.query?.path;
@@ -32,91 +28,6 @@ function getSharedSecret() {
     throw new Error("PROXY_SHARED_SECRET is required");
   }
   return secret;
-}
-
-function getDemoPasscode() {
-  return (process.env.DEMO_ACCESS_PASSCODE || "").trim();
-}
-
-function sha256Equal(a, b) {
-  const digestA = crypto.createHash("sha256").update(String(a)).digest();
-  const digestB = crypto.createHash("sha256").update(String(b)).digest();
-  return crypto.timingSafeEqual(digestA, digestB);
-}
-
-function getCookieSigningKey() {
-  const passcode = getDemoPasscode();
-  const proxySecret = (process.env.PROXY_SHARED_SECRET || "").trim();
-  return crypto
-    .createHash("sha256")
-    .update(`${proxySecret}:${passcode}:cc-demo-cookie-v1`)
-    .digest();
-}
-
-function signDemoToken(expiresAtSeconds) {
-  const payload = String(expiresAtSeconds);
-  const sig = crypto
-    .createHmac("sha256", getCookieSigningKey())
-    .update(payload)
-    .digest("hex");
-  return `${payload}.${sig}`;
-}
-
-function parseCookies(cookieHeader) {
-  const cookies = {};
-  if (typeof cookieHeader !== "string" || !cookieHeader) {
-    return cookies;
-  }
-  for (const part of cookieHeader.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx <= 0) continue;
-    const name = part.slice(0, idx).trim();
-    const value = part.slice(idx + 1).trim();
-    if (name) {
-      cookies[name] = value;
-    }
-  }
-  return cookies;
-}
-
-export function isDemoAuthenticated(req) {
-  const passcode = getDemoPasscode();
-  if (!passcode) {
-    return true;
-  }
-  const cookies = parseCookies(req?.headers?.cookie || "");
-  const token = cookies[DEMO_COOKIE_NAME];
-  if (!token || !token.includes(".")) {
-    return false;
-  }
-  const [expiresRaw, providedSig] = token.split(".", 2);
-  const expiresAt = Number(expiresRaw);
-  if (!Number.isFinite(expiresAt) || expiresAt < Math.floor(Date.now() / 1000)) {
-    return false;
-  }
-  const expectedSig = crypto
-    .createHmac("sha256", getCookieSigningKey())
-    .update(expiresRaw)
-    .digest("hex");
-  return sha256Equal(providedSig, expectedSig);
-}
-
-function buildCookieHeader(value, maxAgeSeconds, req) {
-  const isHttps =
-    req?.headers?.["x-forwarded-proto"] === "https" ||
-    process.env.VERCEL === "1" ||
-    process.env.NODE_ENV === "production";
-  const parts = [
-    `${DEMO_COOKIE_NAME}=${value}`,
-    "HttpOnly",
-    "Path=/api",
-    "SameSite=Lax",
-    `Max-Age=${maxAgeSeconds}`,
-  ];
-  if (isHttps) {
-    parts.push("Secure");
-  }
-  return parts.join("; ");
 }
 
 export function buildUpstreamRequest(req) {
@@ -212,68 +123,14 @@ export function buildUpstreamHeaders({ method, sessionId, sharedSecret }) {
   return headers;
 }
 
-function handleDemoAuth(req, res) {
-  const passcode = getDemoPasscode();
-  const method = String(req?.method || "GET").toUpperCase();
-
-  if (method === "GET") {
-    return res.status(200).json({
-      required: Boolean(passcode),
-      authenticated: isDemoAuthenticated(req),
-    });
-  }
-
-  if (method === "DELETE") {
-    res.setHeader("Set-Cookie", buildCookieHeader("", 0, req));
-    return res.status(200).json({ authenticated: false });
-  }
-
-  if (method === "POST") {
-    if (!passcode) {
-      return res.status(200).json({ required: false, authenticated: true });
-    }
-    let body = req.body;
-    if (typeof body === "string") {
-      try {
-        body = JSON.parse(body);
-      } catch {
-        body = {};
-      }
-    }
-    const candidate = typeof body?.passcode === "string" ? body.passcode.trim() : "";
-    if (!candidate || !sha256Equal(candidate, passcode)) {
-      return res.status(401).json({ detail: "Invalid demo passcode", auth_required: true });
-    }
-    const expiresAt = Math.floor(Date.now() / 1000) + DEMO_COOKIE_TTL_SECONDS;
-    res.setHeader(
-      "Set-Cookie",
-      buildCookieHeader(signDemoToken(expiresAt), DEMO_COOKIE_TTL_SECONDS, req),
-    );
-    return res.status(200).json({ required: true, authenticated: true });
-  }
-
-  return res.status(405).json({ detail: "Method not allowed" });
-}
-
 export default async function handler(req, res) {
   if (req.method === "OPTIONS") {
     return res.status(204).end();
   }
 
-  const path = getPathSegments(req);
-  if (path.join("/") === "auth") {
-    return handleDemoAuth(req, res);
-  }
-
   const upstream = buildUpstreamRequest(req);
   if (upstream.error) {
     return res.status(upstream.error[0]).json({ detail: upstream.error[1] });
-  }
-
-  if (upstream.requiresSession && !isDemoAuthenticated(req)) {
-    return res
-      .status(401)
-      .json({ detail: "Demo authentication required", auth_required: true });
   }
 
   let baseUrl;

@@ -196,6 +196,7 @@ resource "aws_iam_role_policy" "github_ecr_push" {
           "ecr:UploadLayerPart",
           "ecr:CompleteLayerUpload",
           "ecr:PutImage",
+          "ecr:BatchGetImage",
         ]
         Resource = [
           aws_ecr_repository.cpu.arn,

@@ -42,7 +42,7 @@ Clone + code-aware parse
 Developer question
     │
     ▼
-React app + Vercel Hobby proxy (DEMO_ACCESS_PASSCODE + X-Proxy-Secret)
+React app + Vercel Hobby proxy (X-Proxy-Secret)
     │  HTTPS (*.cloudfront.net)
     ▼
 Amazon CloudFront (VPC Origin) ──► Internal ALB (:80)
@@ -61,9 +61,9 @@ Amazon CloudFront (VPC Origin) ──► Internal ALB (:80)
 
 The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. The generation step receives selected evidence and returns citations linked to retrieved sources. Qdrant keeps repository indexes available across sessions.
 
-The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) enforces a private demo passcode (`DEMO_ACCESS_PASSCODE`) and forwards requests over HTTPS to the CloudFront VPC-origin entrypoint (`BackendApiUrl`) using a server-side shared secret (`PROXY_SHARED_SECRET`).
+The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) forwards requests over HTTPS to the CloudFront VPC-origin entrypoint (`BackendApiUrl`) using a server-side shared secret (`PROXY_SHARED_SECRET`).
 
-The split runtime, container configurations, Terraform infrastructure (`infra/terraform/`), Vercel Hobby demo gate, and consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) are implemented and tested locally, while live AWS provisioning, `ml.g5.xlarge` (A10G) GPU validation, live Bedrock testing, and end-to-end browser acceptance tests remain for the temporary deployment phase. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
+The split runtime, container configurations, Terraform infrastructure (`infra/terraform/`), and consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) are implemented and tested locally, while live AWS provisioning, `ml.g5.xlarge` (A10G) GPU validation, live Bedrock testing, and end-to-end browser acceptance tests remain for the temporary deployment phase. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
 
 ### Deployment evidence
 
@@ -111,7 +111,7 @@ Open `http://localhost:3000`. Local UI configuration points to the backend at `h
 - Only public GitHub repositories are supported.
 - Session metadata, in-memory chunk stores, and BM25/path indexes are process-local (`--workers 1`); background indexing runs in a bounded in-process worker pool (`MAX_CONCURRENT_INDEX_JOBS`) so active jobs do not survive a process restart, though stale Redis job state is recovered on restart and committed Qdrant generations remain intact.
 - Redis caching (`query_embedding`, `retrieval`, `repo_metadata`, and temporary `job_state`) is fail-open and bounded by TTLs and value size limits; Qdrant remains the authoritative source of index validity.
-- Session IDs scope requests but do not authenticate individual end users. In the temporary Vercel Hobby deployment, `DEMO_ACCESS_PASSCODE` gates browser and proxy access via a signed `HttpOnly` cookie while `X-Proxy-Secret` authenticates Vercel to ECS.
+- Session IDs scope requests but do not authenticate individual end users. `X-Proxy-Secret` authenticates server-side requests from the Vercel proxy to the ECS backend.
 - The system does not construct a call graph or dependency graph.
 
 ## Project documentation
