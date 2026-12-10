@@ -106,6 +106,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
     def do_PUT(self):
+        if "/index" in self.path or "/points" in self.path:
+            body = json.dumps({"result": {"operation_id": 1, "status": "completed"}, "status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.do_GET()
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))

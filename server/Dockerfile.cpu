@@ -22,9 +22,10 @@ COPY requirements-cpu.txt /app/requirements-cpu.txt
 RUN pip install -r /app/requirements-cpu.txt
 
 COPY --chown=app:app entrypoint.sh server_app.py /app/
-COPY --chown=app:app src/__init__.py src/app_logging.py src/code_parser.py src/config.py \
-    src/generation_context.py src/hybrid_search.py src/inference_client.py \
-    src/performance.py src/rag_system.py src/redis_cache.py \
+COPY --chown=app:app src/__init__.py src/app_logging.py src/artifact_store.py \
+    src/code_parser.py src/config.py src/generation_context.py \
+    src/hybrid_search.py src/inference_client.py src/local_index_cache.py \
+    src/path_index.py src/performance.py src/rag_system.py src/redis_cache.py \
     src/repo_fetcher.py src/vector_store.py /app/src/
 RUN chmod +x /app/entrypoint.sh \
     && mkdir -p /opt/codecompass/repos \

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import random
 import threading
 import time
 from collections import defaultdict
@@ -20,7 +21,7 @@ cache_logger = get_logger("error")
 
 CACHE_SCHEMA_VERSION = "1"
 _VECTOR_DTYPE = np.dtype("<f4")
-_CAS_MAX_RETRIES = 12
+_CAS_MAX_RETRIES = 16
 
 _LUA_RELEASE_LEASE = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -577,6 +578,7 @@ class RedisCache:
                         profile_duration_ms(f"cache.redis.set_{namespace}_ms", elapsed_ms)
                         return updated
                     except redis.exceptions.WatchError:
+                        time.sleep(random.uniform(0.001, min(0.03, 0.002 * (2 ** min(_attempt, 4)))))
                         continue
                     finally:
                         try:

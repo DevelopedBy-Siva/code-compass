@@ -378,6 +378,53 @@ import server_app
         self.assertEqual(profile["skipped_ignored_filename"], 1)
         self.assertEqual(profile["skipped_unsupported_type"], 1)
 
+    def test_cpu_dockerfile_packages_all_runtime_src_modules(self):
+        import ast
+
+        cpu_dockerfile = (SERVER_ROOT / "Dockerfile.cpu").read_text(encoding="utf-8")
+        gpu_only_modules = {"embeddings"}
+        seen = set()
+        pending = [SERVER_ROOT / "server_app.py"]
+        required_src_files = {"__init__.py"}
+
+        while pending:
+            path = pending.pop()
+            if path in seen or not path.exists():
+                continue
+            seen.add(path)
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                mod_name = None
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module == "src":
+                        for alias in node.names:
+                            mod_name = alias.name
+                            candidate = SERVER_ROOT / "src" / f"{mod_name}.py"
+                            if (
+                                mod_name not in gpu_only_modules
+                                and candidate.exists()
+                            ):
+                                required_src_files.add(f"{mod_name}.py")
+                                pending.append(candidate)
+                        continue
+                    if node.module.startswith("src."):
+                        mod_name = node.module.split(".")[1]
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith("src."):
+                            mod_name = alias.name.split(".")[1]
+                if mod_name and mod_name not in gpu_only_modules:
+                    required_src_files.add(f"{mod_name}.py")
+                    pending.append(SERVER_ROOT / "src" / f"{mod_name}.py")
+
+        for filename in sorted(required_src_files):
+            self.assertIn(
+                f"src/{filename}",
+                cpu_dockerfile,
+                f"Missing CPU runtime module in server/Dockerfile.cpu: src/{filename}",
+            )
+        self.assertNotIn("src/embeddings.py", cpu_dockerfile)
+
 
 if __name__ == "__main__":
     unittest.main()
