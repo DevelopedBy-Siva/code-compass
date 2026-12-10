@@ -246,6 +246,18 @@ variable "enable_redis_ec2" {
   default     = true
 }
 
+variable "redis_ami_id" {
+  description = "Explicit ARM64 Amazon Linux AMI for Redis EC2; update deliberately to roll Redis to a newer image."
+  type        = string
+  default     = "ami-03f70ffa1f60a3d93"
+  sensitive   = true
+
+  validation {
+    condition     = can(regex("^ami-[0-9a-f]+$", var.redis_ami_id))
+    error_message = "redis_ami_id must be an explicit EC2 AMI ID."
+  }
+}
+
 variable "use_external_redis" {
   description = "Stage 2 Redis cutover: true removes ECS Redis sidecar and injects REDIS_URL from Secrets Manager; false retains sidecar for safe Stage 1 / rollback."
   type        = bool

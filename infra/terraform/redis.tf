@@ -1,7 +1,3 @@
-data "aws_ssm_parameter" "al2023_arm64" {
-  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
-}
-
 resource "aws_security_group" "redis" {
   count = var.enable_redis_ec2 ? 1 : 0
 
@@ -81,7 +77,7 @@ resource "aws_iam_instance_profile" "redis" {
 resource "aws_instance" "redis" {
   count = var.enable_redis_ec2 ? 1 : 0
 
-  ami                         = data.aws_ssm_parameter.al2023_arm64.value
+  ami                         = var.redis_ami_id
   instance_type               = var.redis_ec2_instance_type
   subnet_id                   = var.public_subnet_ids[0]
   vpc_security_group_ids      = [aws_security_group.redis[0].id]

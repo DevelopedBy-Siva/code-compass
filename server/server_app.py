@@ -66,6 +66,35 @@ _QUERY_CONCURRENCY_LIMIT = max(2, int(os.getenv("MAX_CONCURRENT_QUERY_REQUESTS",
 _INDEX_CONCURRENCY_LIMIT = max(1, int(os.getenv("MAX_CONCURRENT_INDEX_REQUESTS", "8")))
 _QUERY_SEMAPHORE = threading.BoundedSemaphore(_QUERY_CONCURRENCY_LIMIT)
 _INDEX_SEMAPHORE = threading.BoundedSemaphore(_INDEX_CONCURRENCY_LIMIT)
+_CAPACITY_LOCK = threading.Lock()
+_CAPACITY_METRICS = {
+    "active_query_requests": 0,
+    "active_streaming_requests": 0,
+    "active_index_submission_requests": 0,
+    "queued_query_requests": 0,
+    "queued_streaming_requests": 0,
+    "queued_index_submission_requests": 0,
+}
+
+
+def _acquire_capacity(kind: str, semaphore: threading.BoundedSemaphore) -> bool:
+    queued_key = f"queued_{kind}_requests"
+    active_key = f"active_{kind}_requests"
+    with _CAPACITY_LOCK:
+        _CAPACITY_METRICS[queued_key] += 1
+    acquired = semaphore.acquire(timeout=0.5)
+    with _CAPACITY_LOCK:
+        _CAPACITY_METRICS[queued_key] = max(0, _CAPACITY_METRICS[queued_key] - 1)
+        if acquired:
+            _CAPACITY_METRICS[active_key] += 1
+    return acquired
+
+
+def _release_capacity(kind: str, semaphore: threading.BoundedSemaphore) -> None:
+    active_key = f"active_{kind}_requests"
+    with _CAPACITY_LOCK:
+        _CAPACITY_METRICS[active_key] = max(0, _CAPACITY_METRICS[active_key] - 1)
+    semaphore.release()
 
 
 class RepoIndexRequest(BaseModel):
@@ -117,10 +146,42 @@ async def lifespan(application: FastAPI):
     startup_logger.info("Application starting")
     application.state.rag_system = CodebaseRAGSystem(settings=settings)
     application.state.ready = True
-    startup_logger.info("Application ready")
+    runtime_metrics_task = None
+
+    async def _sample_runtime_metrics():
+        interval = max(10.0, float(os.getenv("RUNTIME_METRICS_SAMPLE_SECONDS", "30")))
+        while True:
+            await asyncio.sleep(interval)
+            rag_system = application.state.rag_system
+            with _CAPACITY_LOCK:
+                api_metrics = dict(_CAPACITY_METRICS)
+            runtime = rag_system.get_runtime_metrics()
+            startup_logger.info(
+                "%s",
+                fields(
+                    operation="runtime_capacity_sample",
+                    **runtime,
+                    **api_metrics,
+                ),
+            )
+
+    runtime_metrics_task = asyncio.create_task(_sample_runtime_metrics())
+    startup_logger.info(
+        "%s",
+        fields(
+            operation="application_ready",
+            task_identity=getattr(application.state.rag_system, "task_identity", "local"),
+        ),
+    )
     try:
         yield
     finally:
+        if runtime_metrics_task is not None:
+            runtime_metrics_task.cancel()
+            try:
+                await runtime_metrics_task
+            except asyncio.CancelledError:
+                pass
         application.state.ready = False
         application.state.shutting_down = True
         shutdown_event = getattr(application.state, "shutdown_event", None)
@@ -402,7 +463,7 @@ async def queue_repository_index(
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
     _enforce_rate_limit("index", session_id, rag_system)
-    if not _INDEX_SEMAPHORE.acquire(timeout=0.5):
+    if not _acquire_capacity("index_submission", _INDEX_SEMAPHORE):
         raise HTTPException(
             status_code=503,
             detail="Indexing queue is busy; please retry shortly",
@@ -433,7 +494,7 @@ async def queue_repository_index(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     finally:
-        _INDEX_SEMAPHORE.release()
+        _release_capacity("index_submission", _INDEX_SEMAPHORE)
 
 
 @app.get("/api/jobs/{job_id}", dependencies=[Depends(require_proxy_secret)])
@@ -464,7 +525,10 @@ async def get_cache_metrics(
             raise HTTPException(status_code=403, detail="Forbidden")
     elif getattr(rag_system, "app_env", "local") != "local":
         raise HTTPException(status_code=403, detail="Metrics endpoint disabled")
-    return rag_system.get_cache_metrics()
+    payload = rag_system.get_cache_metrics()
+    with _CAPACITY_LOCK:
+        payload["runtime_api"] = dict(_CAPACITY_METRICS)
+    return payload
 
 
 @app.post("/api/query", dependencies=[Depends(require_proxy_secret)])
@@ -475,7 +539,7 @@ async def query_repository(
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
     _enforce_rate_limit("query", session_id, rag_system)
-    if not _QUERY_SEMAPHORE.acquire(timeout=0.5):
+    if not _acquire_capacity("query", _QUERY_SEMAPHORE):
         raise HTTPException(
             status_code=503,
             detail="Query capacity is saturated; please retry shortly",
@@ -534,7 +598,7 @@ async def query_repository(
         )
         raise HTTPException(status_code=500, detail="Query failed") from exc
     finally:
-        _QUERY_SEMAPHORE.release()
+        _release_capacity("query", _QUERY_SEMAPHORE)
 
 
 def _encode_sse_frame(event_type: str, payload: Dict[str, Any]) -> bytes:
@@ -551,7 +615,7 @@ async def query_repository_stream(
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
     _enforce_rate_limit("query", session_id, rag_system)
-    if not _QUERY_SEMAPHORE.acquire(timeout=0.5):
+    if not _acquire_capacity("streaming", _QUERY_SEMAPHORE):
         raise HTTPException(
             status_code=503,
             detail="Query capacity is saturated; please retry shortly",
@@ -560,7 +624,7 @@ async def query_repository_stream(
     started_at = time.perf_counter()
     question = body.question.strip()
     if not question:
-        _QUERY_SEMAPHORE.release()
+        _release_capacity("streaming", _QUERY_SEMAPHORE)
         raise HTTPException(status_code=400, detail="Question cannot be empty")
     req_id = (body.request_id or x_idempotency_key or "").strip() or None
     query_logger.info(
@@ -779,7 +843,7 @@ async def query_repository_stream(
                     request.app.state.active_streams = max(
                         0, getattr(request.app.state, "active_streams", 1) - 1
                     )
-            _QUERY_SEMAPHORE.release()
+            _release_capacity("streaming", _QUERY_SEMAPHORE)
 
     return StreamingResponse(
         event_stream(),

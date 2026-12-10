@@ -15,6 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+import multiprocessing
+import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace as dc_replace
 from pathlib import Path
@@ -32,6 +34,7 @@ from tests.local_distributed_emulators import (  # noqa: E402
     LocalInferenceServer,
     LocalQdrantServer,
 )
+from tests.test_distributed_phase5 import _ReplicaProcess  # noqa: E402
 
 
 def _free_port() -> int:
@@ -55,6 +58,26 @@ def _docker_available_with_redis_748() -> bool:
         return img.returncode == 0
     except Exception:
         return False
+
+
+def _reserve_job_process(redis_url: str, identity: dict, job_id: str, session_hash: str, barrier, output) -> None:
+    client = RedisCache(redis_url=redis_url, key_prefix="cc:p6c:process")
+    try:
+        barrier.wait(timeout=10)
+        payload = {
+            "job_id": job_id,
+            "repository_key": identity["repository_key"],
+            "process_instance_id": f"proc-{job_id}",
+            "session_hashes": [session_hash],
+            "status": "queued",
+            "target_revision": identity["source_revision"],
+            "index_config_signature": identity["index_config_signature"],
+            "reservation_key": client._job_reservation_key(identity),
+        }
+        owner, shared = client.reserve_indexing_job(identity, identity["repository_key"], payload)
+        output.put((owner, shared["job_id"]))
+    finally:
+        client.close()
 
 
 class TestRealRedis748Validation(unittest.TestCase):
@@ -282,6 +305,297 @@ class TestRealRedis748Validation(unittest.TestCase):
                     __import__("os").environ.pop(k, None)
                 else:
                     __import__("os").environ[k] = v
+
+    def test_03_atomic_job_reservation_across_independent_processes(self) -> None:
+        self.assertTrue(self.redis_version.startswith("7.4."), self.redis_version)
+        ctx = multiprocessing.get_context("spawn")
+        for count in (2, 8):
+            identity = {
+                "repository_key": f"github:owner/repo-{count}@main",
+                "source_revision": "a" * 40,
+                "index_config_signature": "config-v1",
+                "reindex_requested": False,
+                "barrier_run": f"{time.time_ns()}-{count}",
+            }
+            barrier = ctx.Barrier(count)
+            output = ctx.Queue()
+            processes = [
+                ctx.Process(
+                    target=_reserve_job_process,
+                    args=(self.redis_url, identity, f"candidate-{count}-{i}", f"session-{i}", barrier, output),
+                )
+                for i in range(count)
+            ]
+            for process in processes:
+                process.start()
+            results = [output.get(timeout=20) for _ in processes]
+            for process in processes:
+                process.join(timeout=20)
+                self.assertEqual(process.exitcode, 0)
+            self.assertEqual(sum(1 for owner, _ in results if owner), 1, results)
+            self.assertEqual(len({job_id for _, job_id in results}), 1, results)
+
+            shared = RedisCache(redis_url=self.redis_url, key_prefix="cc:p6c:process")
+            try:
+                persisted = shared.get_indexing_job_by_id(results[0][1])
+                self.assertIsNotNone(persisted)
+                self.assertEqual(len(persisted.get("session_hashes", [])), count)
+                self.assertEqual(sum(1 for owner, _ in results if owner), 1)
+                shared.set_indexing_job(
+                    identity["repository_key"],
+                    {**persisted, "status": "completed", "phase": "completed"},
+                )
+                completed = shared.get_indexing_job_by_id(results[0][1])
+                self.assertEqual(completed["status"], "completed")
+                self.assertEqual(len(completed.get("session_hashes", [])), count)
+                new_owner, new_job = shared.reserve_indexing_job(
+                    identity,
+                    identity["repository_key"],
+                    {"job_id": f"after-completion-{count}", "status": "queued", "session_hashes": []},
+                )
+                self.assertTrue(new_owner)
+                self.assertEqual(new_job["job_id"], f"after-completion-{count}")
+            finally:
+                shared.close()
+
+        independent = RedisCache(redis_url=self.redis_url, key_prefix="cc:p6c:process")
+        try:
+            base = {
+                "repository_key": "github:owner/repo@main",
+                "source_revision": "b" * 40,
+                "index_config_signature": "config-v1",
+                "reindex_requested": False,
+            }
+            for suffix, change in (
+                ("revision", {"source_revision": "c" * 40}),
+                ("repo", {"repository_key": "github:owner/other@main"}),
+                ("configuration", {"index_config_signature": "config-v2"}),
+            ):
+                identity = {**base, **change, "case": suffix}
+                owner, job = independent.reserve_indexing_job(
+                    identity,
+                    identity["repository_key"],
+                    {"job_id": f"independent-{suffix}", "status": "queued", "session_hashes": []},
+                )
+                self.assertTrue(owner)
+                self.assertEqual(job["job_id"], f"independent-{suffix}")
+        finally:
+            independent.close()
+
+        short = RedisCache(
+            redis_url=self.redis_url,
+            key_prefix=f"cc:p6c:abandoned:{time.time_ns()}",
+            job_ttl_seconds=1,
+        )
+        try:
+            identity = {
+                "repository_key": "github:owner/abandoned@main",
+                "source_revision": "d" * 40,
+                "index_config_signature": "config-v1",
+                "reindex_requested": False,
+            }
+            owner, _ = short.reserve_indexing_job(
+                identity,
+                identity["repository_key"],
+                {"job_id": "abandoned-first", "status": "queued", "session_hashes": []},
+            )
+            self.assertTrue(owner)
+            time.sleep(1.1)
+            recovered_owner, recovered = short.reserve_indexing_job(
+                identity,
+                identity["repository_key"],
+                {"job_id": "abandoned-recovered", "status": "queued", "session_hashes": []},
+            )
+            self.assertTrue(recovered_owner)
+            self.assertEqual(recovered["job_id"], "abandoned-recovered")
+        finally:
+            short.close()
+
+    def test_04_two_api_processes_share_one_embedding_execution(self) -> None:
+        """Exercise the actual HTTP job path through independent apps and Redis 7.4.8."""
+        import httpx
+
+        inference = LocalInferenceServer(dim=64)
+        qdrant = LocalQdrantServer()
+        tmp = Path(tempfile.mkdtemp(prefix="cc_p6c_two_processes_"))
+        self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
+        self.addCleanup(inference.close)
+        self.addCleanup(qdrant.close)
+
+        work = tmp / "work"
+        bare = tmp / "phase6corg" / "repo.git"
+        work.mkdir(parents=True)
+        bare.parent.mkdir(parents=True)
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "T",
+            "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "T",
+            "GIT_COMMITTER_EMAIL": "t@example.com",
+        }
+        subprocess.run(["git", "init", "-b", "main"], cwd=work, env=git_env, check=True, capture_output=True)
+        (work / "app.py").write_text(
+            "def shared_work():\n    return 'deduplicated'\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "add", "."], cwd=work, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "init"], cwd=work, env=git_env, check=True, capture_output=True)
+        subprocess.run(["git", "clone", "--bare", str(work), str(bare)], cwd=tmp, env=git_env, check=True, capture_output=True)
+
+        prefix = f"cc:p6c:http:{time.time_ns()}"
+        collection = f"p6c_atomic_{time.time_ns()}"
+        proxy_secret = "phase6c-corrective-test-secret"
+        replicas = []
+        try:
+            for index in range(2):
+                replica_root = tmp / f"replica-{index}"
+                replica_root.mkdir()
+                env = {
+                    **os.environ,
+                    "APP_ENV": "test",
+                    "LOG_LEVEL": "INFO",
+                    "INFERENCE_MODE": "http",
+                    "INFERENCE_SERVICE_URL": inference.url,
+                    "PROXY_SHARED_SECRET": proxy_secret,
+                    "REDIS_URL": self.redis_url,
+                    "REDIS_KEY_PREFIX": prefix,
+                    "QDRANT_URL": qdrant.url,
+                    "QDRANT_COLLECTION": collection,
+                    "S3_INDEX_ARTIFACTS_ENABLED": "false",
+                    "REPO_CACHE_DIR": str(replica_root / "repos"),
+                    "AWS_ACCESS_KEY_ID": "test",
+                    "AWS_SECRET_ACCESS_KEY": "test",
+                    "AWS_DEFAULT_REGION": "us-east-2",
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": f"url.{tmp}/.insteadOf",
+                    "GIT_CONFIG_VALUE_0": "https://github.com/",
+                }
+                replica = _ReplicaProcess(
+                    replica_id=f"p6c-{index}",
+                    port=_free_port(),
+                    env=env,
+                    log_path=tmp / f"replica-{index}.log",
+                )
+                replicas.append(replica)
+                replica.wait_ready()
+
+            start_barrier = threading.Barrier(2)
+            repo_url = "https://github.com/phase6corg/repo"
+
+            def submit(index: int):
+                session = f"phase6c-session-{index}"
+                start_barrier.wait(timeout=10)
+                response = httpx.post(
+                    f"{replicas[index].base_url}/api/repos/index",
+                    headers={
+                        "X-Session-Id": session,
+                        "X-Proxy-Secret": proxy_secret,
+                    },
+                    json={"github_url": repo_url, "reindex": False},
+                    timeout=20,
+                )
+                return response, session
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                submitted = list(pool.map(submit, range(2)))
+            self.assertEqual([response.status_code for response, _ in submitted], [200, 200])
+            job_ids = [response.json()["job"]["job_id"] for response, _ in submitted]
+            self.assertEqual(len(set(job_ids)), 1, job_ids)
+
+            deadline = time.monotonic() + 30
+            final_status = None
+            last_poll = None
+            while time.monotonic() < deadline:
+                response, session = submitted[1]
+                polled = httpx.get(
+                    f"{replicas[1].base_url}/api/jobs/{job_ids[0]}",
+                    headers={"X-Session-Id": session, "X-Proxy-Secret": proxy_secret},
+                    timeout=5,
+                )
+                last_poll = (polled.status_code, polled.text)
+                if polled.status_code == 200 and polled.json().get("status") in {"completed", "failed"}:
+                    final_status = polled.json()
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(
+                final_status,
+                f"Cross-replica job polling did not finish: {last_poll}; "
+                + "\n".join(replica.read_logs() for replica in replicas),
+            )
+            self.assertEqual(final_status["status"], "completed", final_status)
+            self.assertEqual(inference.metrics["embed_batch_calls"], 1)
+
+            from src.vector_store import QdrantVectorStore
+
+            vector_store = QdrantVectorStore(
+                embedding_dim=64,
+                url=qdrant.url,
+                collection_name=collection,
+            )
+            generations = vector_store.list_ready_generations("github:phase6corg/repo@main")
+            self.assertEqual(len(generations), 1, generations)
+
+            cached_response = httpx.post(
+                f"{replicas[0].base_url}/api/repos/index",
+                headers={
+                    "X-Session-Id": "phase6c-cache-hit-session",
+                    "X-Proxy-Secret": proxy_secret,
+                },
+                json={"github_url": repo_url, "reindex": False},
+                timeout=20,
+            )
+            self.assertEqual(cached_response.status_code, 200, cached_response.text)
+            self.assertEqual(cached_response.json()["repo"]["status"], "indexed")
+            self.assertNotIn("job", cached_response.json())
+            self.assertEqual(inference.metrics["embed_batch_calls"], 1)
+
+            # A completed snapshot does not suppress an explicit reindex, while
+            # equivalent forced requests in flight still join one new job.
+            reindex_barrier = threading.Barrier(2)
+
+            def submit_reindex(index: int):
+                session = f"phase6c-reindex-session-{index}"
+                reindex_barrier.wait(timeout=10)
+                response = httpx.post(
+                    f"{replicas[index].base_url}/api/repos/index",
+                    headers={
+                        "X-Session-Id": session,
+                        "X-Proxy-Secret": proxy_secret,
+                    },
+                    json={"github_url": repo_url, "reindex": True},
+                    timeout=20,
+                )
+                return response, session
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                forced = list(pool.map(submit_reindex, range(2)))
+            self.assertEqual([response.status_code for response, _ in forced], [200, 200])
+            forced_job_ids = [response.json()["job"]["job_id"] for response, _ in forced]
+            self.assertEqual(len(set(forced_job_ids)), 1, forced_job_ids)
+            self.assertNotEqual(forced_job_ids[0], job_ids[0])
+
+            deadline = time.monotonic() + 30
+            forced_status = None
+            last_forced_poll = None
+            while time.monotonic() < deadline:
+                response, session = forced[1]
+                polled = httpx.get(
+                    f"{replicas[1].base_url}/api/jobs/{forced_job_ids[0]}",
+                    headers={"X-Session-Id": session, "X-Proxy-Secret": proxy_secret},
+                    timeout=5,
+                )
+                last_forced_poll = (polled.status_code, polled.text)
+                if polled.status_code == 200 and polled.json().get("status") in {"completed", "failed"}:
+                    forced_status = polled.json()
+                    break
+                time.sleep(0.1)
+            self.assertIsNotNone(forced_status, f"Forced reindex job did not finish: {last_forced_poll}; " + "\n".join(replica.read_logs() for replica in replicas))
+            self.assertEqual(forced_status["status"], "completed", forced_status)
+            self.assertEqual(inference.metrics["embed_batch_calls"], 2)
+            generations = vector_store.list_ready_generations("github:phase6corg/repo@main")
+            self.assertEqual(len(generations), 2, generations)
+        finally:
+            for replica in replicas:
+                replica.stop()
 
 
 if __name__ == "__main__":

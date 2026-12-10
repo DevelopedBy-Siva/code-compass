@@ -37,8 +37,6 @@ if str(SERVER_ROOT) not in sys.path:
 
 from evals.benchmark_utils import percentile, summarize_latency
 from evals.metrics import score_ranking, summarize_comparison
-from evals.run_eval import evaluate_case, summarize_by_repository
-from evals.run_phase2c_retrieval_validation import _load_cached_repositories, _load_inputs
 
 DEFAULT_BACKEND_URL = "https://d3elo6et26dlwl.cloudfront.net"
 DEFAULT_FRONTEND_URL = "https://code-compass-gamma.vercel.app"
@@ -431,6 +429,7 @@ def _stream_sse_query(
     top_k: int = 8,
     history: Optional[list[dict]] = None,
     cancel_after_first_delta: bool = False,
+    request_id: Optional[str] = None,
 ) -> dict[str, Any]:
     headers = {
         "Content-Type": "application/json",
@@ -446,6 +445,8 @@ def _stream_sse_query(
         "top_k": top_k,
         "history": history or [],
     }
+    if request_id:
+        payload["request_id"] = request_id
     started = time.perf_counter()
     first_byte_ms: Optional[float] = None
     first_delta_ms: Optional[float] = None
@@ -468,6 +469,7 @@ def _stream_sse_query(
             return {
                 "ok": False,
                 "status_code": status_code,
+                "response_request_id": resp.headers.get("x-request-id"),
                 "error_class": "rate_limit" if status_code == 429 else "http_error",
                 "error_detail": body_text,
                 "client_total_ms": round((time.perf_counter() - started) * 1000, 2),
@@ -513,6 +515,7 @@ def _stream_sse_query(
     return {
         "ok": cancelled or (done_payload is not None and error_payload is None),
         "status_code": status_code,
+        "response_request_id": resp.headers.get("x-request-id"),
         "cancelled_by_client": cancelled,
         "client_first_byte_ms": first_byte_ms,
         "client_first_delta_ms": first_delta_ms,
@@ -640,6 +643,9 @@ def cmd_phase_a(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_phase_e(args: argparse.Namespace) -> dict[str, Any]:
     """Read-only pinned 120-question retrieval quality & stage breakdown via SageMaker."""
+    from evals.run_eval import summarize_by_repository
+    from evals.run_phase2c_retrieval_validation import _load_inputs
+
     pins, _, repositories = _load_inputs()
     manifest = json.loads(args.corpus_manifest.read_text(encoding="utf-8"))
     os.environ["QDRANT_URL"] = DEFAULT_QDRANT_URL
@@ -1261,6 +1267,8 @@ def cmd_gpu_baseline(args: argparse.Namespace) -> dict[str, Any]:
 def cmd_retrieval_concurrency(args: argparse.Namespace) -> dict[str, Any]:
     """High-sample retrieval-only concurrency workload against code_compass_v1_baseline + live SageMaker."""
     import tempfile
+    from evals.run_phase2c_retrieval_validation import _load_inputs
+
     pins, _, repositories = _load_inputs()
     manifest = json.loads(args.corpus_manifest.read_text(encoding="utf-8"))
     secrets = _load_secrets(args.region)

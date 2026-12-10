@@ -37,6 +37,59 @@ end
 return 0
 """
 
+_LUA_RESERVE_INDEXING_JOB = """
+local existing_raw = redis.call('get', KEYS[1])
+if existing_raw then
+  local existing = cjson.decode(existing_raw)
+  if existing.status == 'queued' or existing.status == 'indexing' then
+    local hashes = {}
+    for _, value in ipairs(existing.session_hashes or {}) do hashes[value] = true end
+    local incoming = cjson.decode(ARGV[1])
+    for _, value in ipairs(incoming.session_hashes or {}) do hashes[value] = true end
+    local merged = {}
+    for value, _ in pairs(hashes) do table.insert(merged, value) end
+    existing.session_hashes = merged
+    local reservation_ttl = tonumber(ARGV[3])
+    redis.call('set', KEYS[1], cjson.encode(existing), 'EX', reservation_ttl)
+    redis.call('set', KEYS[3], cjson.encode(existing), 'EX', tonumber(ARGV[2]))
+    redis.call('set', ARGV[4] .. existing.job_id, cjson.encode(existing), 'EX', tonumber(ARGV[2]))
+    return {0, cjson.encode(existing)}
+  end
+end
+local payload = cjson.decode(ARGV[1])
+local encoded = cjson.encode(payload)
+redis.call('set', KEYS[1], encoded, 'EX', tonumber(ARGV[3]))
+redis.call('set', KEYS[2], encoded, 'EX', tonumber(ARGV[2]))
+redis.call('set', KEYS[3], encoded, 'EX', tonumber(ARGV[2]))
+return {1, encoded}
+"""
+
+_LUA_UPDATE_INDEXING_JOB = """
+local payload = cjson.decode(ARGV[1])
+local existing_raw = redis.call('get', KEYS[2])
+if existing_raw then
+  local existing = cjson.decode(existing_raw)
+  local hashes = {}
+  for _, value in ipairs(existing.session_hashes or {}) do hashes[value] = true end
+  for _, value in ipairs(payload.session_hashes or {}) do hashes[value] = true end
+  local merged = {}
+  for value, _ in pairs(hashes) do table.insert(merged, value) end
+  payload.session_hashes = merged
+end
+local encoded = cjson.encode(payload)
+local ttl = tonumber(ARGV[2])
+redis.call('set', KEYS[1], encoded, 'EX', ttl)
+redis.call('set', KEYS[2], encoded, 'EX', ttl)
+if KEYS[3] ~= '-' then
+  local reservation_ttl = ttl
+  if payload.status == 'queued' or payload.status == 'indexing' then
+    reservation_ttl = math.min(ttl, 90)
+  end
+  redis.call('set', KEYS[3], encoded, 'EX', reservation_ttl)
+end
+return encoded
+"""
+
 _LUA_SLIDING_RATE_LIMIT = """
 local cur_key = KEYS[1]
 local prev_key = KEYS[2]
@@ -110,6 +163,7 @@ class RedisCache:
         self.conversation_max_chars = max(512, int(conversation_max_chars))
         self.max_value_bytes = max(1024, int(max_value_bytes))
         self._cas_local_lock = threading.Lock()
+        self._reservation_local_lock = threading.Lock()
 
         self._metrics_lock = threading.Lock()
         self._metrics: Dict[str, Dict[str, float]] = defaultdict(
@@ -251,10 +305,15 @@ class RedisCache:
         return f"{self.namespace}:job:{canonical_hash(repository_key)}"
 
     def _job_id_key(self, job_id: str) -> str:
-        return f"{self.namespace}:job:id:{canonical_hash(job_id)}"
+        # Job IDs are UUIDs; keeping them in the Redis key lets Lua atomically
+        # update the shared record after a join without a client-side read race.
+        return f"{self.namespace}:job:id:{job_id}"
 
     def _lease_key(self, repository_key: str) -> str:
         return f"{self.namespace}:lease:{canonical_hash(repository_key)}"
+
+    def _job_reservation_key(self, identity: dict) -> str:
+        return f"{self.namespace}:job:reservation:{canonical_hash(identity)}"
 
     def _session_key(self, session_key: str) -> str:
         return f"{self.namespace}:sess:{canonical_hash(session_key)}"
@@ -405,21 +464,129 @@ class RedisCache:
             self._record_error("retrieval", "invalidate", exc, started)
 
     def set_indexing_job(self, repository_key: str, job_payload: dict) -> bool:
-        ok = self._set_json(
-            "job_state",
-            self._job_key(repository_key),
-            job_payload,
-            ttl_seconds=self.job_ttl_seconds,
-        )
         job_id = str(job_payload.get("job_id") or "").strip()
-        if job_id:
-            self._set_json(
-                "job_state",
-                self._job_id_key(job_id),
-                job_payload,
+        reservation_key = str(job_payload.get("reservation_key") or "")
+        if self._client is None:
+            return True
+        eval_fn = getattr(self._client, "eval", None)
+        if not callable(eval_fn):
+            ok = self._set_json(
+                "job_state", self._job_key(repository_key), job_payload,
                 ttl_seconds=self.job_ttl_seconds,
             )
-        return ok
+            if job_id:
+                self._set_json(
+                    "job_state", self._job_id_key(job_id), job_payload,
+                    ttl_seconds=self.job_ttl_seconds,
+                )
+            if reservation_key:
+                active = job_payload.get("status") in {"queued", "indexing"}
+                self._set_json(
+                    "job_state", reservation_key, job_payload,
+                    ttl_seconds=min(self.job_ttl_seconds, 90) if active else self.job_ttl_seconds,
+                )
+            return ok
+        started = time.perf_counter()
+        try:
+            eval_fn(
+                _LUA_UPDATE_INDEXING_JOB,
+                3,
+                self._job_key(repository_key),
+                self._job_id_key(job_id),
+                reservation_key or "-",
+                json.dumps(job_payload, sort_keys=True, separators=(",", ":")),
+                str(self.job_ttl_seconds),
+            )
+            self._record_op("job_state", (time.perf_counter() - started) * 1000)
+            return True
+        except Exception as exc:
+            if isinstance(exc, redis.exceptions.ResponseError):
+                ok = self._set_json(
+                    "job_state", self._job_key(repository_key), job_payload,
+                    ttl_seconds=self.job_ttl_seconds,
+                )
+                if job_id:
+                    self._set_json(
+                        "job_state", self._job_id_key(job_id), job_payload,
+                        ttl_seconds=self.job_ttl_seconds,
+                    )
+                if reservation_key:
+                    active = job_payload.get("status") in {"queued", "indexing"}
+                    self._set_json(
+                        "job_state", reservation_key, job_payload,
+                        ttl_seconds=min(self.job_ttl_seconds, 90) if active else self.job_ttl_seconds,
+                    )
+                return ok
+            self._record_error("job_state", "update_job", exc, started)
+            return False
+
+    def reserve_indexing_job(
+        self, identity: dict, repository_key: str, job_payload: dict
+    ) -> tuple[bool, dict]:
+        """Atomically publish a new shared job or join its queued/running reservation."""
+        if self._client is None:
+            return True, dict(job_payload)
+        eval_fn = getattr(self._client, "eval", None)
+        if not callable(eval_fn):
+            with self._reservation_local_lock:
+                reservation_key = self._job_reservation_key(identity)
+                existing = self._get_json("job_state", reservation_key)
+                if isinstance(existing, dict) and existing.get("status") in {"queued", "indexing"}:
+                    merged = dict(existing)
+                    merged["session_hashes"] = sorted(
+                        set(existing.get("session_hashes") or ())
+                        | set(job_payload.get("session_hashes") or ())
+                    )
+                    self._set_json("job_state", reservation_key, merged, ttl_seconds=min(self.job_ttl_seconds, 90))
+                    self._set_json("job_state", self._job_key(repository_key), merged, ttl_seconds=self.job_ttl_seconds)
+                    return False, merged
+                self._set_json("job_state", reservation_key, job_payload, ttl_seconds=min(self.job_ttl_seconds, 90))
+                self._set_json("job_state", self._job_id_key(str(job_payload["job_id"])), job_payload, ttl_seconds=self.job_ttl_seconds)
+                self._set_json("job_state", self._job_key(repository_key), job_payload, ttl_seconds=self.job_ttl_seconds)
+                return True, dict(job_payload)
+        started = time.perf_counter()
+        try:
+            result = eval_fn(
+                _LUA_RESERVE_INDEXING_JOB,
+                3,
+                self._job_reservation_key(identity),
+                self._job_id_key(str(job_payload["job_id"])),
+                self._job_key(repository_key),
+                json.dumps(job_payload, sort_keys=True, separators=(",", ":")),
+                str(self.job_ttl_seconds),
+                str(min(self.job_ttl_seconds, 90)),
+                f"{self.namespace}:job:id:",
+            )
+            owner = bool(int(result[0]))
+            raw_payload = result[1]
+            if isinstance(raw_payload, bytes):
+                raw_payload = raw_payload.decode("utf-8")
+            payload = json.loads(raw_payload)
+            self._record_op("job_state", (time.perf_counter() - started) * 1000)
+            return owner, payload
+        except Exception as exc:
+            if isinstance(exc, redis.exceptions.ResponseError):
+                with self._reservation_local_lock:
+                    reservation_key = self._job_reservation_key(identity)
+                    existing = self._get_json("job_state", reservation_key)
+                    if isinstance(existing, dict) and existing.get("status") in {"queued", "indexing"}:
+                        merged = dict(existing)
+                        merged["session_hashes"] = sorted(
+                            set(existing.get("session_hashes") or ())
+                            | set(job_payload.get("session_hashes") or ())
+                        )
+                        self._set_json("job_state", reservation_key, merged, ttl_seconds=min(self.job_ttl_seconds, 90))
+                        self._set_json("job_state", self._job_key(repository_key), merged, ttl_seconds=self.job_ttl_seconds)
+                        self._set_json("job_state", self._job_id_key(str(merged["job_id"])), merged, ttl_seconds=self.job_ttl_seconds)
+                        return False, merged
+                    self._set_json("job_state", reservation_key, job_payload, ttl_seconds=min(self.job_ttl_seconds, 90))
+                    self._set_json("job_state", self._job_id_key(str(job_payload["job_id"])), job_payload, ttl_seconds=self.job_ttl_seconds)
+                    self._set_json("job_state", self._job_key(repository_key), job_payload, ttl_seconds=self.job_ttl_seconds)
+                    return True, dict(job_payload)
+            self._record_error("job_state", "reserve_job", exc, started)
+            # Coordination failure must not claim deduplication. The caller may
+            # continue with a fresh job; immutable snapshot publication remains fenced.
+            return True, dict(job_payload)
 
     def get_indexing_job(self, repository_key: str) -> Optional[dict]:
         data = self._get_json("job_state", self._job_key(repository_key))

@@ -160,7 +160,7 @@ docker run -d \
   -e "QDRANT_URL=http://${mock_container_name}:9000" \
   -e CORS_ORIGINS=https://demo.example \
   -e "PROXY_SHARED_SECRET=${proxy_secret}" \
-  "${redis_env_args[@]}" \
+  ${redis_env_args[@]+"${redis_env_args[@]}"} \
   "$image_name:$image_tag" >/dev/null
 
 for _ in $(seq 1 30); do

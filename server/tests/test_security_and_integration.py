@@ -120,6 +120,11 @@ class SecurityAndHardeningTests(unittest.TestCase):
                             headers={"X-Metrics-Token": "secret-metrics"},
                         )
                         self.assertEqual(allowed.status_code, 200)
+                        runtime = allowed.json()["runtime"]
+                        self.assertIn("task_identity", runtime)
+                        self.assertIn("active_index_jobs", runtime)
+                        self.assertIn("scale_in_protection", runtime)
+                        self.assertIn("runtime_api", allowed.json())
 
                     # Oversized Content-Length rejected with 413
                     too_big = await client.post(
@@ -139,6 +144,19 @@ class SecurityAndHardeningTests(unittest.TestCase):
                 app.state.rag_system = prev_rag
                 app.state.ready = prev_ready
                 rag.close()
+
+    def test_capacity_metrics_return_to_zero_after_release(self):
+        semaphore = server_app.threading.BoundedSemaphore(1)
+        with server_app._CAPACITY_LOCK:
+            active_before = server_app._CAPACITY_METRICS["active_query_requests"]
+            queued_before = server_app._CAPACITY_METRICS["queued_query_requests"]
+        self.assertTrue(server_app._acquire_capacity("query", semaphore))
+        with server_app._CAPACITY_LOCK:
+            self.assertEqual(server_app._CAPACITY_METRICS["active_query_requests"], active_before + 1)
+        server_app._release_capacity("query", semaphore)
+        with server_app._CAPACITY_LOCK:
+            self.assertEqual(server_app._CAPACITY_METRICS["active_query_requests"], active_before)
+            self.assertEqual(server_app._CAPACITY_METRICS["queued_query_requests"], queued_before)
 
     def test_rate_limiter_enforces_per_session_quota(self):
         limiter = server_app._SlidingWindowRateLimiter()
