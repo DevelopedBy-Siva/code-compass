@@ -104,14 +104,17 @@ def answer_quality_signals(
         and all(token in answer_tokens for token in tokens)
         for keyword in keywords
     )
-    citations_present = bool(result.get("citations"))
-    source_retrieved = bool(result.get("final_retrieval_hit"))
+    expected_route = case.get("expected_route", "retrieve")
+    answerable = expected_route != "clarify"
+    citations_present = bool(result.get("citations")) if answerable else None
+    source_retrieved = (
+        bool(result.get("final_retrieval_hit")) if answerable else None
+    )
     grounded = (
         source_retrieved
         and citations_present
         and (not keywords or matched_keywords > 0)
-    )
-    expected_route = case.get("expected_route", "retrieve")
+    ) if answerable else None
     conversation_trace = result.get("conversation_trace", {})
     actual_route = conversation_trace.get("conversation_route")
     citations = result.get("citations") or []
@@ -120,13 +123,14 @@ def answer_quality_signals(
         for citation in citations
     ]
     return {
-        "citation_present": int(citations_present),
-        "expected_source_retrieved": int(source_retrieved),
+        "citation_present": int(citations_present) if answerable else None,
+        "expected_source_retrieved": int(source_retrieved) if answerable else None,
         "required_keyword_count": len(keywords),
         "matched_required_keyword_count": matched_keywords,
-        "grounded_answer_proxy": int(grounded),
+        "grounded_answer_proxy": int(grounded) if answerable else None,
         "expected_route": expected_route,
         "actual_route": actual_route,
+        "answerable_case": int(expected_route != "clarify"),
         "route_correct": (
             int(actual_route == expected_route) if actual_route is not None else None
         ),
@@ -175,22 +179,40 @@ def summarize_answer_quality(records: list[dict]) -> dict:
         for record in records
         if record["faithfulness_judge"] is not None
     ]
+    answerable_records = [
+        record
+        for record in records
+        if record.get("answerable_case", record.get("expected_route") != "clarify")
+    ]
+    unnecessary_clarifications = sum(
+        int(record.get("unnecessary_clarification", 0))
+        for record in answerable_records
+    )
+    expected_clarifications = [
+        record for record in records if record.get("expected_route") == "clarify"
+    ]
+    appropriate_clarifications = sum(
+        record.get("actual_route") == "clarify"
+        for record in expected_clarifications
+    )
+    def rate(field: str) -> Optional[float]:
+        values = [record[field] for record in records if record.get(field) is not None]
+        return round(mean(values), 4) if values else None
+
     latencies = sorted(record["latency_ms"] for record in records)
     p95_index = min(len(latencies) - 1, int(len(latencies) * 0.95))
     return {
         "case_count": len(records),
-        "citation_present_rate": round(
-            mean(record["citation_present"] for record in records), 4
-        ),
-        "expected_source_retrieved_rate": round(
-            mean(record["expected_source_retrieved"] for record in records), 4
-        ),
-        "grounded_answer_proxy_rate": round(
-            mean(record["grounded_answer_proxy"] for record in records), 4
-        ),
+        "citation_present_rate": rate("citation_present"),
+        "expected_source_retrieved_rate": rate("expected_source_retrieved"),
+        "grounded_answer_proxy_rate": rate("grounded_answer_proxy"),
         "unnecessary_clarification_rate": round(
-            mean(record.get("unnecessary_clarification", 0) for record in records), 4
-        ),
+            unnecessary_clarifications / len(answerable_records), 4
+        ) if answerable_records else None,
+        "unnecessary_clarification_count": unnecessary_clarifications,
+        "answerable_case_count": len(answerable_records),
+        "expected_clarification_count": len(expected_clarifications),
+        "appropriate_clarification_count": appropriate_clarifications,
         "route_accuracy": round(
             mean(
                 record.get("route_correct")

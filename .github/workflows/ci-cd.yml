@@ -6,13 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      deploy:
-        description: Build, validate, and publish immutable container images to ECR (v4 branch only)
+      publish_images:
+        description: Build, validate, and publish immutable container images to ECR only; this does not deploy them (v4 branch only)
         required: true
         default: false
         type: boolean
       publish_target:
-        description: Container images to publish when deploy is enabled
+        description: Container images to publish when image publication is enabled
         required: true
         default: cpu-only
         type: choice
@@ -152,11 +152,11 @@ jobs:
           REDIS_URL="redis://${redis_host}:6379/0" ./scripts/test-cpu-container.sh
 
       - name: Package verified CPU image for ECR job
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images && github.ref == 'refs/heads/v4' }}
         run: docker save "code-compass-cpu:$IMAGE_TAG" | zstd -T0 -1 -o /tmp/code-compass-cpu.tar.zst
 
       - name: Upload verified CPU image
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images && github.ref == 'refs/heads/v4' }}
         uses: actions/upload-artifact@v4
         with:
           name: cpu-image-${{ github.sha }}
@@ -253,13 +253,13 @@ jobs:
           PY
 
       - name: Package verified GPU inference image for ECR job
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' && inputs.publish_target == 'cpu-and-inference' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images && github.ref == 'refs/heads/v4' && inputs.publish_target == 'cpu-and-inference' }}
         run: |
           docker save "code-compass-inference:$IMAGE_TAG" | zstd -T0 -1 -o /tmp/code-compass-inference.tar.zst
           ls -lh /tmp/code-compass-inference.tar.zst
 
       - name: Upload verified GPU inference image
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' && inputs.publish_target == 'cpu-and-inference' }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images && github.ref == 'refs/heads/v4' && inputs.publish_target == 'cpu-and-inference' }}
         uses: actions/upload-artifact@v4
         with:
           name: inference-image-${{ github.sha }}
@@ -271,13 +271,12 @@ jobs:
   push-ecr:
     name: Push Immutable Images to ECR
     needs: [cpu-container-test, gpu-container-test]
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/v4' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_images && github.ref == 'refs/heads/v4' }}
     permissions:
       contents: read
       id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    environment: production
     outputs:
       cpu_image_uri: ${{ steps.push-cpu.outputs.image_uri }}
       inference_image_uri: ${{ steps.push-inference.outputs.image_uri }}
@@ -338,11 +337,13 @@ jobs:
       - name: Publish immutable ECR image URIs for local Terraform deployment
         run: |
           {
-            echo "### Published Immutable ECR Images"
+            echo "### Published Immutable ECR Images (No Deployment Attempted)"
+            echo "- Source commit: ${GITHUB_SHA}"
+            echo "- This workflow publishes images only; ECS was not updated."
             echo "- \`cpu_image_uri\`: \`${{ steps.push-cpu.outputs.image_uri }}\`"
             if [[ "${{ inputs.publish_target }}" == "cpu-and-inference" ]]; then
               echo "- \`inference_image_uri\`: \`${{ steps.push-inference.outputs.image_uri }}\` (\`${{ steps.push-inference.outputs.manifest_media_type }}\`)"
             else
-              echo "- \`inference_image_uri\`: _(reused live digest; \`publish_target=cpu-only\`)_"
+              echo "- \`inference_image_uri\`: _(not published; \`publish_target=cpu-only\`)_"
             fi
           } >> "$GITHUB_STEP_SUMMARY"

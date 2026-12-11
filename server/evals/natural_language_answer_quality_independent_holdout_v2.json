@@ -1,0 +1,306 @@
+{
+  "schema_version": 1,
+  "title": "Code Compass independent natural-language answer-quality holdout v2",
+  "rubric_version": "answer-quality-v1",
+  "frozen_on": "2026-12-11",
+  "status": "frozen_not_evaluated",
+  "case_count": 8,
+  "purpose": "Fresh independent holdout to replace the exposed held-out portion of the original 40-case baseline for future candidate evaluation. Do not use these questions to tune a candidate.",
+  "source_verification": "Expected facts checked against source excerpts from the exact pinned commits, including live evaluation generation context where available and pinned raw source for HTTPX, itsdangerous, and FastAPI. Django facts were checked against the pinned evaluation source context.",
+  "repositories": [
+    {
+      "id": "httpx",
+      "github_url": "https://github.com/encode/httpx/tree/26d48e0634e6ee9cdc0533996db289ce4b430177",
+      "commit": "26d48e0634e6ee9cdc0533996db289ce4b430177",
+      "cases": [
+        {
+          "id": "httpx-stream-context-cleanup-v2",
+          "split": "held_out",
+          "category": "resource-lifecycle",
+          "question": "What does the synchronous Client.stream() context manager guarantee if response processing finishes early or raises?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Client.stream builds and sends a request with streaming enabled, then yields the response.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "Its finally block closes the response when control leaves the context, including early exit and exceptions.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            }
+          ],
+          "ground_truth": "Client.stream builds and sends a request with streaming enabled, then yields the response. Its finally block closes the response when control leaves the context, including early exit and exceptions.",
+          "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
+          "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "httpx-client-build-merge-v2",
+          "split": "held_out",
+          "category": "configuration",
+          "question": "Which client-level settings does Client.build_request combine with per-request arguments, and how does it handle relative URLs?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Client.build_request merges the client base URL with a relative request URL.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "It merges client and per-request headers, cookies, and query parameters.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "When timeout is omitted, it carries the client timeout into the request extensions.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            }
+          ],
+          "ground_truth": "Client.build_request merges the client base URL with a relative request URL. It merges client and per-request headers, cookies, and query parameters. When timeout is omitted, it carries the client timeout into the request extensions.",
+          "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
+          "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
+          "known_incorrect_interpretations": []
+        }
+      ]
+    },
+    {
+      "id": "itsdangerous",
+      "github_url": "https://github.com/pallets/itsdangerous/tree/096c8d42545d3b68ea21a4f890fb2b2d8979c0bd",
+      "commit": "096c8d42545d3b68ea21a4f890fb2b2d8979c0bd",
+      "cases": [
+        {
+          "id": "itsdangerous-url-compression-v2",
+          "split": "held_out",
+          "category": "conditional-behavior",
+          "question": "When does URLSafeSerializer compress a payload, and how does loading detect that it should decompress it?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "src/itsdangerous/url_safe.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "The URL-safe serializer uses zlib compression only when it saves at least two bytes compared with the uncompressed payload.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py"
+              ]
+            },
+            {
+              "fact": "It base64-encodes the payload and prefixes compressed payloads with a dot.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py"
+              ]
+            },
+            {
+              "fact": "Loading checks for the dot marker, removes it, base64-decodes, then zlib-decompresses.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py"
+              ]
+            }
+          ],
+          "ground_truth": "The URL-safe serializer uses zlib compression only when it saves at least two bytes compared with the uncompressed payload. It base64-encodes the payload and prefixes compressed payloads with a dot. Loading checks for the dot marker, removes it, base64-decodes, then zlib-decompresses.",
+          "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
+          "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "itsdangerous-url-default-serializer-v2",
+          "split": "held_out",
+          "category": "default-values",
+          "question": "What serializer does URLSafeSerializer use by default, and how is its payload made URL-safe?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "src/itsdangerous/url_safe.py",
+            "src/itsdangerous/encoding.py",
+            "src/itsdangerous/_json.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "URLSafeSerializerMixin defaults to the compact JSON serializer.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py",
+                "src/itsdangerous/_json.py"
+              ]
+            },
+            {
+              "fact": "The serialized payload is base64 encoded using the URL-safe encoding helper.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py",
+                "src/itsdangerous/encoding.py"
+              ]
+            }
+          ],
+          "ground_truth": "URLSafeSerializerMixin defaults to the compact JSON serializer. The serialized payload is base64 encoded using the URL-safe encoding helper.",
+          "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
+          "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
+          "known_incorrect_interpretations": []
+        }
+      ]
+    },
+    {
+      "id": "fastapi",
+      "github_url": "https://github.com/fastapi/fastapi/tree/0124309edd2a59c8413716739e267c4f4e6e2d14",
+      "commit": "0124309edd2a59c8413716739e267c4f4e2d14",
+      "cases": [
+        {
+          "id": "fastapi-response-model-validation-v2",
+          "split": "held_out",
+          "category": "validation",
+          "question": "What happens to an endpoint result when a response model is configured but the returned value does not match it?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "fastapi/routing.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "FastAPI validates the endpoint result using the response field before serialization.",
+              "evidence_paths": [
+                "fastapi/routing.py"
+              ]
+            },
+            {
+              "fact": "Validation errors are raised as ResponseValidationError with the result body and endpoint context.",
+              "evidence_paths": [
+                "fastapi/routing.py"
+              ]
+            },
+            {
+              "fact": "A valid response value is serialized with the configured include, exclude, alias, and unset/default options.",
+              "evidence_paths": [
+                "fastapi/routing.py"
+              ]
+            }
+          ],
+          "ground_truth": "FastAPI validates the endpoint result using the response field before serialization. Validation errors are raised as ResponseValidationError with the result body and endpoint context. A valid response value is serialized with the configured include, exclude, alias, and unset/default options.",
+          "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
+          "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "fastapi-sync-endpoint-execution-v2",
+          "split": "held_out",
+          "category": "execution-flow",
+          "question": "How does FastAPI invoke a synchronous path operation from its async request handler?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "fastapi/routing.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "The request handler determines whether the path operation is coroutine-callable.",
+              "evidence_paths": [
+                "fastapi/routing.py"
+              ]
+            },
+            {
+              "fact": "Coroutine path operations are awaited directly.",
+              "evidence_paths": [
+                "fastapi/routing.py"
+              ]
+            },
+            {
+              "fact": "Synchronous path operations are dispatched through run_in_threadpool.",
+              "evidence_paths": [
+                "fastapi/routing.py"
+              ]
+            }
+          ],
+          "ground_truth": "The request handler determines whether the path operation is coroutine-callable. Coroutine path operations are awaited directly. Synchronous path operations are dispatched through run_in_threadpool.",
+          "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
+          "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
+          "known_incorrect_interpretations": []
+        }
+      ]
+    },
+    {
+      "id": "django",
+      "github_url": "https://github.com/django/django/tree/81cf005f834a2c3fecadd11797749894838f2570",
+      "commit": "81cf005f834a2c3fecadd11797749894838f2570",
+      "cases": [
+        {
+          "id": "django-wsgi-handler-bridge-v2",
+          "split": "held_out",
+          "category": "execution-flow",
+          "question": "How does Django\u2019s WSGIHandler turn a WSGI call into a Django response?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "django/core/handlers/wsgi.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "WSGIHandler constructs a WSGIRequest from the environ and calls the shared get_response path.",
+              "evidence_paths": [
+                "django/core/handlers/wsgi.py"
+              ]
+            },
+            {
+              "fact": "It builds the status and response headers and calls start_response.",
+              "evidence_paths": [
+                "django/core/handlers/wsgi.py"
+              ]
+            },
+            {
+              "fact": "When applicable, it returns a WSGI file wrapper for the response body.",
+              "evidence_paths": [
+                "django/core/handlers/wsgi.py"
+              ]
+            }
+          ],
+          "ground_truth": "WSGIHandler constructs a WSGIRequest from the environ and calls the shared get_response path. It builds the status and response headers and calls start_response. When applicable, it returns a WSGI file wrapper for the response body.",
+          "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
+          "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "django-middlewaremixin-async-dispatch-v2",
+          "split": "held_out",
+          "category": "sync-async",
+          "question": "How does MiddlewareMixin choose its synchronous or asynchronous request path?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "django/middleware/__init__.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "The synchronous call path delegates to the asynchronous implementation when async mode is active.",
+              "evidence_paths": [
+                "django/middleware/__init__.py"
+              ]
+            },
+            {
+              "fact": "In synchronous mode, it calls process_request when present, then get_response unless a response was returned early, then process_response when present.",
+              "evidence_paths": [
+                "django/middleware/__init__.py"
+              ]
+            }
+          ],
+          "ground_truth": "The synchronous call path delegates to the asynchronous implementation when async mode is active. In synchronous mode, it calls process_request when present, then get_response unless a response was returned early, then process_response when present.",
+          "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
+          "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
+          "known_incorrect_interpretations": []
+        }
+      ]
+    }
+  ]
+}

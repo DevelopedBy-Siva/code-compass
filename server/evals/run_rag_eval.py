@@ -25,6 +25,7 @@ from evals.run_eval import (
     EVAL_SET_PATH,
     TOP_K,
     choose_reindex,
+    embedding_metadata,
     get_cached_vector_count,
     load_eval_set,
     log,
@@ -57,6 +58,7 @@ def check_llm_available() -> None:
 
 def evaluate_case(rag_system, repo_id: int, case: dict) -> dict:
     started = time.perf_counter()
+    rag_system.reset_conversation(EVAL_SESSION_KEY, repo_id)
     result = rag_system.answer_question(
         repo_id=repo_id,
         session_key=EVAL_SESSION_KEY,
@@ -194,6 +196,7 @@ def run() -> dict:
         diagnostics_by_repository.setdefault(record["repo"], []).append(
             {"stage_scores": record["diagnostics"]["stage_scores"]}
         )
+    embedding_model, embedding_batch_size = embedding_metadata(rag_system)
     report = {
         "config": {
             "evaluation_set": str(EVAL_SET_PATH),
@@ -203,8 +206,8 @@ def run() -> dict:
             "faithfulness_enabled": ENABLE_FAITHFULNESS,
             "vector_collection": rag_system.vector_store.collection_name,
             "qdrant_upsert_batch_size": rag_system.vector_store.upsert_batch_size,
-            "embedding_model": rag_system.embedder.model_name,
-            "embedding_batch_size": rag_system.embedder.batch_size,
+            "embedding_model": embedding_model,
+            "embedding_batch_size": embedding_batch_size,
             "reranker_model": rag_system.hybrid_search.reranker_model_name,
             "reranker_batch_size": rag_system.hybrid_search.rerank_batch_size,
             "answer_model": BEDROCK_QWEN_MODEL_ID,

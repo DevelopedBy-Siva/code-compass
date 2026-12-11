@@ -20,7 +20,7 @@ from src.repo_fetcher import RepoFetcher
 
 
 class DeploymentContractTests(unittest.TestCase):
-    def test_ci_runs_tests_and_production_deployment_is_explicit(self):
+    def test_ci_runs_tests_and_publication_is_explicitly_publish_only(self):
         workflow = (REPOSITORY_ROOT / ".github/workflows/ci-cd.yml").read_text(
             encoding="utf-8"
         )
@@ -35,7 +35,7 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertIn("  gpu-container-test:", workflow)
         self.assertIn("        type: boolean", workflow)
         self.assertIn(
-            "github.event_name == 'workflow_dispatch' && inputs.deploy && "
+            "github.event_name == 'workflow_dispatch' && inputs.publish_images && "
             "github.ref == 'refs/heads/v4'",
             workflow,
         )
@@ -46,6 +46,9 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertIn("cpu-and-inference", workflow)
         self.assertNotIn("deploy-infra.sh", workflow)
         self.assertNotIn("code-compass-infra.yaml", workflow)
+        self.assertNotIn("environment: production", workflow)
+        self.assertIn("this does not deploy them", workflow)
+        self.assertIn("No Deployment Attempted", workflow)
 
     def test_terraform_defines_cloudfront_vpc_origin_redis_ec2_and_staged_toggles(self):
         tf_dir = REPOSITORY_ROOT / "infra/terraform"

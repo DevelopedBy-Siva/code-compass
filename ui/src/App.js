@@ -15,7 +15,7 @@ import tsx from "react-syntax-highlighter/dist/esm/languages/prism/tsx";
 import typescript from "react-syntax-highlighter/dist/esm/languages/prism/typescript";
 import yaml from "react-syntax-highlighter/dist/esm/languages/prism/yaml";
 import { vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
-import { ArrowRight, ChevronDown, ChevronUp, Code2, Compass, Files, Plus, Square } from "lucide-react";
+import { ArrowRight, ChevronDown, ChevronUp, Code2, Compass, Plus, Square } from "lucide-react";
 import {
   API_URL,
   getLastRepoUrl,
@@ -25,6 +25,7 @@ import {
   setLastRepoUrl,
 } from "./config";
 import { consumeSseResponse } from "./streaming";
+import { buildGitHubSourceUrl, MarkdownAnswer } from "./AnswerMarkdown";
 
 [
   ["bash", bash],
@@ -1087,28 +1088,7 @@ function WorkspaceScreen({
   );
 }
 
-function buildGitHubSourceUrl(repo, filePath, lineStart, lineEnd) {
-  const owner = repo?.owner;
-  const name = repo?.name;
-  const ref = repo?.source_revision || repo?.branch;
-  if (!owner || !name || !ref || !filePath) return null;
-  const normalizedPath = String(filePath).replace(/^\/+/, "");
-  if (!normalizedPath || normalizedPath.includes("..")) return null;
-  const encodedPath = normalizedPath
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-  const baseUrl = `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/blob/${encodeURIComponent(ref)}/${encodedPath}`;
-  if (lineStart && lineEnd) {
-    return `${baseUrl}#L${lineStart}-L${lineEnd}`;
-  }
-  if (lineStart) {
-    return `${baseUrl}#L${lineStart}`;
-  }
-  return baseUrl;
-}
-
-function AnswerBlock({
+export function AnswerBlock({
   answer,
   repo,
   streaming = false,
@@ -1119,10 +1099,8 @@ function AnswerBlock({
   const activeRepo = answer.repo || repo;
   const isProvisional = streaming || incomplete || Boolean(answer.provisional);
   const snippets = isProvisional ? [] : answer.implementation_snippets || [];
-  const relatedFiles = isProvisional ? [] : answer.related_files || [];
-  const isArchitecture = answer.answer_mode === "architecture";
+  const citations = isProvisional ? [] : answer.citations || [];
   const rawText = answer.direct_answer || answer.answer || "";
-  const answerParts = splitArchitectureAnswer(rawText);
   const metrics = answer.metrics;
   const clientMetrics = answer.client_metrics;
 
@@ -1147,15 +1125,42 @@ function AnswerBlock({
       ) : null}
 
       {rawText ? (
-        <AnswerSection eyebrow={isArchitecture ? "Repository overview" : "Implementation"}>
-          <MarkdownAnswer
-            value={isArchitecture ? answerParts.walkthrough : rawText}
-          />
-        </AnswerSection>
+        <MarkdownAnswer value={rawText} citations={citations} repo={activeRepo} />
       ) : null}
 
-      {snippets.length > 0 ? (
-        <AnswerSection eyebrow="Relevant implementation">
+      {snippets.length > 0 || citations.length > 0 ? (
+        <details className="rounded-2xl border border-white/10 bg-black/15">
+          <summary className="cursor-pointer px-4 py-3 text-xs font-medium text-zinc-300 marker:text-zinc-500">
+            Source evidence
+          </summary>
+          <div className="space-y-4 border-t border-white/10 p-4">
+            {citations.length > 0 ? (
+              <div className="flex flex-wrap gap-x-4 gap-y-2">
+                {citations.map((citation) => {
+                  const sourceUrl = buildGitHubSourceUrl(
+                    activeRepo,
+                    citation.file_path,
+                    citation.line_start,
+                    citation.line_end,
+                  );
+                  return sourceUrl ? (
+                    <a
+                      key={`${citation.source}-${citation.file_path}`}
+                      href={sourceUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="font-mono text-xs text-sky-300 underline decoration-sky-300/30 underline-offset-4 hover:decoration-sky-300"
+                    >
+                      [{citation.source}] {citation.file_path}:{citation.line_start}
+                      {citation.line_end && citation.line_end !== citation.line_start
+                        ? `–${citation.line_end}`
+                        : ""}
+                    </a>
+                  ) : null;
+                })}
+              </div>
+            ) : null}
+            {snippets.length > 0 ? (
           <div className="space-y-4">
             {snippets.map((snippet, index) => (
               <ImplementationSnippet
@@ -1165,74 +1170,9 @@ function AnswerBlock({
               />
             ))}
           </div>
-        </AnswerSection>
-      ) : null}
-
-      {isArchitecture && answerParts.rationale ? (
-        <AnswerSection eyebrow="Why this design">
-          <MarkdownAnswer value={answerParts.rationale} />
-        </AnswerSection>
-      ) : null}
-
-      {relatedFiles.length > 0 ? (
-        <AnswerSection eyebrow="Files involved">
-          <div className="overflow-hidden rounded-2xl border border-white/10 bg-black/20">
-            {relatedFiles.map((file, index) => {
-              const sourceUrl = buildGitHubSourceUrl(activeRepo, file.file_path);
-              return (
-                <div
-                  key={`${file.file_path}-${index}`}
-                  className="flex gap-3 border-b border-white/10 px-4 py-3 last:border-b-0"
-                >
-                  <Files
-                    className="mt-1 h-4 w-4 shrink-0 text-zinc-500"
-                    strokeWidth={1.8}
-                  />
-                  <div className="min-w-0">
-                    <div className="flex items-start gap-2">
-                      {file.source ? (
-                        <span className="shrink-0 font-mono text-[11px] font-semibold text-sky-300">
-                          [{file.source}]
-                        </span>
-                      ) : null}
-                      {sourceUrl ? (
-                        <a
-                          href={sourceUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="break-all font-mono text-xs font-medium leading-6 text-zinc-100 underline decoration-white/25 underline-offset-4 hover:decoration-white"
-                        >
-                          {file.file_path}
-                        </a>
-                      ) : (
-                        <p className="break-all font-mono text-xs font-medium leading-6 text-zinc-100">
-                          {file.file_path}
-                        </p>
-                      )}
-                    </div>
-                    {file.symbol_name ? (
-                      <p className="mt-1 text-xs leading-5 text-zinc-300">
-                        <code>{file.symbol_name}</code>
-                        {file.symbol_type ? ` · ${file.symbol_type}` : ""}
-                      </p>
-                    ) : null}
-                    {file.signature ? (
-                      <p
-                        className="truncate font-mono text-[11px] leading-5 text-zinc-500"
-                        title={file.signature}
-                      >
-                        {file.signature}
-                      </p>
-                    ) : null}
-                    {file.description ? (
-                      <p className="text-xs leading-5 text-zinc-400">{file.description}</p>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })}
+            ) : null}
           </div>
-        </AnswerSection>
+        </details>
       ) : null}
 
       {!isProvisional && (metrics || clientMetrics) ? (
@@ -1258,29 +1198,6 @@ function AnswerBlock({
         </div>
       ) : null}
     </div>
-  );
-}
-
-function splitArchitectureAnswer(value) {
-  const match = /^###\s+Why this design\s*$/im.exec(value);
-  if (!match) {
-    return { walkthrough: value, rationale: "" };
-  }
-
-  return {
-    walkthrough: value.slice(0, match.index).trim(),
-    rationale: value.slice(match.index + match[0].length).trim(),
-  };
-}
-
-function AnswerSection({ eyebrow, children }) {
-  return (
-    <section>
-      <h3 className="mb-3 text-[11px] font-semibold uppercase tracking-[0.22em] text-zinc-500">
-        {eyebrow}
-      </h3>
-      {children}
-    </section>
   );
 }
 
@@ -1400,233 +1317,6 @@ function normalizeSyntaxLanguage(language) {
     tsx: "tsx",
   };
   return aliases[language] || language || "text";
-}
-
-function MarkdownAnswer({ value }) {
-  const lines = String(value || "").replace(/\r\n/g, "\n").split("\n");
-  const elements = [];
-  let paragraph = [];
-  let listItems = [];
-  let listType = null;
-  let codeLines = [];
-  let inCodeBlock = false;
-
-  const flushParagraph = () => {
-    if (!paragraph.length) return;
-    elements.push(
-      <p key={`p-${elements.length}`} className="whitespace-pre-wrap text-sm leading-7 text-zinc-100">
-        {renderInlineMarkdown(paragraph.join(" "))}
-      </p>,
-    );
-    paragraph = [];
-  };
-
-  const flushList = () => {
-    if (!listItems.length) return;
-    const ListTag = listType === "ordered" ? "ol" : "ul";
-    elements.push(
-      <ListTag
-        key={`list-${elements.length}`}
-        className={`${listType === "ordered" ? "list-decimal" : "list-disc"} space-y-2 pl-5 text-sm leading-7 text-zinc-100`}
-      >
-        {listItems.map((item, index) => (
-          <li key={`li-${index}`}>{renderInlineMarkdown(item)}</li>
-        ))}
-      </ListTag>,
-    );
-    listItems = [];
-    listType = null;
-  };
-
-  const flushCodeBlock = () => {
-    if (!codeLines.length) return;
-    elements.push(
-      <pre
-        key={`code-${elements.length}`}
-        className="overflow-x-auto rounded-2xl border border-white/10 bg-black/30 p-4 text-xs leading-6 text-zinc-100"
-    >
-        <code>{codeLines.join("\n")}</code>
-      </pre>,
-    );
-    codeLines = [];
-  };
-
-  lines.forEach((line) => {
-    const trimmed = line.trim();
-
-    if (trimmed.startsWith("```")) {
-      flushParagraph();
-      flushList();
-      if (inCodeBlock) {
-        flushCodeBlock();
-        inCodeBlock = false;
-      } else {
-        inCodeBlock = true;
-      }
-      return;
-    }
-
-    if (inCodeBlock) {
-      codeLines.push(line);
-      return;
-    }
-
-    const flowSteps = parseFlowSteps(trimmed);
-    if (flowSteps) {
-      flushParagraph();
-      flushList();
-      elements.push(
-        <ExecutionFlow key={`flow-${elements.length}`} steps={flowSteps} />,
-      );
-      return;
-    }
-
-    const headingMatch = trimmed.match(/^(#{1,3})\s+(.*)$/);
-    if (headingMatch) {
-      flushParagraph();
-      flushList();
-      const level = headingMatch[1].length;
-      const text = headingMatch[2];
-      const className =
-        level === 1
-          ? "text-xl font-semibold text-white"
-          : level === 2
-            ? "text-lg font-semibold text-white"
-            : "text-base font-semibold text-zinc-100";
-      elements.push(
-        <div key={`h-${elements.length}`} className={className}>
-          {renderInlineMarkdown(text)}
-        </div>,
-      );
-      return;
-    }
-
-    const listMatch = trimmed.match(/^([-*]|\d+\.)\s+(.*)$/);
-    if (listMatch) {
-      flushParagraph();
-      const nextListType = /\d+\./.test(listMatch[1]) ? "ordered" : "unordered";
-      if (listType && listType !== nextListType) {
-        flushList();
-      }
-      listType = nextListType;
-      listItems.push(listMatch[2]);
-      return;
-    }
-
-    if (!trimmed) {
-      flushParagraph();
-      flushList();
-      return;
-    }
-
-    paragraph.push(trimmed);
-  });
-
-  flushParagraph();
-  flushList();
-  if (inCodeBlock || codeLines.length) {
-    flushCodeBlock();
-  }
-
-  return <div className="space-y-4">{elements}</div>;
-}
-
-function parseFlowSteps(value) {
-  if (!value.includes("→") && !value.includes("->")) return null;
-  const steps = value
-    .split(/\s*(?:→|->)\s*/)
-    .map((step) => step.replace(/`|\*\*|\[\d+\]/g, "").trim())
-    .filter(Boolean);
-  return steps.length >= 3 ? steps : null;
-}
-
-function ExecutionFlow({ steps }) {
-  return (
-    <div className="rounded-2xl border border-sky-300/15 bg-sky-400/[0.035] px-4 py-5">
-      <div className="flex flex-col items-center" role="list" aria-label="Execution flow">
-        {steps.map((step, index) => (
-          <div className="flex w-full flex-col items-center" key={`${step}-${index}`} role="listitem">
-            <div className="w-full max-w-xl rounded-xl border border-white/10 bg-black/20 px-4 py-2.5 text-center font-mono text-xs font-medium text-zinc-100">
-              {step}
-            </div>
-            {index < steps.length - 1 ? (
-              <div className="flex h-10 flex-col items-center justify-center text-sky-300/70">
-                <span className="h-5 w-px bg-sky-300/30" />
-                <ChevronDown className="-mt-0.5 h-4 w-4" strokeWidth={2} />
-              </div>
-            ) : null}
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-function renderInlineMarkdown(text) {
-  const nodes = [];
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)]+\)|\[\d+\])/g;
-  let lastIndex = 0;
-  let match;
-
-  while ((match = pattern.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index));
-    }
-
-    const token = match[0];
-    if (token.startsWith("`") && token.endsWith("`")) {
-      nodes.push(
-        <code
-          key={`code-${match.index}`}
-          className="rounded bg-white/10 px-1.5 py-0.5 text-[0.95em] text-zinc-100"
-        >
-          {token.slice(1, -1)}
-        </code>,
-      );
-    } else if (token.startsWith("**") && token.endsWith("**")) {
-      nodes.push(
-        <strong key={`strong-${match.index}`} className="font-semibold text-white">
-          {token.slice(2, -2)}
-        </strong>,
-      );
-    } else if (/^\[\d+\]$/.test(token)) {
-      nodes.push(
-        <span
-          key={`citation-${match.index}`}
-          className="ml-0.5 font-mono text-[0.85em] font-semibold text-sky-300"
-        >
-          {token}
-        </span>,
-      );
-    } else {
-      const linkMatch = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
-      if (linkMatch && /^https?:\/\//i.test(linkMatch[2].trim())) {
-        nodes.push(
-          <a
-            key={`link-${match.index}`}
-            className="text-zinc-100 underline decoration-white/30 underline-offset-4 hover:decoration-white"
-            href={linkMatch[2].trim()}
-            target="_blank"
-            rel="noreferrer"
-          >
-            {linkMatch[1]}
-          </a>,
-        );
-      } else if (linkMatch) {
-        nodes.push(linkMatch[1]);
-      } else {
-        nodes.push(token);
-      }
-    }
-
-    lastIndex = match.index + token.length;
-  }
-
-  if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex));
-  }
-
-  return nodes;
 }
 
 function SpinnerOnly() {

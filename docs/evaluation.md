@@ -82,3 +82,7 @@ python server/evals/run_rag_eval.py
 ```
 
 `must_include_any`, route correctness, and citation-to-expected-path matching are diagnostic proxies. Review `expected_facts` and `human_review` against the cited source context to score correctness, completeness, groundedness, and claim-level citation accuracy. Do not treat retrieval Hit@K, lexical indicators, or the proxy groundedness score as answer accuracy. Compare before/after latency only with the same pinned revisions, cache state, model versions, and hardware.
+
+The 2026-12-11 answer-quality baseline, manual scores, annotation defect and correction, available performance data, and known answer failures are documented in [Natural Language Answer Quality Baseline](natural_language_answer_quality_baseline.md). All eight original held-out questions have been exposed. An unrun eight-case reserve is frozen in `server/evals/natural_language_answer_quality_independent_holdout_v2.json`; do not tune a candidate against it.
+
+The candidate answer-experience changes, frozen acceptance criteria, validation status, and Terraform/GitHub deployment blocker are recorded in [Natural Answer Experience Candidate](natural_answer_experience_candidate.md). Its quality and retrieval evaluations remain pending until an authorized evaluation environment with the existing pinned snapshots is available.

@@ -158,11 +158,15 @@ class GenerationContextBuilder:
             )
 
         source_line_start = int(source.get("line_start") or 1)
-        annotations = self._build_annotations(
-            lines[visible_start:visible_end],
-            source_line_start + visible_start,
-            language=str(source.get("language") or "").lower(),
-        )
+        try:
+            annotations = self._build_annotations(
+                lines[visible_start:visible_end],
+                source_line_start + visible_start,
+                language=str(source.get("language") or "").lower(),
+            )
+        except Exception:
+            # Annotations are optional UI metadata and must not block an answer.
+            annotations = []
         return {
             "file_path": source.get("file_path"),
             "language": source.get("language") or "text",
@@ -190,34 +194,53 @@ class GenerationContextBuilder:
         except SyntaxError:
             return []
 
-        candidates = {}
-        for node in ast.walk(tree):
-            label = None
-            priority = 0
-            if isinstance(node, ast.If) and "error" in ast.unparse(node.test).lower():
-                label = "The failure path begins when earlier processing has collected errors."
-                priority = 100
-            elif isinstance(node, ast.Raise):
-                label = "Control leaves this function here and transfers to the exception-handling path."
-                priority = 95
-            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)):
-                calls = [child for child in ast.walk(node) if isinstance(child, ast.Call)]
-                call_names = [
-                    ast.unparse(call.func).lower().split(".")[-1]
-                    for call in calls
-                ]
-                if any("depend" in name and ("solve" in name or "resolve" in name) for name in call_names):
-                    label = "Dependencies are resolved here before endpoint execution continues."
-                    priority = 90
-                elif isinstance(node, ast.Return) and "response" in ast.unparse(node.value or ast.Constant()).lower():
-                    label = "The response object leaves this handler here."
-                    priority = 85
+        def identifiers(node: ast.AST) -> List[str]:
+            names = []
+            for child in ast.walk(node):
+                if isinstance(child, ast.Name):
+                    names.append(child.id.lower())
+                elif isinstance(child, ast.Attribute):
+                    names.append(child.attr.lower())
+            return names
 
-            if label and getattr(node, "lineno", None):
-                line = line_start + node.lineno - 1
-                candidate = {"line": line, "label": label, "priority": priority}
-                if line not in candidates or priority > candidates[line]["priority"]:
-                    candidates[line] = candidate
+        try:
+            candidates = {}
+            for node in ast.walk(tree):
+                label = None
+                priority = 0
+                if isinstance(node, ast.If) and any(
+                    "error" in name for name in identifiers(node.test)
+                ):
+                    label = "The failure path begins when earlier processing has collected errors."
+                    priority = 100
+                elif isinstance(node, ast.Raise):
+                    label = "Control leaves this function here and transfers to the exception-handling path."
+                    priority = 95
+                elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)):
+                    calls = [child for child in ast.walk(node) if isinstance(child, ast.Call)]
+                    call_names = [identifiers(call.func) for call in calls]
+                    if any(
+                        "depend" in name and ("solve" in name or "resolve" in name)
+                        for names in call_names
+                        for name in names
+                    ):
+                        label = "Dependencies are resolved here before endpoint execution continues."
+                        priority = 90
+                    elif (
+                        isinstance(node, ast.Return)
+                        and node.value is not None
+                        and any("response" in name for name in identifiers(node.value))
+                    ):
+                        label = "The response object leaves this handler here."
+                        priority = 85
+
+                if label and getattr(node, "lineno", None):
+                    line = line_start + node.lineno - 1
+                    candidate = {"line": line, "label": label, "priority": priority}
+                    if line not in candidates or priority > candidates[line]["priority"]:
+                        candidates[line] = candidate
+        except Exception:
+            return []
 
         selected = sorted(
             candidates.values(),
@@ -637,7 +660,7 @@ class GenerationContextBuilder:
             (span for span in candidates if span.reason.startswith("query-relevant")),
             key=lambda span: span.score,
             reverse=True,
-        )[:1]
+        )[:2]
         terminal = sorted(
             (span for span in candidates if span.reason == "terminal control flow"),
             key=lambda span: (span.anchor or 0, span.score),

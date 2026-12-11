@@ -1,6 +1,7 @@
 import json
 import os
 import sys
+from pathlib import PurePosixPath
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -48,6 +49,11 @@ def load_eval_set() -> dict:
 def validate_eval_set(repositories: list[dict]) -> list[str]:
     errors = []
     seen_ids = set()
+    validate_answer_facts = any(
+        "expected_facts" in case
+        for repository in repositories
+        for case in repository.get("cases", [])
+    )
     for repository in repositories:
         repo_id = repository.get("id", "?")
         if not repository.get("github_url"):
@@ -64,8 +70,42 @@ def validate_eval_set(repositories: list[dict]) -> list[str]:
                 errors.append(f"{case_id}: missing question")
             if not case.get("ground_truth", "").strip():
                 errors.append(f"{case_id}: missing ground_truth")
-            if not case.get("expected_sources"):
+            if (
+                case.get("expected_route", "retrieve") != "clarify"
+                and not case.get("expected_sources")
+            ):
                 errors.append(f"{case_id}: expected_sources must be a non-empty list")
+            if validate_answer_facts:
+                facts = case.get("expected_facts", [])
+                if case.get("expected_route", "retrieve") == "clarify":
+                    if facts:
+                        errors.append(
+                            f"{case_id}: clarification case must not define expected_facts"
+                        )
+                elif not facts:
+                    errors.append(f"{case_id}: answerable case must define expected_facts")
+                for index, fact in enumerate(facts, start=1):
+                    evidence_paths = fact.get("evidence_paths", [])
+                    if not fact.get("fact", "").strip():
+                        errors.append(
+                            f"{case_id}: expected_facts[{index}] is missing fact text"
+                        )
+                    if not evidence_paths:
+                        errors.append(
+                            f"{case_id}: expected_facts[{index}] has no evidence_paths"
+                        )
+                        continue
+                    for evidence_path in evidence_paths:
+                        evidence = PurePosixPath(evidence_path)
+                        if not any(
+                            evidence_path == expected
+                            or PurePosixPath(expected) in evidence.parents
+                            for expected in case.get("expected_sources", [])
+                        ):
+                            errors.append(
+                                f"{case_id}: expected_facts[{index}] evidence path "
+                                f"{evidence_path!r} is outside expected_sources"
+                            )
     return errors
 
 
@@ -98,6 +138,23 @@ def choose_reindex(vector_count: int) -> bool:
     return answer.strip().lower() in {"y", "yes"}
 
 
+def embedding_metadata(rag_system) -> tuple[str, int]:
+    """Read embedding metadata from either local or remote inference clients."""
+    embedder = rag_system.embedder
+    settings = getattr(rag_system, "settings", None)
+    model_name = (
+        getattr(embedder, "model_name", None)
+        or getattr(settings, "embedding_model_id", None)
+        or os.getenv("EMBEDDING_MODEL_ID", "Qwen/Qwen3-Embedding-0.6B")
+    )
+    batch_size = (
+        getattr(embedder, "batch_size", None)
+        or getattr(embedder, "embedding_batch_size", None)
+        or int(os.getenv("QWEN_EMBEDDING_BATCH_SIZE", "8"))
+    )
+    return str(model_name), int(batch_size)
+
+
 def index_repository(rag_system, repository: dict) -> int:
     repo = rag_system.create_or_reset_repository(
         repository["github_url"], EVAL_SESSION_KEY
@@ -125,6 +182,17 @@ def restore_or_index_repository(
         if restored_id is not None:
             log(f"Using cached evaluation index for {repository['name']}")
             return restored_id
+        explicit_choice = os.getenv("CODEBASE_RAG_REINDEX")
+        if explicit_choice is not None and explicit_choice.strip().lower() in {
+            "0",
+            "false",
+            "no",
+            "n",
+        }:
+            raise RuntimeError(
+                f"No cached evaluation index is available for {repository['name']}; "
+                "CODEBASE_RAG_REINDEX=0 prevents indexing."
+            )
     return index_repository(rag_system, repository)
 
 
@@ -267,6 +335,8 @@ def run() -> dict:
     finally:
         rag_system.reset_session_state()
 
+    embedding_model, embedding_batch_size = embedding_metadata(rag_system)
+
     report = {
         "config": {
             "evaluation_set": str(EVAL_SET_PATH.relative_to(REPOSITORY_ROOT))
@@ -281,10 +351,10 @@ def run() -> dict:
             "vector_collection": rag_system.vector_store.collection_name,
             "qdrant_upsert_batch_size": rag_system.vector_store.upsert_batch_size,
             "qdrant_timeout_seconds": rag_system.vector_store.timeout_seconds,
-            "embedding_model": rag_system.embedder.model_name,
+            "embedding_model": embedding_model,
             "embedding_dimension": rag_system.embedder.get_embedding_dim(),
             "reranker_model": rag_system.hybrid_search.reranker_model_name,
-            "embedding_batch_size": rag_system.embedder.batch_size,
+            "embedding_batch_size": embedding_batch_size,
             "reranker_batch_size": rag_system.hybrid_search.rerank_batch_size,
             "search_multiplier": int(os.getenv("RAG_SEARCH_MULTIPLIER", "4")),
             "deep_search_multiplier": int(os.getenv("RAG_DEEP_SEARCH_MULTIPLIER", "8")),

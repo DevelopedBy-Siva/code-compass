@@ -1,6 +1,7 @@
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SERVER_ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +58,24 @@ class GenerationContextBuilderTests(unittest.TestCase):
         self.assertEqual(selected.text, content)
         self.assertEqual(selected.line_ranges, [(1, 4)])
         self.assertNotIn("omitted lines", selected.text)
+
+    def test_long_function_can_keep_a_second_high_relevance_execution_span(self):
+        filler = "\n".join(f"    value_{index} = {index}" for index in range(120))
+        content = (
+            "def initialize(title, lifespan=None):\n"
+            "    self.title = title\n"
+            f"{filler}\n"
+            "    self.router.lifespan_context = lifespan\n"
+            "    return self.router"
+        )
+
+        selected = self.builder.build(
+            [_source(content, symbol="Application.initialize")],
+            "How does the application lifespan context get connected?",
+            "implementation",
+        ).selected_sources[0]
+
+        self.assertIn("self.router.lifespan_context = lifespan", selected.text)
 
     def test_long_function_includes_structural_anchors_without_mid_line_cuts(self):
         documentation = "\n".join(f"    Documentation detail {index}." for index in range(90))
@@ -259,6 +278,47 @@ class GenerationContextBuilderTests(unittest.TestCase):
         )
         self.assertTrue(any("failure path begins" in item["label"] for item in snippet["annotations"]))
         self.assertTrue(any("exception-handling path" in item["label"] for item in snippet["annotations"]))
+
+    def test_annotations_handle_bare_none_and_response_returns_with_source_lines(self):
+        content = """def skip():
+    return
+def no_value():
+    return None
+def get_response():
+    return response"""
+
+        snippet = self.builder.build_display_snippet(
+            _source(content, symbol="skip", line_start=40),
+        )
+
+        self.assertEqual([item["line"] for item in snippet["annotations"]], [45])
+        self.assertIn("response object", snippet["annotations"][0]["label"])
+
+    def test_annotations_do_not_infer_control_flow_from_string_literals(self):
+        content = '''def inspect():
+    if "errors":
+        pass
+    message = "response errors"
+    return "response"'''
+
+        snippet = self.builder.build_display_snippet(
+            _source(content, symbol="inspect"),
+        )
+
+        self.assertEqual(snippet["annotations"], [])
+
+    def test_annotation_failure_does_not_prevent_display_snippet_creation(self):
+        with patch.object(
+            GenerationContextBuilder,
+            "_build_annotations",
+            side_effect=RuntimeError("optional annotation failed"),
+        ):
+            snippet = self.builder.build_display_snippet(
+                _source("def handler():\n    return"),
+            )
+
+        self.assertEqual(snippet["code"], "def handler():\n    return")
+        self.assertEqual(snippet["annotations"], [])
 
     def test_annotations_are_omitted_when_source_syntax_cannot_be_verified(self):
         content = "def verify(errors):\n    if errors:\n        raise ValueError("

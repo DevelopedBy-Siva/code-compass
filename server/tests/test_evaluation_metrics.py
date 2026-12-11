@@ -8,6 +8,7 @@ if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
 from evals.metrics import (
+    answer_quality_signals,
     judge_faithfulness,
     score_ranking,
     stage_diagnostics,
@@ -102,6 +103,38 @@ class EvaluationMetricTests(unittest.TestCase):
         self.assertEqual(summary["grounded_answer_proxy_rate"], 0.5)
         self.assertEqual(summary["faithfulness_judge_coverage"], 1)
         self.assertEqual(summary["latency_p95_ms"], 200.0)
+
+    def test_unnecessary_clarification_rate_uses_answerable_case_denominator(self):
+        records = []
+        for expected, actual in [
+            ("retrieve", "retrieve"),
+            ("retrieve", "clarify"),
+            ("retrieve", "retrieve"),
+            ("clarify", "clarify"),
+        ]:
+            signals = answer_quality_signals(
+                {"expected_route": expected, "expected_sources": []},
+                {"answer": "", "conversation_trace": {"conversation_route": actual}},
+                None,
+            )
+            records.append(
+                {
+                    **signals,
+                    "latency_ms": 1.0,
+                    "citation_present": 0,
+                    "expected_source_retrieved": 0,
+                    "grounded_answer_proxy": 0,
+                    "faithfulness_judge": None,
+                }
+            )
+
+        summary = summarize_answer_quality(records)
+
+        self.assertEqual(summary["answerable_case_count"], 3)
+        self.assertEqual(summary["unnecessary_clarification_count"], 1)
+        self.assertAlmostEqual(summary["unnecessary_clarification_rate"], 1 / 3, places=4)
+        self.assertEqual(summary["expected_clarification_count"], 1)
+        self.assertEqual(summary["appropriate_clarification_count"], 1)
 
     def test_stage_scores_are_kept_in_diagnostics_and_preserve_rank(self):
         debug = [

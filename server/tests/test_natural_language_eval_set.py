@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -7,10 +8,14 @@ SERVER_ROOT = Path(__file__).resolve().parents[1]
 if str(SERVER_ROOT) not in sys.path:
     sys.path.insert(0, str(SERVER_ROOT))
 
-from evals.metrics import answer_quality_signals
+from evals.metrics import answer_quality_signals, matches_expected
+from evals.run_eval import validate_eval_set
 
 
 EVAL_PATH = SERVER_ROOT / "evals" / "natural_language_answer_quality.json"
+INDEPENDENT_HOLDOUT_PATH = (
+    SERVER_ROOT / "evals" / "natural_language_answer_quality_independent_holdout_v2.json"
+)
 
 
 class NaturalLanguageEvalSetTests(unittest.TestCase):
@@ -33,18 +38,42 @@ class NaturalLanguageEvalSetTests(unittest.TestCase):
             {repository["id"]: len(repository["cases"]) for repository in repositories},
             {"httpx": 10, "itsdangerous": 10, "fastapi": 10, "django": 10},
         )
+        self.assertEqual(self.evaluation["rubric_version"], "answer-quality-v1")
+        self.assertEqual(self.evaluation["held_out_exposure"]["status"], "exposed")
+        self.assertEqual(
+            set(self.evaluation["held_out_exposure"]["exposed_case_ids"]),
+            {
+                case["id"]
+                for repository in repositories
+                for case in repository["cases"]
+                if case["split"] == "held_out"
+            },
+        )
 
     def test_cases_define_expected_facts_and_source_evidence(self):
         for repository in self.evaluation["repositories"]:
             with self.subTest(repository=repository["id"]):
-                self.assertIn("/tree/", repository["github_url"])
+                self.assertRegex(repository["commit"], re.compile(r"^[0-9a-f]{40}$"))
+                self.assertIn(repository["commit"], repository["github_url"])
                 for case in repository["cases"]:
                     self.assertTrue(case["ground_truth"].strip())
+                    self.assertTrue(case["expected_depth"])
+                    self.assertTrue(case["presentation_expectation"])
+                    self.assertIn("known_incorrect_interpretations", case)
+                    if case.get("expected_route", "retrieve") == "clarify":
+                        self.assertEqual(case["expected_sources"], [])
+                        self.assertEqual(case["expected_facts"], [])
+                        continue
                     self.assertTrue(case["expected_sources"])
-                    self.assertTrue(case["expected_facts"])
+                    self.assertGreaterEqual(len(case["expected_facts"]), 1)
                     self.assertTrue(
                         all(
-                            fact["fact"].strip() and fact["evidence_paths"]
+                            fact["fact"].strip()
+                            and fact["evidence_paths"]
+                            and all(
+                                matches_expected(path, case["expected_sources"])
+                                for path in fact["evidence_paths"]
+                            )
                             for fact in case["expected_facts"]
                         )
                     )
@@ -66,6 +95,39 @@ class NaturalLanguageEvalSetTests(unittest.TestCase):
                 "ambiguous-reference",
             }.issubset(categories)
         )
+
+    def test_rubric_dataset_passes_evaluator_validation(self):
+        self.assertEqual(
+            validate_eval_set(self.evaluation["repositories"]),
+            [],
+        )
+
+    def test_legacy_retrieval_dataset_remains_valid_without_answer_facts(self):
+        legacy = json.loads(
+            (SERVER_ROOT / "evals" / "sample_eval_set.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(validate_eval_set(legacy["repositories"]), [])
+
+    def test_independent_holdout_is_frozen_and_separate_from_original_split(self):
+        holdout = json.loads(INDEPENDENT_HOLDOUT_PATH.read_text(encoding="utf-8"))
+        cases = [case for repo in holdout["repositories"] for case in repo["cases"]]
+        original_ids = {
+            case["id"]
+            for repo in self.evaluation["repositories"]
+            for case in repo["cases"]
+        }
+
+        self.assertEqual(holdout["status"], "frozen_not_evaluated")
+        self.assertEqual(holdout["case_count"], 8)
+        self.assertEqual(len(cases), 8)
+        self.assertEqual(
+            {repo["id"]: len(repo["cases"]) for repo in holdout["repositories"]},
+            {"httpx": 2, "itsdangerous": 2, "fastapi": 2, "django": 2},
+        )
+        self.assertFalse(original_ids & {case["id"] for case in cases})
+        self.assertEqual(validate_eval_set(holdout["repositories"]), [])
 
     def test_answer_signals_report_unnecessary_clarification_and_citation_path(self):
         case = {

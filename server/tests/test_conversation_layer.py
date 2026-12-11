@@ -290,7 +290,7 @@ class ConversationPlanningTests(unittest.TestCase):
 
 
 class AnswerExperienceTests(unittest.TestCase):
-    def test_prompt_and_response_use_code_walkthrough_presentation(self):
+    def test_prompt_is_question_responsive_and_payload_keeps_compatibility_fields(self):
         system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
         system.llm_model = "test-model"
         system.indexing_progress = {}
@@ -333,9 +333,9 @@ class AnswerExperienceTests(unittest.TestCase):
             [section["title"] for section in result["answer_sections"]],
             ["Explanation", "Relevant implementation", "Related files"],
         )
-        self.assertIn("senior engineer onboarding", trace["final_prompt"])
-        self.assertIn("Available implementation excerpts", trace["final_prompt"])
-        self.assertIn("`handle_request`", trace["final_prompt"])
+        self.assertIn("Answer the user's actual question", trace["final_prompt"])
+        self.assertNotIn("Available implementation excerpts", trace["final_prompt"])
+        self.assertNotIn("Relevant implementation", trace["final_prompt"])
         self.assertIn("Standalone interpretation", trace["final_prompt"])
         self.assertIn("def handle_request(request):", trace["generation_context"])
         self.assertEqual(
@@ -425,6 +425,72 @@ class AnswerExperienceTests(unittest.TestCase):
 
         self.assertIn(ranked[0]["symbol_name"], {"Client.get", "HTTPTransport.handle_request"})
         self.assertIn(selected[0]["symbol_name"], {"Client.get", "HTTPTransport.handle_request"})
+
+    def test_repository_overview_can_select_an_indexed_root_readme(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        retrieved = [
+            {
+                "id": "contributing",
+                "file_path": "docs/contributing.md",
+                "symbol_name": "contributing",
+                "symbol_type": "file_overview",
+                "content": "Contribution instructions.",
+                "final_score": 1.0,
+            },
+            {
+                "id": "policy",
+                "file_path": "docs/policy.md",
+                "symbol_name": "policy",
+                "symbol_type": "file_overview",
+                "content": "Project policy.",
+                "final_score": 0.9,
+            },
+        ]
+        catalog = [
+            {
+                "id": "readme",
+                "file_path": "README.md",
+                "symbol_name": "README.md:overview",
+                "symbol_type": "file_overview",
+                "content": "A concise description of the library and its main capabilities.",
+            }
+        ]
+
+        selected = system._select_answer_sources(
+            "What does this repository do?", retrieved, 2, source_catalog=catalog
+        )
+
+        self.assertIn("README.md", [source["file_path"] for source in selected])
+
+    def test_final_snippets_only_include_sources_cited_by_the_answer(self):
+        sources = [
+            {
+                "id": "used",
+                "file_path": "src/used.py",
+                "symbol_name": "used",
+                "symbol_type": "function_definition",
+                "signature": "def used():",
+                "content": "def used():\n    return 1",
+                "line_start": 1,
+                "final_score": 0.5,
+            },
+            {
+                "id": "unused",
+                "file_path": "src/unused.py",
+                "symbol_name": "unused",
+                "symbol_type": "function_definition",
+                "signature": "def unused():",
+                "content": "def unused():\n    return 2",
+                "line_start": 1,
+                "final_score": 1.0,
+            },
+        ]
+
+        snippets = CodebaseRAGSystem._select_implementation_snippets(
+            "Where is the value calculated?", sources, "It returns one. [1]"
+        )
+
+        self.assertEqual([snippet["file_path"] for snippet in snippets], ["src/used.py"])
 
     def test_request_flow_expands_bounded_same_file_helper_definitions(self):
         redirect = {
@@ -531,13 +597,11 @@ class AnswerExperienceTests(unittest.TestCase):
         related = CodebaseRAGSystem._build_related_files(
             "How is the request timeout configured?",
             sources,
+            "The default is defined here. [1]",
         )
 
         self.assertEqual([item["file_path"] for item in related], ["src/settings.py"])
-        self.assertEqual(
-            related[0]["description"],
-            "Defines assignment `REQUEST_TIMEOUT`.",
-        )
+        self.assertNotIn("description", related[0])
         self.assertEqual(related[0]["symbol_name"], "REQUEST_TIMEOUT")
         self.assertEqual(related[0]["symbol_type"], "assignment")
 
@@ -586,12 +650,33 @@ class AnswerExperienceTests(unittest.TestCase):
                 "fastapi/exception_handlers.py",
             ],
         )
-        self.assertEqual(related[0]["description"], "Defines function `get_request_handler`.")
-        self.assertEqual(related[1]["description"], "Defines class `RequestValidationError`.")
-        self.assertEqual(
-            related[2]["description"],
-            "Defines function `request_validation_exception_handler`.",
+        self.assertTrue(all("description" not in item for item in related))
+
+    def test_retrieved_sources_are_not_reported_as_citations_without_model_references(self):
+        sources = [
+            {"file_path": "src/a.py", "line_start": 1, "line_end": 4},
+            {"file_path": "src/b.py", "line_start": 8, "line_end": 12},
+        ]
+
+        answer, citations = CodebaseRAGSystem._attach_citations(
+            "An uncited answer.", sources
         )
+
+        self.assertEqual(answer, "An uncited answer.")
+        self.assertEqual(citations, [])
+
+    def test_invalid_citation_numbers_are_dropped_without_fabricating_sources(self):
+        sources = [
+            {"file_path": "src/a.py", "line_start": 1, "line_end": 4},
+            {"file_path": "src/b.py", "line_start": 8, "line_end": 12},
+        ]
+
+        answer, citations = CodebaseRAGSystem._attach_citations(
+            "Supported [1], invalid [9].", sources
+        )
+
+        self.assertEqual(answer, "Supported [1], invalid.")
+        self.assertEqual([citation["source"] for citation in citations], [1])
 
     def test_related_file_descriptions_do_not_guess_endpoint_semantics(self):
         source = {

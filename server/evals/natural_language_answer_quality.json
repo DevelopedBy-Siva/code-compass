@@ -6,6 +6,32 @@
     "development": 32,
     "held_out": 8
   },
+  "held_out_exposure": {
+    "status": "exposed",
+    "note": "All original held-out cases were visible during prior planner or answer evaluation work. Four were answered in the live HTTPX/itsdangerous evaluation; the remaining cases appeared in deterministic planner evaluation or dataset development. Do not treat this split as a blind holdout.",
+    "live_answer_cases": [
+      "httpx-redirect-default",
+      "httpx-async-followup",
+      "itsdangerous-time-followup",
+      "itsdangerous-ambiguous"
+    ],
+    "other_exposure_cases": [
+      "fastapi-dependency-overrides",
+      "fastapi-yield-dependencies",
+      "django-session-middleware",
+      "django-followup-request-path"
+    ],
+    "exposed_case_ids": [
+      "httpx-redirect-default",
+      "httpx-async-followup",
+      "itsdangerous-time-followup",
+      "itsdangerous-ambiguous",
+      "fastapi-dependency-overrides",
+      "fastapi-yield-dependencies",
+      "django-session-middleware",
+      "django-followup-request-path"
+    ]
+  },
   "repositories": [
     {
       "id": "httpx",
@@ -23,15 +49,29 @@
           "expected_sources": [
             "README.md",
             "httpx/_client.py",
-            "httpx/_transports/default.py"
+            "httpx/_transports/default.py",
+            "httpx/_config.py"
           ],
           "expected_facts": [
             {
-              "fact": "HTTPX provides synchronous and asynchronous HTTP client APIs. Its repository contains client behavior, transports, request and response models, and configuration.",
+              "fact": "HTTPX exposes synchronous and asynchronous HTTP client APIs.",
               "evidence_paths": [
                 "README.md",
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "The repository implements client behavior, HTTP transports, and request and response models.",
+              "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
+              ]
+            },
+            {
+              "fact": "Client configuration controls features such as timeouts and transport behavior.",
+              "evidence_paths": [
+                "httpx/_client.py",
+                "httpx/_config.py"
               ]
             }
           ],
@@ -39,7 +79,12 @@
             "synchronous",
             "asynchronous"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Conceptual summary with the principal components and responsibilities.",
+          "presentation_expectation": "Short conceptual explanation; avoid unrelated setup or repository trivia.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "httpx-sync-get-flow",
@@ -53,10 +98,35 @@
           ],
           "expected_facts": [
             {
-              "fact": "Client.get delegates to Client.request. The request path builds and sends a request through synchronous redirect handling, selects the client transport for the URL, and uses HTTPTransport by default.",
+              "fact": "Client.get delegates to Client.request with the GET method.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "Client.request builds a Request and passes it to Client.send.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "Client.send runs synchronous auth and redirect handling before a single request is sent.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "The client selects a transport for the request URL; the default transport is HTTPTransport.",
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
+              ]
+            },
+            {
+              "fact": "HTTPTransport handles the synchronous request and returns the response through the client.",
+              "evidence_paths": [
+                "httpx/_transports/default.py",
+                "httpx/_client.py"
               ]
             }
           ],
@@ -64,7 +134,13 @@
             "Client.get",
             "HTTPTransport"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Ordered runtime handoffs, limited to the path asked about.",
+          "presentation_expectation": "Numbered sequence or concise prose with each handoff in order.",
+          "known_incorrect_interpretations": [
+            "Selecting ASGITransport for synchronous Client.get().",
+            "Skipping the Client.request/build_request/send and synchronous transport handoffs."
+          ]
         },
         {
           "id": "httpx-async-path",
@@ -78,7 +154,13 @@
           ],
           "expected_facts": [
             {
-              "fact": "AsyncClient uses async request and send methods and defaults to AsyncHTTPTransport, separate from Client and HTTPTransport.",
+              "fact": "AsyncClient uses asynchronous request and send methods.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "The async client defaults to AsyncHTTPTransport, distinct from Client and HTTPTransport.",
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
@@ -89,7 +171,12 @@
             "AsyncClient",
             "AsyncHTTPTransport"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Compare the synchronous and asynchronous execution paths.",
+          "presentation_expectation": "Separate sync and async cases clearly.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "httpx-authorization-upgrade",
@@ -102,7 +189,13 @@
           ],
           "expected_facts": [
             {
-              "fact": "HTTPX strips Authorization on cross-origin redirects except a same-host HTTP-to-HTTPS upgrade from default port 80 to default port 443. _is_https_redirect checks the host, schemes, and default ports.",
+              "fact": "Authorization is stripped on redirects to a different origin.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "The exception is a redirect with the same hostname from HTTP effective port 80 to HTTPS effective port 443.",
               "evidence_paths": [
                 "httpx/_client.py"
               ]
@@ -112,7 +205,13 @@
             "Authorization",
             "same host"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Exact conditional branches and defaults.",
+          "presentation_expectation": "Compact condition/result table or explicit conditional prose.",
+          "known_incorrect_interpretations": [
+            "Claiming Authorization is always removed for any changed origin.",
+            "Omitting the same-host HTTP:80 to HTTPS:443 exception."
+          ]
         },
         {
           "id": "httpx-default-transport",
@@ -126,17 +225,34 @@
           ],
           "expected_facts": [
             {
-              "fact": "Client._init_transport returns a supplied transport when present and otherwise creates HTTPTransport using the configured verify, cert, trust_env, protocol, and limits settings. URL mounts may select another transport.",
+              "fact": "A supplied transport is returned and used by the client.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "Without a supplied transport, Client creates HTTPTransport with the configured TLS, protocol, and connection-limit settings.",
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
+              ]
+            },
+            {
+              "fact": "Configured URL mounts may select another transport for a request.",
+              "evidence_paths": [
+                "httpx/_client.py"
               ]
             }
           ],
           "must_include_any": [
             "HTTPTransport"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "State the default implementation and selection behavior.",
+          "presentation_expectation": "State default and any stated customization path.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "httpx-timeout-default",
@@ -150,7 +266,13 @@
           ],
           "expected_facts": [
             {
-              "fact": "The default timeout configuration is 5 seconds for connect, read, write, and pool inactivity timeouts unless another timeout is configured.",
+              "fact": "The default timeout is five seconds.",
+              "evidence_paths": [
+                "httpx/_config.py"
+              ]
+            },
+            {
+              "fact": "The default applies to connect, read, write, and pool inactivity timeouts unless overridden.",
               "evidence_paths": [
                 "httpx/_config.py",
                 "httpx/_client.py"
@@ -160,7 +282,12 @@
           "must_include_any": [
             "5.0"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "State exact defaults and any override behavior.",
+          "presentation_expectation": "State exact values and what overrides them.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "httpx-raise-status",
@@ -173,7 +300,13 @@
           ],
           "expected_facts": [
             {
-              "fact": "Response.raise_for_status raises HTTPStatusError for a non-success status and includes the request and response; successful statuses return the response.",
+              "fact": "Response.raise_for_status raises HTTPStatusError for an unsuccessful response.",
+              "evidence_paths": [
+                "httpx/_models.py"
+              ]
+            },
+            {
+              "fact": "The exception carries both the request and response; successful statuses return without raising.",
               "evidence_paths": [
                 "httpx/_models.py"
               ]
@@ -182,7 +315,12 @@
           "must_include_any": [
             "HTTPStatusError"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "State the exception type, trigger, and success behavior.",
+          "presentation_expectation": "Name the exception and when it is raised.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "httpx-context-manager",
@@ -196,17 +334,27 @@
           ],
           "expected_facts": [
             {
-              "fact": "Client.__exit__ calls close. Client.close closes the primary transport and each non-null mounted transport.",
+              "fact": "Exiting a Client context manager calls Client.close.",
               "evidence_paths": [
-                "httpx/_client.py",
-                "httpx/_transports/default.py"
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "Client.close closes its primary transport and each non-null mounted transport.",
+              "evidence_paths": [
+                "httpx/_client.py"
               ]
             }
           ],
           "must_include_any": [
             "close"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "State when cleanup occurs and which resources are closed.",
+          "presentation_expectation": "State entry and exit behavior and resources affected.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "httpx-redirect-default",
@@ -215,11 +363,25 @@
           "question": "Does a Client follow redirects unless I ask it to?",
           "ground_truth": "Client defaults follow_redirects to False and max_redirects to 20. Redirect following can be enabled at the client or request level.",
           "expected_sources": [
-            "httpx/_client.py"
+            "httpx/_client.py",
+            "httpx/_config.py"
           ],
           "expected_facts": [
             {
-              "fact": "Client defaults follow_redirects to False and max_redirects to 20. Redirect following can be enabled at the client or request level.",
+              "fact": "Client does not follow redirects by default.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "Client.max_redirects defaults to 20.",
+              "evidence_paths": [
+                "httpx/_client.py",
+                "httpx/_config.py"
+              ]
+            },
+            {
+              "fact": "Redirect following can be enabled on the client or for an individual request.",
               "evidence_paths": [
                 "httpx/_client.py"
               ]
@@ -229,7 +391,13 @@
             "False",
             "20"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "State exact defaults and any override behavior.",
+          "presentation_expectation": "State exact values and what overrides them.",
+          "known_incorrect_interpretations": [
+            "Claiming redirects are followed automatically by default.",
+            "Omitting the default max_redirects limit of 20."
+          ]
         },
         {
           "id": "httpx-async-followup",
@@ -243,7 +411,13 @@
           ],
           "expected_facts": [
             {
-              "fact": "In context, the follow-up asks about the asynchronous counterpart: AsyncClient uses async methods and defaults to AsyncHTTPTransport.",
+              "fact": "The conversation history makes this a question about AsyncClient.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            },
+            {
+              "fact": "AsyncClient uses async request handling and defaults to AsyncHTTPTransport.",
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
@@ -264,6 +438,11 @@
               "role": "assistant",
               "content": "Client.get delegates to request and uses the synchronous HTTPTransport path."
             }
+          ],
+          "expected_depth": "Resolve the follow-up from conversation history and answer directly.",
+          "presentation_expectation": "Direct follow-up, using history without repeating the whole prior answer.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
           ]
         }
       ]
@@ -271,9 +450,9 @@
     {
       "id": "itsdangerous",
       "name": "itsdangerous",
-      "github_url": "https://github.com/pallets/itsdangerous.git/tree/2.2.0",
+      "github_url": "https://github.com/pallets/itsdangerous/tree/096c8d42545d3b68ea21a4f890fb2b2d8979c0bd",
       "version": "2.2.0",
-      "commit": "2.2.0",
+      "commit": "096c8d42545d3b68ea21a4f890fb2b2d8979c0bd",
       "cases": [
         {
           "id": "itsdangerous-overview",
@@ -285,16 +464,31 @@
             "README.rst",
             "src/itsdangerous/__init__.py",
             "src/itsdangerous/serializer.py",
-            "src/itsdangerous/signer.py"
+            "src/itsdangerous/signer.py",
+            "src/itsdangerous/url_safe.py",
+            "src/itsdangerous/timed.py"
           ],
           "expected_facts": [
             {
-              "fact": "itsdangerous serializes values and signs them so they can travel through an untrusted environment and be checked later. Serializer and Signer provide core operations with URL-safe and timestamp-aware variants.",
+              "fact": "itsdangerous serializes values and signs them so integrity can be checked after transport through an untrusted environment.",
               "evidence_paths": [
                 "README.rst",
-                "src/itsdangerous/__init__.py",
                 "src/itsdangerous/serializer.py",
                 "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "Serializer and Signer provide the core serialization and signing operations.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py",
+                "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "The library includes URL-safe and timestamp-aware variants.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py",
+                "src/itsdangerous/timed.py"
               ]
             }
           ],
@@ -302,7 +496,12 @@
             "sign",
             "serialize"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Conceptual summary with the principal components and responsibilities.",
+          "presentation_expectation": "Short conceptual explanation; avoid unrelated setup or repository trivia.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "itsdangerous-sign-data",
@@ -316,7 +515,20 @@
           ],
           "expected_facts": [
             {
-              "fact": "Serializer.dumps serializes the value, signs the serialized payload, and returns the signed representation. Loading verifies the signature before deserializing.",
+              "fact": "Serializer.dumps serializes the value into a payload.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ]
+            },
+            {
+              "fact": "The serialized payload is signed and combined with the signature.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py",
+                "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "Loading verifies the signature before deserializing the payload.",
               "evidence_paths": [
                 "src/itsdangerous/serializer.py",
                 "src/itsdangerous/signer.py"
@@ -327,7 +539,12 @@
             "dumps",
             "signer"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the key implementation steps without unrelated architecture.",
+          "presentation_expectation": "Concise steps; include exact methods where useful.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "itsdangerous-tampering",
@@ -336,13 +553,27 @@
           "question": "How does it detect if someone has modified the signed data?",
           "ground_truth": "Signer.unsign recomputes the signature and compares it to the supplied signature using constant-time comparison; mismatch raises BadSignature.",
           "expected_sources": [
-            "src/itsdangerous/signer.py"
+            "src/itsdangerous/signer.py",
+            "src/itsdangerous/exc.py"
           ],
           "expected_facts": [
             {
-              "fact": "Signer.unsign recomputes the signature and compares it to the supplied signature using constant-time comparison; mismatch raises BadSignature.",
+              "fact": "Signer.unsign separates the signed value from its supplied signature.",
               "evidence_paths": [
                 "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "Signature verification computes the expected signature and compares it with the supplied value using constant-time comparison.",
+              "evidence_paths": [
+                "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "A signature mismatch raises BadSignature.",
+              "evidence_paths": [
+                "src/itsdangerous/signer.py",
+                "src/itsdangerous/exc.py"
               ]
             }
           ],
@@ -350,7 +581,12 @@
             "BadSignature",
             "compare_digest"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Resolve the pronoun to the active repository, then explain the implementation.",
+          "presentation_expectation": "Answer as a repository-specific question without asking what the pronoun means.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "itsdangerous-expiry",
@@ -360,14 +596,35 @@
           "ground_truth": "TimestampSigner appends a signed timestamp. unsign validates the signature, decodes the timestamp, computes its age, and raises SignatureExpired when age exceeds max_age.",
           "expected_sources": [
             "src/itsdangerous/timed.py",
-            "src/itsdangerous/serializer.py"
+            "src/itsdangerous/serializer.py",
+            "src/itsdangerous/signer.py",
+            "src/itsdangerous/exc.py"
           ],
           "expected_facts": [
             {
-              "fact": "TimestampSigner appends a signed timestamp. unsign validates the signature, decodes the timestamp, computes its age, and raises SignatureExpired when age exceeds max_age.",
+              "fact": "TimestampSigner appends a timestamp to the signed value before signing.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
+              ]
+            },
+            {
+              "fact": "Unsigning first verifies the signature and decodes the timestamp.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py",
-                "src/itsdangerous/serializer.py"
+                "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "The signer computes the timestamp age and compares it with max_age.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
+              ]
+            },
+            {
+              "fact": "Age greater than max_age raises SignatureExpired.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py",
+                "src/itsdangerous/exc.py"
               ]
             }
           ],
@@ -375,7 +632,12 @@
             "max_age",
             "SignatureExpired"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the relevant processing steps and the condition that changes behavior.",
+          "presentation_expectation": "Direct answer with relevant source evidence.",
+          "known_incorrect_interpretations": [
+            "Saying the timestamp is prepended; TimestampSigner appends it before signing."
+          ]
         },
         {
           "id": "itsdangerous-signer-defaults",
@@ -388,7 +650,19 @@
           ],
           "expected_facts": [
             {
-              "fact": "Signer defaults to salt \"itsdangerous.Signer\", key derivation \"django-concat\", and SHA-1 unless overridden.",
+              "fact": "Signer defaults salt to \"itsdangerous.Signer\".",
+              "evidence_paths": [
+                "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "Signer defaults key derivation to \"django-concat\".",
+              "evidence_paths": [
+                "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "Signer defaults its digest method to SHA-1 unless configured otherwise.",
               "evidence_paths": [
                 "src/itsdangerous/signer.py"
               ]
@@ -398,7 +672,12 @@
             "django-concat",
             "sha1"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "State exact defaults and any override behavior.",
+          "presentation_expectation": "State exact values and what overrides them.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "itsdangerous-url-safe",
@@ -413,18 +692,34 @@
           ],
           "expected_facts": [
             {
-              "fact": "URLSafeSerializer combines serializer and signer behavior, encoding serialized bytes as URL-safe base64 and decoding them when loading.",
+              "fact": "URLSafeSerializer combines serialization and signing behavior.",
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py",
-                "src/itsdangerous/serializer.py",
-                "src/itsdangerous/signer.py"
+                "src/itsdangerous/serializer.py"
+              ]
+            },
+            {
+              "fact": "Its URL-safe payload is base64 encoded and decoded.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py"
+              ]
+            },
+            {
+              "fact": "The implementation may compress payload bytes before encoding when compression saves enough space.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py"
               ]
             }
           ],
           "must_include_any": [
             "base64"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the key implementation steps without unrelated architecture.",
+          "presentation_expectation": "Concise steps; include exact methods where useful.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "itsdangerous-key-rotation",
@@ -437,7 +732,13 @@
           ],
           "expected_facts": [
             {
-              "fact": "Serializer supports fallback_signers and tries the primary signer plus configured fallback signers when unsigning.",
+              "fact": "Serializer accepts fallback_signers in addition to its primary signer configuration.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ]
+            },
+            {
+              "fact": "During unsigning, it tries the primary signer and configured fallback signers.",
               "evidence_paths": [
                 "src/itsdangerous/serializer.py"
               ]
@@ -446,7 +747,12 @@
           "must_include_any": [
             "fallback_signers"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the helper contract and how the caller uses it.",
+          "presentation_expectation": "Direct answer with relevant source evidence.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "itsdangerous-expiry-boundary",
@@ -459,7 +765,13 @@
           ],
           "expected_facts": [
             {
-              "fact": "TimestampSigner raises SignatureExpired when age is greater than max_age, using a strict greater-than comparison.",
+              "fact": "TimestampSigner raises SignatureExpired when computed age is greater than max_age.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
+              ]
+            },
+            {
+              "fact": "The comparison is strict greater-than, so equality with max_age is not expired.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py"
               ]
@@ -468,7 +780,12 @@
           "must_include_any": [
             "max_age"
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "State the exact comparison operator and boundary behavior.",
+          "presentation_expectation": "Direct answer with relevant source evidence.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "itsdangerous-time-followup",
@@ -482,10 +799,22 @@
           ],
           "expected_facts": [
             {
-              "fact": "The follow-up refers to TimestampSigner: it verifies the signed value, decodes the appended timestamp, computes age, and compares it to max_age.",
+              "fact": "The prior turn establishes that the follow-up concerns TimestampSigner.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
+              ]
+            },
+            {
+              "fact": "TimestampSigner verifies the value and decodes the appended timestamp.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py",
                 "src/itsdangerous/signer.py"
+              ]
+            },
+            {
+              "fact": "It computes age and compares it with max_age.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
               ]
             }
           ],
@@ -502,6 +831,11 @@
               "role": "assistant",
               "content": "TimestampSigner signs a timestamp with the value and accepts a max_age limit."
             }
+          ],
+          "expected_depth": "Resolve the follow-up from conversation history and answer directly.",
+          "presentation_expectation": "Direct follow-up, using history without repeating the whole prior answer.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
           ]
         },
         {
@@ -509,20 +843,16 @@
           "split": "held_out",
           "category": "ambiguous-reference",
           "question": "How does it distinguish between them?",
-          "ground_truth": "The question does not identify the two components or behaviors to compare and should request a targeted clarification.",
-          "expected_sources": [
-            "src/itsdangerous/serializer.py"
-          ],
-          "expected_facts": [
-            {
-              "fact": "The question does not identify the two components or behaviors to compare and should request a targeted clarification.",
-              "evidence_paths": [
-                "src/itsdangerous/serializer.py"
-              ]
-            }
-          ],
+          "ground_truth": "The question does not identify the two components or behaviors to compare; ask a targeted clarification without guessing.",
+          "expected_sources": [],
+          "expected_facts": [],
           "must_include_any": [],
-          "expected_route": "clarify"
+          "expected_route": "clarify",
+          "expected_depth": "Do not infer the missing comparison; ask a concise clarification.",
+          "presentation_expectation": "One targeted clarification question; do not invent context.",
+          "known_incorrect_interpretations": [
+            "Guessing what \u201cthem\u201d refers to without the missing comparison targets."
+          ]
         }
       ]
     },
@@ -551,15 +881,40 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "FastAPI is a Python web framework for building APIs. It builds on Starlette for web functionality and Pydantic for data validation and serialization, and it generates OpenAPI-based documentation.",
+              "fact": "FastAPI is a Python framework for building APIs.",
               "evidence_paths": [
                 "README.md",
-                "fastapi/applications.py",
+                "fastapi/applications.py"
+              ]
+            },
+            {
+              "fact": "It builds on Starlette for web functionality.",
+              "evidence_paths": [
+                "README.md",
+                "fastapi/applications.py"
+              ]
+            },
+            {
+              "fact": "It uses Pydantic for data validation and serialization.",
+              "evidence_paths": [
+                "README.md",
                 "pyproject.toml"
+              ]
+            },
+            {
+              "fact": "It generates OpenAPI-based API documentation.",
+              "evidence_paths": [
+                "README.md",
+                "fastapi/applications.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the component roles and their interaction at a high level.",
+          "presentation_expectation": "Brief description of the main components and boundaries.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-dependency-injection",
@@ -581,16 +936,37 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "Depends-related parameter declarations are defined in FastAPI's parameter modules, while dependency tree construction and request-time resolution live under fastapi/dependencies and are integrated into routing.",
+              "fact": "Depends declarations are represented by parameter metadata.",
               "evidence_paths": [
-                "fastapi/dependencies/utils.py",
                 "fastapi/params.py",
-                "fastapi/param_functions.py",
+                "fastapi/param_functions.py"
+              ]
+            },
+            {
+              "fact": "Dependency analysis builds a dependency tree under fastapi.dependencies.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py"
+              ]
+            },
+            {
+              "fact": "Request-time dependency solving resolves that tree.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py"
+              ]
+            },
+            {
+              "fact": "Routing integrates dependency construction and solving into path operation handling.",
+              "evidence_paths": [
                 "fastapi/routing.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Describe the relevant cross-file handoffs in runtime or data-flow order.",
+          "presentation_expectation": "Ordered handoffs with source references at transitions.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-sync-async-dependencies",
@@ -609,14 +985,31 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "FastAPI inspects whether a dependency is async and runs it accordingly; synchronous callables are sent through the thread pool while async callables are awaited.",
+              "fact": "FastAPI distinguishes async dependency callables from synchronous callables.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py"
+              ]
+            },
+            {
+              "fact": "Async dependency callables are awaited.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py"
+              ]
+            },
+            {
+              "fact": "Synchronous dependency callables run in a thread pool.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "fastapi/concurrency.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the key implementation steps without unrelated architecture.",
+          "presentation_expectation": "Concise steps; include exact methods where useful.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-lifespan",
@@ -635,14 +1028,32 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "A lifespan context manager passed to the FastAPI application runs setup before yield and cleanup after yield during shutdown.",
+              "fact": "A lifespan context manager can be passed to the FastAPI application.",
+              "evidence_paths": [
+                "fastapi/applications.py"
+              ]
+            },
+            {
+              "fact": "The context manager runs setup before yielding control.",
+              "evidence_paths": [
+                "fastapi/applications.py",
+                "docs/en/docs/advanced/events.md"
+              ]
+            },
+            {
+              "fact": "Its post-yield cleanup runs when the application shuts down.",
               "evidence_paths": [
                 "fastapi/applications.py",
                 "docs/en/docs/advanced/events.md"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the component roles and their interaction at a high level.",
+          "presentation_expectation": "Brief description of the main components and boundaries.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-dependency-tree",
@@ -663,16 +1074,32 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "Depends is represented by parameter metadata, dependency analysis builds a dependency graph, and request-time solving resolves its nodes before calling the path operation. Routing invokes dependency utilities.",
+              "fact": "Depends declarations are represented by parameter metadata and factory declarations.",
               "evidence_paths": [
                 "fastapi/params.py",
-                "fastapi/param_functions.py",
+                "fastapi/param_functions.py"
+              ]
+            },
+            {
+              "fact": "Dependency analysis builds a dependency graph before the request.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py"
+              ]
+            },
+            {
+              "fact": "Request-time solving resolves dependency nodes before the path operation is called.",
+              "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "fastapi/routing.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Describe the relevant cross-file handoffs in runtime or data-flow order.",
+          "presentation_expectation": "Ordered handoffs with source references at transitions.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-validation-error-response",
@@ -682,7 +1109,8 @@
           "expected_sources": [
             "fastapi/exceptions.py",
             "fastapi/exception_handlers.py",
-            "fastapi/routing.py"
+            "fastapi/routing.py",
+            "fastapi/applications.py"
           ],
           "must_include_any": [
             "RequestValidationError",
@@ -692,15 +1120,32 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "FastAPI represents request validation failures with RequestValidationError and registers a default handler that returns a structured 422 response.",
+              "fact": "Request validation failures are represented by RequestValidationError.",
               "evidence_paths": [
                 "fastapi/exceptions.py",
-                "fastapi/exception_handlers.py",
                 "fastapi/routing.py"
+              ]
+            },
+            {
+              "fact": "FastAPI registers a default request-validation exception handler.",
+              "evidence_paths": [
+                "fastapi/exception_handlers.py",
+                "fastapi/applications.py"
+              ]
+            },
+            {
+              "fact": "The default handler returns a structured 422 response.",
+              "evidence_paths": [
+                "fastapi/exception_handlers.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Identify the error type, handler, and resulting response.",
+          "presentation_expectation": "Explain failure detection and response behavior directly.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-form-file-parsing",
@@ -721,16 +1166,25 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "FastAPI uses File and Form declarations for multipart/form-data inputs. Routing and dependency parsing read the form body and populate endpoint parameters.",
+              "fact": "File and Form declarations represent multipart/form-data inputs.",
               "evidence_paths": [
-                "fastapi/params.py",
+                "fastapi/params.py"
+              ]
+            },
+            {
+              "fact": "Request handling parses form data and populates endpoint parameters.",
+              "evidence_paths": [
                 "fastapi/dependencies/utils.py",
-                "fastapi/routing.py",
-                "docs/en/docs/tutorial/request-forms-and-files.md"
+                "fastapi/routing.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Describe the relevant cross-file handoffs in runtime or data-flow order.",
+          "presentation_expectation": "Ordered handoffs with source references at transitions.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-request-body-validation",
@@ -750,15 +1204,32 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "FastAPI inspects endpoint parameters to build body fields, parses the incoming body, validates values using the declared model, and passes the result to the endpoint.",
+              "fact": "FastAPI inspects endpoint parameters to construct request body fields.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
-                "fastapi/routing.py",
-                "docs/en/docs/tutorial/body.md"
+                "fastapi/routing.py"
+              ]
+            },
+            {
+              "fact": "It parses and validates the request body against the declared model.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py",
+                "fastapi/routing.py"
+              ]
+            },
+            {
+              "fact": "The validated model value is passed to the path operation.",
+              "evidence_paths": [
+                "fastapi/routing.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Describe the relevant cross-file handoffs in runtime or data-flow order.",
+          "presentation_expectation": "Ordered handoffs with source references at transitions.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-dependency-overrides",
@@ -777,14 +1248,31 @@
           "split": "held_out",
           "expected_facts": [
             {
-              "fact": "Tests can set app.dependency_overrides, mapping the original dependency callable to a replacement. FastAPI uses the replacement during dependency solving; the guide shows how to clear overrides.",
+              "fact": "Tests can map an original dependency callable to a replacement in app.dependency_overrides.",
+              "evidence_paths": [
+                "docs/en/docs/advanced/testing-dependencies.md"
+              ]
+            },
+            {
+              "fact": "FastAPI uses the replacement during dependency solving instead of calling the original.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "docs/en/docs/advanced/testing-dependencies.md"
               ]
+            },
+            {
+              "fact": "The testing guide shows how to clear dependency overrides.",
+              "evidence_paths": [
+                "docs/en/docs/advanced/testing-dependencies.md"
+              ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the test override mechanism and its scope.",
+          "presentation_expectation": "Describe how the test configures and resets the override.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "fastapi-yield-dependencies",
@@ -793,7 +1281,8 @@
           "ground_truth": "FastAPI supports yield dependencies by entering their context and scheduling post-yield cleanup in request handling. Dependency utilities contain the context-manager and exit-stack logic.",
           "expected_sources": [
             "fastapi/dependencies/utils.py",
-            "docs/en/docs/tutorial/dependencies/dependencies-with-yield.md"
+            "docs/en/docs/tutorial/dependencies/dependencies-with-yield.md",
+            "fastapi/routing.py"
           ],
           "must_include_any": [
             "yield",
@@ -803,14 +1292,32 @@
           "split": "held_out",
           "expected_facts": [
             {
-              "fact": "FastAPI supports yield dependencies by entering their context and scheduling post-yield cleanup in request handling. Dependency utilities contain the context-manager and exit-stack logic.",
+              "fact": "FastAPI enters generator dependencies as context managers.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py"
+              ]
+            },
+            {
+              "fact": "Request handling schedules the post-yield cleanup on an exit stack.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py",
+                "fastapi/routing.py"
+              ]
+            },
+            {
+              "fact": "The cleanup runs when the owning request or function scope exits.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "docs/en/docs/tutorial/dependencies/dependencies-with-yield.md"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the key implementation steps without unrelated architecture.",
+          "presentation_expectation": "Concise steps; include exact methods where useful.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         }
       ]
     },
@@ -841,16 +1348,33 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "Django is a high-level Python web framework. Framework implementation code lives under django/, documentation under docs/, and the main test suite under tests/.",
+              "fact": "Django is a high-level Python web framework.",
+              "evidence_paths": [
+                "README.rst"
+              ]
+            },
+            {
+              "fact": "Framework implementation code is under django/.",
               "evidence_paths": [
                 "README.rst",
-                "django",
+                "django"
+              ]
+            },
+            {
+              "fact": "Documentation is under docs/ and the main test suite is under tests/.",
+              "evidence_paths": [
+                "README.rst",
                 "docs",
                 "tests"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the component roles and their interaction at a high level.",
+          "presentation_expectation": "Brief description of the main components and boundaries.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-request-response",
@@ -872,15 +1396,42 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "Django request handling crosses the core handler layer, middleware processing, URL resolution, the selected view, and HTTP response classes before the response is returned.",
+              "fact": "Django core handlers receive and process HTTP requests.",
               "evidence_paths": [
-                "django/core/handlers",
-                "django/urls",
+                "django/core/handlers"
+              ]
+            },
+            {
+              "fact": "Middleware processing occurs in the handler path.",
+              "evidence_paths": [
+                "django/core/handlers"
+              ]
+            },
+            {
+              "fact": "URL resolution selects a view.",
+              "evidence_paths": [
+                "django/urls"
+              ]
+            },
+            {
+              "fact": "The selected view returns an HTTP response object.",
+              "evidence_paths": [
                 "django/http"
+              ]
+            },
+            {
+              "fact": "The response is returned through the handler path.",
+              "evidence_paths": [
+                "django/core/handlers"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Describe the relevant cross-file handoffs in runtime or data-flow order.",
+          "presentation_expectation": "Ordered handoffs with source references at transitions.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-base-handler-lifecycle",
@@ -900,15 +1451,32 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "The base handler loads middleware, builds the middleware chain, and handles request processing that resolves and invokes the view before returning a response. WSGI and ASGI handlers adapt their protocols into that shared behavior.",
+              "fact": "BaseHandler loads middleware and builds the middleware chain.",
               "evidence_paths": [
-                "django/core/handlers/base.py",
+                "django/core/handlers/base.py"
+              ]
+            },
+            {
+              "fact": "The chain processes the request, resolves the URL, and invokes the view.",
+              "evidence_paths": [
+                "django/core/handlers/base.py"
+              ]
+            },
+            {
+              "fact": "WSGIHandler and ASGIHandler adapt their protocols into shared BaseHandler behavior.",
+              "evidence_paths": [
                 "django/core/handlers/wsgi.py",
-                "django/core/handlers/asgi.py"
+                "django/core/handlers/asgi.py",
+                "django/core/handlers/base.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Describe the relevant cross-file handoffs in runtime or data-flow order.",
+          "presentation_expectation": "Ordered handoffs with source references at transitions.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-exception-conversion",
@@ -927,14 +1495,25 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "Django core handler exception utilities convert exceptions into appropriate responses, with middleware wrappers and the base handler applying that conversion during request processing.",
+              "fact": "Django handler exception utilities convert request-processing exceptions to HTTP responses.",
+              "evidence_paths": [
+                "django/core/handlers/exception.py"
+              ]
+            },
+            {
+              "fact": "Middleware wrappers and BaseHandler apply that conversion during request processing.",
               "evidence_paths": [
                 "django/core/handlers/exception.py",
                 "django/core/handlers/base.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Identify the error type, handler, and resulting response.",
+          "presentation_expectation": "Explain failure detection and response behavior directly.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-path-converters",
@@ -953,14 +1532,32 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "Built-in path converters are implemented in django/urls/converters.py. They convert matched URL text to typed values and provide a regular expression for route matching.",
+              "fact": "Built-in path converters are defined in django/urls/converters.py.",
+              "evidence_paths": [
+                "django/urls/converters.py"
+              ]
+            },
+            {
+              "fact": "A converter converts matched URL text to a typed value with to_python.",
+              "evidence_paths": [
+                "django/urls/converters.py",
+                "django/urls/resolvers.py"
+              ]
+            },
+            {
+              "fact": "The converter provides a regular expression used for route matching.",
               "evidence_paths": [
                 "django/urls/converters.py",
                 "django/urls/resolvers.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the named behavior and its observable result.",
+          "presentation_expectation": "Direct function behavior with relevant result/condition.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-queryset-laziness",
@@ -978,13 +1575,24 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "QuerySets are lazy: filters and other operations return or clone a query representation, and database evaluation is deferred until results are requested or the queryset is otherwise evaluated.",
+              "fact": "QuerySet operations return or clone a query representation without immediately querying the database.",
+              "evidence_paths": [
+                "django/db/models/query.py"
+              ]
+            },
+            {
+              "fact": "Database evaluation is deferred until results are requested or the QuerySet is otherwise evaluated.",
               "evidence_paths": [
                 "django/db/models/query.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the named behavior and its observable result.",
+          "presentation_expectation": "Direct function behavior with relevant result/condition.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-middleware-order",
@@ -1002,13 +1610,24 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "The base handler loads middleware in configured order and wraps the handler chain; request and response processing order follows the nesting of those callables.",
+              "fact": "BaseHandler loads middleware in the order configured by MIDDLEWARE and wraps the handler chain.",
+              "evidence_paths": [
+                "django/core/handlers/base.py"
+              ]
+            },
+            {
+              "fact": "The nested chain determines request and response processing order.",
               "evidence_paths": [
                 "django/core/handlers/base.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Describe the relevant cross-file handoffs in runtime or data-flow order.",
+          "presentation_expectation": "Ordered handoffs with source references at transitions.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-form-validation-flow",
@@ -1027,14 +1646,31 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "Form validation runs through is_valid and full_clean, populating errors or cleaned_data after field and form-level cleaning.",
+              "fact": "Form.is_valid initiates validation through full_clean.",
+              "evidence_paths": [
+                "django/forms/forms.py"
+              ]
+            },
+            {
+              "fact": "Field-level cleaning and form-level cleaning populate errors or cleaned_data.",
               "evidence_paths": [
                 "django/forms/forms.py",
                 "django/forms/fields.py"
               ]
+            },
+            {
+              "fact": "Valid cleaned values are exposed through cleaned_data.",
+              "evidence_paths": [
+                "django/forms/forms.py"
+              ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Describe the relevant cross-file handoffs in runtime or data-flow order.",
+          "presentation_expectation": "Ordered handoffs with source references at transitions.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-session-middleware",
@@ -1053,14 +1689,32 @@
           "split": "held_out",
           "expected_facts": [
             {
-              "fact": "SessionMiddleware loads a session for the request and saves or expires it while processing the response, using the configured session engine and cookie settings.",
+              "fact": "SessionMiddleware loads a session for the request using the configured session engine.",
               "evidence_paths": [
                 "django/contrib/sessions/middleware.py",
                 "django/contrib/sessions/backends/base.py"
               ]
+            },
+            {
+              "fact": "It saves or expires session data while processing the response.",
+              "evidence_paths": [
+                "django/contrib/sessions/middleware.py",
+                "django/contrib/sessions/backends/base.py"
+              ]
+            },
+            {
+              "fact": "It uses configured session cookie settings when setting or deleting the response cookie.",
+              "evidence_paths": [
+                "django/contrib/sessions/middleware.py"
+              ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Explain the key implementation steps without unrelated architecture.",
+          "presentation_expectation": "Concise steps; include exact methods where useful.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         },
         {
           "id": "django-followup-request-path",
@@ -1090,15 +1744,27 @@
           "split": "held_out",
           "expected_facts": [
             {
-              "fact": "For WSGI, Django uses WSGIHandler; for ASGI, it uses ASGIHandler. Both adapt protocol input to shared BaseHandler processing.",
+              "fact": "Django uses WSGIHandler for WSGI and ASGIHandler for ASGI.",
               "evidence_paths": [
                 "django/core/handlers/wsgi.py",
-                "django/core/handlers/asgi.py",
-                "django/core/handlers/base.py"
+                "django/core/handlers/asgi.py"
+              ]
+            },
+            {
+              "fact": "Both adapt protocol input into shared BaseHandler processing.",
+              "evidence_paths": [
+                "django/core/handlers/base.py",
+                "django/core/handlers/wsgi.py",
+                "django/core/handlers/asgi.py"
               ]
             }
           ],
-          "expected_route": "retrieve"
+          "expected_route": "retrieve",
+          "expected_depth": "Use prior conversation to disambiguate and explain the requested path.",
+          "presentation_expectation": "Answer only the follow-up\u2019s requested distinction or step.",
+          "known_incorrect_interpretations": [
+            "Treating lexical overlap or a citation path match as proof that the explanation is correct."
+          ]
         }
       ]
     }
@@ -1108,5 +1774,6 @@
     "answer": "Use expected_facts and evidence_paths for manual correctness, completeness, groundedness, and citation review.",
     "proxy": "must_include_any is a lexical signal, not an answer correctness score.",
     "latency": "Compare per-case latency on the same machine, warmed indexes, model version, and cache policy."
-  }
+  },
+  "rubric_version": "answer-quality-v1"
 }
