@@ -277,6 +277,7 @@ jobs:
       id-token: write
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    environment: production
     outputs:
       cpu_image_uri: ${{ steps.push-cpu.outputs.image_uri }}
       inference_image_uri: ${{ steps.push-inference.outputs.image_uri }}

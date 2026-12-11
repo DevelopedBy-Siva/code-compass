@@ -46,7 +46,7 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertIn("cpu-and-inference", workflow)
         self.assertNotIn("deploy-infra.sh", workflow)
         self.assertNotIn("code-compass-infra.yaml", workflow)
-        self.assertNotIn("environment: production", workflow)
+        self.assertIn("    environment: production", workflow)
         self.assertIn("this does not deploy them", workflow)
         self.assertIn("No Deployment Attempted", workflow)
 
