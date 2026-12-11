@@ -1147,7 +1147,7 @@ function AnswerBlock({
       ) : null}
 
       {rawText ? (
-        <AnswerSection eyebrow={isArchitecture ? "Architecture walkthrough" : "Implementation"}>
+        <AnswerSection eyebrow={isArchitecture ? "Repository overview" : "Implementation"}>
           <MarkdownAnswer
             value={isArchitecture ? answerParts.walkthrough : rawText}
           />
@@ -1210,7 +1210,23 @@ function AnswerBlock({
                         </p>
                       )}
                     </div>
-                    <p className="text-xs leading-5 text-zinc-400">{file.description}</p>
+                    {file.symbol_name ? (
+                      <p className="mt-1 text-xs leading-5 text-zinc-300">
+                        <code>{file.symbol_name}</code>
+                        {file.symbol_type ? ` · ${file.symbol_type}` : ""}
+                      </p>
+                    ) : null}
+                    {file.signature ? (
+                      <p
+                        className="truncate font-mono text-[11px] leading-5 text-zinc-500"
+                        title={file.signature}
+                      >
+                        {file.signature}
+                      </p>
+                    ) : null}
+                    {file.description ? (
+                      <p className="text-xs leading-5 text-zinc-400">{file.description}</p>
+                    ) : null}
                   </div>
                 </div>
               );

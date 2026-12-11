@@ -161,6 +161,7 @@ class GenerationContextBuilder:
         annotations = self._build_annotations(
             lines[visible_start:visible_end],
             source_line_start + visible_start,
+            language=str(source.get("language") or "").lower(),
         )
         return {
             "file_path": source.get("file_path"),
@@ -177,44 +178,53 @@ class GenerationContextBuilder:
         }
 
     @staticmethod
-    def _build_annotations(lines: List[str], line_start: int) -> List[dict]:
-        candidates = []
-        for offset, line in enumerate(lines):
-            stripped = line.strip()
-            lowered = stripped.lower()
+    def _build_annotations(
+        lines: List[str],
+        line_start: int,
+        language: str = "python",
+    ) -> List[dict]:
+        if language not in {"python", "py"} or not lines:
+            return []
+        try:
+            tree = ast.parse(textwrap.dedent("\n".join(lines)))
+        except SyntaxError:
+            return []
+
+        candidates = {}
+        for node in ast.walk(tree):
             label = None
             priority = 0
-
-            if re.search(r"\bif\b.*\berrors?\b", lowered):
+            if isinstance(node, ast.If) and "error" in ast.unparse(node.test).lower():
                 label = "The failure path begins when earlier processing has collected errors."
                 priority = 100
-            elif re.search(r"\braise\b", lowered):
+            elif isinstance(node, ast.Raise):
                 label = "Control leaves this function here and transfers to the exception-handling path."
                 priority = 95
-            elif "depend" in lowered and any(
-                token in lowered for token in {"solve", "resolve"}
-            ):
-                label = "Dependencies are resolved here before endpoint execution continues."
-                priority = 90
-            elif "response" in lowered and re.search(r"\breturn\b", lowered):
-                label = "The response object leaves this handler here."
-                priority = 85
+            elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)):
+                calls = [child for child in ast.walk(node) if isinstance(child, ast.Call)]
+                call_names = [
+                    ast.unparse(call.func).lower().split(".")[-1]
+                    for call in calls
+                ]
+                if any("depend" in name and ("solve" in name or "resolve" in name) for name in call_names):
+                    label = "Dependencies are resolved here before endpoint execution continues."
+                    priority = 90
+                elif isinstance(node, ast.Return) and "response" in ast.unparse(node.value or ast.Constant()).lower():
+                    label = "The response object leaves this handler here."
+                    priority = 85
 
-            if label:
-                candidates.append(
-                    {
-                        "line": line_start + offset,
-                        "label": label,
-                        "priority": priority,
-                    }
-                )
+            if label and getattr(node, "lineno", None):
+                line = line_start + node.lineno - 1
+                candidate = {"line": line, "label": label, "priority": priority}
+                if line not in candidates or priority > candidates[line]["priority"]:
+                    candidates[line] = candidate
 
-        selected = sorted(candidates, key=lambda item: item["priority"], reverse=True)[:3]
+        selected = sorted(
+            candidates.values(),
+            key=lambda item: (-item["priority"], item["line"]),
+        )[:3]
         selected.sort(key=lambda item: item["line"])
-        return [
-            {"line": item["line"], "label": item["label"]}
-            for item in selected
-        ]
+        return [{"line": item["line"], "label": item["label"]} for item in selected]
 
     def _allocate_budgets(
         self,

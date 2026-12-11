@@ -15,55 +15,13 @@ The previous Redis representation also copied mutable job status to repository-k
 
 Git resolution had a parallel identity problem. Explicit annotated tags were read using the `refs/tags/<tag>` object ID, while a checkout uses the peeled commit. The indexing key and snapshot lookup could therefore use a tag object while the index metadata used the actual commit. Clone also resolved a branch again, leaving a branch-movement window between request identity and worker checkout.
 
-## 2. Previous lifecycle
 
-```mermaid
-sequenceDiagram
-    participant API
-    participant Session as Session and local repository state
-    participant Redis as Multiple job, reservation, and lease keys
-    participant Worker as Replica-local worker map
-    participant Qdrant
-    API->>Session: create/reset and publish queued job
-    Session->>Redis: write repository and job status
-    API->>Redis: reserve equivalent job
-    Redis-->>API: owner or joiner
-    API->>Worker: owner schedules worker
-    Worker->>Redis: acquire separate lease and mirror progress
-    Note over API,Redis: A joiner can classify pre-reservation queued state as abandoned
-    Worker->>Qdrant: publish generation
-```
+## 2. Final lifecycle
 
-## 3. Final lifecycle
+![View the indexing pipeline](../docs/assets/indexing.webp)
 
-```mermaid
-sequenceDiagram
-    participant API
-    participant Qdrant
-    participant Redis as One job record plus identity-to-ID key
-    participant Session as Session reference
-    participant Worker as Owner replica
-    API->>Qdrant: resolve compatible completed snapshot
-    alt Compatible snapshot exists
-        Qdrant-->>API: verified generation and commit
-        API->>Session: persist completed snapshot reference
-    else Indexing required
-        API->>Redis: atomic create-or-join(identity, owner token, queued)
-        Redis-->>API: owner or existing job
-        API->>Session: persist job ID reference
-        alt Owner
-            API->>Worker: schedule one local worker
-            Worker->>Redis: token-checked start, progress, renew, terminal update
-            Worker->>Qdrant: stage, verify, and publish immutable generation
-            Worker->>Redis: complete with verified generation ID
-        else Joiner
-            API-->>API: return shared job; schedule no worker
-        end
-    end
-    API->>Redis: read-only status polling
-```
 
-## 4. Authoritative job and ownership protocol
+## 3. Authoritative job and ownership protocol
 
 `RedisCache.create_or_join_indexing_job` now uses one Lua operation under healthy Redis. Its identity is the canonical repository key, exact resolved source commit, index configuration signature, and existing `reindex_requested` intent. The configuration signature retains the embedding model ID and revision, vector dimension, retrieval instruction, parser/chunking version, and index schema version.
 
@@ -75,7 +33,7 @@ Worker start, progress, renewal, completion, failure, and interruption use `muta
 
 Repository and job status reads now observe Redis. They do not infer failure from local worker dictionaries, local process identity, or absent leases. Session records reference a job ID, or a completed snapshot, and are overlaid with the authoritative job result on reads. A pre-reservation session allocation is `preparing` and has no job ID; externally visible `queued` status is only published after atomic ownership exists.
 
-## 5. Completion, snapshots, and retry behavior
+## 4. Completion, snapshots, and retry behavior
 
 Normal requests reuse a compatible Qdrant snapshot. When a job completes while another request is between Qdrant lookup and Redis reservation, the Redis protocol can return the terminal result for reuse; the caller verifies that the exact generation still exists in Qdrant and matches source revision and configuration before accepting it. If the Redis result is orphaned, a new attempt is reserved.
 
@@ -83,7 +41,7 @@ The worker verifies the checked-out commit, stages a unique Qdrant generation, a
 
 Sessions joining an active job store the same job ID and resolve the same completed generation on later reads. S3 publication remains optional; its existing error handling keeps a valid Qdrant generation usable and allows hydration fallback. Destructive automatic generation cleanup remains disabled. Explicit reindex remains a separate identity intent, but chunk and embedding reuse from a compatible prior generation is retained.
 
-## 6. Git revision normalization and storage identity
+## 5. Git revision normalization and storage identity
 
 `RepoFetcher.resolve_remote_revision` now resolves explicit references without cloning. Branches use their remote ref SHA; lightweight tags use the tag ref SHA; annotated tags use the peeled `^{}` commit SHA; default branches use the commit advertised for `HEAD`; commit URLs retain the exact SHA. An unresolved reference is rejected at the API repository boundary rather than assigned an unstable branch-only job identity.
 
@@ -91,7 +49,7 @@ The worker fetches and checks out the resolved SHA, then verifies `git rev-parse
 
 The repository storage key is canonicalized to `github:<owner>/<repo>`, stable across revisions. The job identity separately includes the exact commit. Qdrant generation payload, S3 artifact key and manifest, incremental indexing, and retrieval-cache identity continue to carry or key by the commit and generation. This stable repository key preserves incremental history across commits and makes annotated-tag and commit URLs for the same commit converge. Existing snapshots written with the older `@<commit>` and `@<reference-label>` repository keys are checked as transition fallbacks; newly published generations use the stable key.
 
-## 7. Code replaced, consolidated, and removed
+## 6. Code replaced, consolidated, and removed
 
 ### Replaced or consolidated
 
@@ -113,7 +71,7 @@ The repository storage key is canonicalized to `github:<owner>/<repo>`, stable a
 
 No fallback flag keeps the old job lifecycle active. Session state, local futures, task scale-in protection, Qdrant generations, S3 artifacts, temporary sessions, and performance-cache behavior remain in their existing roles.
 
-## 8. Deterministic regression coverage added or updated
+## 7. Deterministic regression coverage added or updated
 
 - The Redis 7.4.8 integration test pauses the owner after atomic reservation and before executor submission using an `APP_ENV=test` filesystem gate. It submits through a second API process, polls repository and job status while queued, checks that owner token, status, and `updated_at` are unchanged by polling, then releases the owner and verifies one embedding execution, one ready Qdrant generation, and one S3 artifact pair. Both sessions then query through their respective API processes and the completed events resolve the same generation.
 - That integration fixture indexes through an annotated tag, then reopens the same revision through its commit SHA URL and checks that the completed generation is reused without another embedding pass.
@@ -126,7 +84,7 @@ No fallback flag keeps the old job lifecycle active. Session state, local future
 
 The exact reservation-to-worker-start race ran against real Redis 7.4.8 through two independent API processes. No test in the Redis integration class was skipped.
 
-## 9. Validation results
+## 8. Validation results
 
 | Check | Result |
 | --- | --- |
@@ -148,14 +106,14 @@ The exact reservation-to-worker-start race ran against real Redis 7.4.8 through 
 
 The full suite used `/opt/homebrew/Caskroom/miniconda/base/envs/cc/bin/python`. The real Redis integration suite exercised Redis 7.4.8 Lua behavior; the CPU image was built locally and not published. The image targets `linux/amd64` and ran on Docker Desktop's `arm64` host through emulation. No AWS, production Redis/Qdrant/S3, Terraform apply, or registry operation occurred.
 
-## 10. Limitations
+## 9. Limitations
 
 - Redis eviction, restart, or unavailability can still permit duplicate computation. Coordination is at-least-once, not exactly-once. Immutable generation IDs continue to isolate concurrent or stale publication.
 - Ownership expires after 90 seconds unless the owner renews it through progress or worker activity. Recovery begins only when a later submission observes expiration; no recovery service or queue was added.
 - A worker whose ownership expires may finish some local computation. It cannot update the newer authoritative job. Its unique Qdrant generation cannot overwrite another worker's generation, and automatic destructive cleanup stays disabled.
 - The CPU smoke run used mocked Qdrant and inference services, as defined by the existing smoke script; it verifies container packaging, startup, health, auth, and shutdown rather than repository indexing against live services.
 
-## 11. Minimal deployment and live two-task retest procedure
+## 10. Minimal deployment and live two-task retest procedure
 
 This report authorizes no deployment. After code review and local validation:
 
@@ -166,7 +124,7 @@ This report authorizes no deployment. After code review and local validation:
 5. Poll from each session until both resolve the same generation, then query through each session and confirm sources reference that generation. If any gate fails, stop without a performance benchmark or three-task run.
 6. Restore the service to one healthy task with autoscaling disabled. Preserve prior generations and artifacts.
 
-## 12. Implementation summary
+## 11. Implementation summary
 
 The refactor adds one atomic create-or-join job operation, one owner-fenced mutation operation, exact Git SHA checkout, legacy snapshot-key lookup, and deterministic race/reference regression coverage. It removes the independent reservation and worker-lease coordination and the process-local abandoned-job decision path.
 

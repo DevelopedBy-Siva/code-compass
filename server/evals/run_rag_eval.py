@@ -34,7 +34,8 @@ from evals.run_eval import (
 from src.rag_system import BEDROCK_QWEN_MODEL_ID, CodebaseRAGSystem
 
 
-ENABLE_FAITHFULNESS = os.getenv("CODEBASE_RAG_ENABLE_FAITHFULNESS", "1") == "1"
+ENABLE_FAITHFULNESS = os.getenv("CODEBASE_RAG_ENABLE_FAITHFULNESS", "0") == "1"
+EVAL_SPLIT = os.getenv("CODEBASE_RAG_EVAL_SPLIT", "").strip().lower()
 OUTPUT_PATH = os.getenv("CODEBASE_RAG_RAG_EVAL_OUTPUT")
 
 
@@ -95,8 +96,10 @@ def evaluate_case(rag_system, repo_id: int, case: dict) -> dict:
         "id": case.get("id", case["question"]),
         "repo": case["repo"],
         "category": case.get("category", "general"),
+        "split": case.get("split"),
         "question": case["question"],
         "ground_truth": case["ground_truth"],
+        "expected_facts": case.get("expected_facts", []),
         "answer": result.get("answer", ""),
         "citations": result.get("citations", []),
         "expected_sources": expected_sources,
@@ -108,17 +111,35 @@ def evaluate_case(rag_system, repo_id: int, case: dict) -> dict:
         "diagnostics": {
             "stage_scores": stage_diagnostics(expected_sources, debug),
             "retrieval_trace": debug,
-            "conversation_trace": {
-                key: value
-                for key, value in trace.items()
-                if key != "generation_context"
-            },
+            "conversation_trace": trace,
+        },
+        "human_review": {
+            "correctness": None,
+            "completeness": None,
+            "groundedness": None,
+            "citation_accuracy": None,
+            "review_notes": "",
         },
 }
 
 
 def run() -> dict:
     repositories = load_eval_set()["repositories"]
+    if EVAL_SPLIT:
+        repositories = [
+            {
+                **repository,
+                "cases": [
+                    case
+                    for case in repository.get("cases", [])
+                    if case.get("split", "development").lower() == EVAL_SPLIT
+                ],
+            }
+            for repository in repositories
+        ]
+        repositories = [repository for repository in repositories if repository["cases"]]
+        if not repositories:
+            raise RuntimeError(f"Evaluation split has no cases: {EVAL_SPLIT}")
     errors = validate_eval_set(repositories)
     if errors:
         raise RuntimeError("Eval set validation failed: " + "; ".join(errors))
@@ -176,6 +197,7 @@ def run() -> dict:
     report = {
         "config": {
             "evaluation_set": str(EVAL_SET_PATH),
+            "evaluation_split": EVAL_SPLIT or "all",
             "query_count": len(records),
             "top_k": TOP_K,
             "faithfulness_enabled": ENABLE_FAITHFULNESS,

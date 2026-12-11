@@ -1,124 +1,212 @@
 # Code Compass
 
-**Explore unfamiliar GitHub repositories with answers grounded in their source code.**
+**Explore a codebase by asking questions about it.**
 
-Code Compass indexes public repositories, retrieves and reranks relevant code, and answers questions with file and line citations.
+Understanding an unfamiliar repository often means searching through many files to trace how a feature works. Code Compass turns a public GitHub repository into an interactive code explorer. Ask questions in natural language, receive streamed answers with source citations, and follow the relevant code without losing the context of your conversation.
 
-![Code Compass repository selection](images/landing.webp)
+Code Compass uses retrieval-augmented generation (RAG) to find relevant source code before generating an answer. The system was built and evaluated end to end, from code parsing and retrieval to GPU inference, distributed indexing and deployment on AWS.
 
-### Product screenshots
+[Demo](#demo) · [Architecture](#architecture) · [Results](#performance-and-evaluation) · [Getting started](#getting-started) · [Documentation](#documentation)
 
-![Code Compass repository chat](images/chat1.webp)
+## Application Walkthrough
 
-<table>
-  <tr>
-    <td><img src="images/chat2.webp" alt="Code Compass grounded answer"></td>
-    <td><img src="images/chat3.webp" alt="Code Compass answer with source details"></td>
-  </tr>
-</table>
+Code Compass provides an interactive interface for exploring GitHub repositories, understanding implementation details, and tracing application workflows through natural-language questions.
 
-## Pinned retrieval evaluation
+[Watch the demonstration on my portfolio](https://sivasanker.vercel.app/projects/code-compass)
 
-The controlled 120-query evaluation uses 40 questions each for Documenso, FastAPI, and Django, with immutable repository commits and a pinned dataset hash. The current production default remains `full_logits` at batch size 4 pending target-GPU (`ml.g5.xlarge` A10G) validation. On an A100, combining the NumPy inverted BM25 index, precomputed path/intent scoring, parallel Qdrant + lexical execution, and length-sorted `last_token_logits` batching (batch size 8, 16,384-token budget) reduced retrieval P50 from 2.10 s to 0.68 s (-67.6%), P95 from 3.97 s to 1.28 s (-67.7%), and peak reserved GPU memory from 38.06 GB to 7.94 GB (-79.1%), while preserving Hit@1/5/8.
+![Code Compass application interface](docs/assets/application.webp)
 
-| Configuration | Hit@1 | Hit@5 | Hit@8 | MRR@8 | Retrieval P50 / P95 |
-|---|---:|---:|---:|---:|---:|
-| Baseline (`full_logits`, batch 4) | 60.8% | 82.5% | 89.2% | 0.7024 | 2.10 / 3.97 s |
-| Optimized (`last_token_logits`, batch 8, length-sorted) | 60.8% | 82.5% | 89.2% | 0.7022 | 0.68 / 1.28 s |
+Users can ask questions such as:
 
-Hit@K measures whether a relevant file appears in the first K results. MRR@8 is the mean reciprocal rank of the first relevant result within the first eight. These are retrieval results on an A100 against the pinned read-only corpus, not answer-quality or A10G production capacity scores. See the [evaluation methodology](docs/evaluation.md) and [performance findings and limitations](docs/performance.md).
+- How is this repository organized, and where does execution begin?
+- How does a request move through the application?
+- Where is a particular function implemented, and how does it work?
+
+Answers stream in real time and include source citations, file paths, line ranges, and relevant code snippets. Follow-up questions retain conversation context, allowing users to explore related implementation details.
+
+![Repository exploration with source citations](docs/assets/grounded-answer.webp)
+
+The recorded demonstration showcases the application running on AWS during its deployment and evaluation phase.
+
+## Architecture
+
+![System architecture: React and Vercel connect through CloudFront and an internal ALB to ECS; Redis, Qdrant, S3, SageMaker and Bedrock serve distinct roles.](docs/assets/architecture.webp)
+
+The backend separates application processing from model inference. This allows the API and GPU services to scale independently, rather than loading model weights into every application task.
+
+| Component | Role |
+|---|---|
+| React, Vercel | Web interface and server-side streaming API proxy |
+| CloudFront, internal ALB | HTTPS entry point and traffic routing |
+| FastAPI, ECS Fargate | Indexing, retrieval, conversation handling and response streaming |
+| Redis on EC2 | Temporary sessions, conversations, retrieval caches and indexing job coordination |
+| Qdrant Cloud | Persistent vectors and repository snapshots tied to exact Git commits |
+| Amazon S3 | Prebuilt lexical indexes for faster loading on new application tasks |
+| Amazon SageMaker | Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B |
+| Amazon Bedrock | Qwen3-Coder-30B-A3B answer generation |
+
+Terraform defines the AWS infrastructure. GitHub Actions validates the code and builds Docker images, with explicit publishing to Amazon ECR. CloudWatch collects logs and metrics. Vercel and Qdrant Cloud are managed separately from the AWS stack.
+
+The last validated deployment used one ECS task (2 vCPU, 8 GiB) and one SageMaker A10G GPU. Experiments tested up to three ECS tasks and two GPU replicas. The optional ECS autoscaling policy was disabled after testing.
 
 ## How it works
 
-```text
-Public GitHub repository
-    │
-    ▼
-Clone + code-aware parse
-    │
-    ├──► Symbol-aware chunks ──► Qwen3 embeddings ──► Qdrant Cloud
-    └──► BM25 lexical index
+### Indexing a repository
 
-Developer question
-    │
-    ▼
-React app + Vercel Hobby proxy (X-Proxy-Secret, unbuffered SSE)
-    │  HTTPS (*.cloudfront.net)
-    ▼
-Amazon CloudFront (VPC Origin) ──► Internal ALB (:80)
-                                      │
-                                      ▼
-                                  ECS Fargate task (2 vCPU / 8 GB)
-                                      ├── FastAPI CPU (--workers 1, port 8000)
-                                      │     ├── Dedicated EC2 Redis (t4g.micro ARM64, auth :6379, 256 MB LRU)
-                                      │     ├── Qdrant Cloud (semantic + lexical search)
-                                      │     ├── BM25 + path and intent signals
-                                      │     ├── SageMaker ml.g5.xlarge GPU endpoint
-                                      │     │      └── Qwen3 embeddings + reranking
-                                      │     └── Amazon Bedrock ConverseStream
-                                      │            └── streamed answer + validated citations
+A repository URL is resolved to an exact Git commit before the code is downloaded. The indexer uses Tree-sitter and fallback chunking to split source code into searchable units. Qwen3 generates embeddings, which are stored in Qdrant with source paths and revision metadata.
+
+If a compatible snapshot already exists, the application reuses it. When the repository changes, incremental indexing detects changed files and reuses embeddings for unchanged chunks. New or modified chunks are embedded, and deleted code is excluded from the new snapshot.
+
+Concurrent requests for the same revision share an indexing job through an atomic Redis operation. Each job has an owner token and an expiration time. A new Qdrant snapshot becomes ready only after its contents and source revision are verified; previous snapshots remain intact. Checksummed S3 artifacts allow new tasks to load lexical indexes without reconstructing them from Qdrant.
+
+![View the indexing pipeline](docs/assets/indexing.webp)
+
+[Indexing lifecycle design](docs/phase6d_indexing_lifecycle_refactor.md)
+
+### Answering a question
+
+![Retrieval pipeline: a cache hit reuses retrieved context; a miss combines dense, lexical and path search before reranking and streaming generation.](docs/assets/retrieval.webp)
+
+Code Compass combines three search methods: dense vector search for semantic similarity, BM25 for exact terms and identifiers, and path-aware scoring for relevant files. Reciprocal rank fusion (RRF) combines their results, and a Qwen3 cross-encoder reranks the candidates. The application selects source context within a token budget and sends it to Bedrock for streaming generation.
+
+Redis caches retrieved evidence for repeated questions, avoiding repeated search and reranking while still generating a new answer. Each API task maintains a bounded local index cache. When an index is not in memory, the task loads it from S3 or reconstructs it from Qdrant. Final citations are checked against the retrieved source evidence; cancelled or incomplete responses are not saved as completed conversation turns.
+
+## Performance and evaluation
+
+The experiments measure retrieval quality, model inference, application latency and scaling separately. Results below describe their tested workloads rather than production capacity guarantees.
+
+### Retrieval quality and optimization
+
+![A100 benchmark: retrieval latency and reserved GPU memory decreased after retrieval and reranking optimizations.](docs/assets/retrieval-optimization.webp)
+
+On a pinned A100 retrieval workload, length-sorted batching, last-token reranker logits and a token budget reduced median retrieval latency by **67.6%** (2,097 to 680 ms) and peak reserved GPU memory by **79.1%** (38.06 to 7.94 GB). A NumPy inverted-index implementation also reduced mean BM25 scoring and sorting time from 473.2 to 1.8 ms.
+
+Retrieval relevance was evaluated on 120 questions across fixed commits of Documenso, FastAPI and Django. The optimized batch-8 configuration achieved:
+
+| Metric | Result |
+|---|---:|
+| Hit@1 | 60.83% |
+| Hit@5 | 82.50% |
+| Hit@8 | 89.17% |
+| MRR@8 | 0.7022 |
+
+Hit@K measures whether a relevant source path appears among the first K results. MRR@8 rewards relevant results appearing earlier. Hit@K was unchanged by the optimization; MRR@8 changed from 0.7024 to 0.7022. These metrics evaluate retrieved sources, not the accuracy of generated answers.
+
+[Evaluation methodology](docs/evaluation.md) · [Performance report](docs/performance.md)
+
+### Scaling the application and GPU services
+
+![ECS benchmark: additional tasks improved throughput and reduced tail latency at high concurrency.](docs/assets/ecs-scaling.webp)
+
+With warm cached streaming queries at concurrency 16, increasing ECS capacity from one to three tasks raised throughput from 3.258 to 6.417 requests/s (**97% higher**) and reduced end-to-end P95 latency from 4.777 to 2.562 seconds (**46.4% lower**). All 1,128 streams in the fixed-capacity benchmark succeeded. These were short tests using the same pinned MarkupSafe snapshot and one shared GPU replica.
+
+Direct SageMaker tests at concurrency 8 showed that two A10G replicas increased embedding throughput by **40.5%** and reranking throughput by **68.1%** compared with one. The model tests used batches of 16 chunks or candidate pairs, not complete application queries. [View the GPU comparison](docs/assets/gpu-scaling.svg).
+
+Automatic scaling was tested separately. SageMaker scaled from one to two replicas and back to one. ECS scaled from one to two to three tasks and then back to two, with 426/426 successful streams in a mixed API workload. The final ECS return to one task was performed through Terraform, not observed automatic scale-in. An earlier experiment hit Bedrock's request quota, showing why increasing API capacity alone does not guarantee sustained generation throughput.
+
+[GPU scaling](docs/phase3_dual_gpu_report.md) · [ECS scaling](docs/phase6d_final_ecs_benchmark.md) · [ECS autoscaling](docs/phase6e_ecs_autoscaling_retest.md)
+
+### Avoiding repeated work
+
+| Live AWS measurement | Result |
+|---|---|
+| Warm cached retrieval, median | Approximately 3–8 ms |
+| Uncached retrieval, median | Approximately 0.7–0.75 s on comparable single-task MarkupSafe runs |
+| Cold index hydration | 1,295 ms from Qdrant versus 818 ms from S3 (36.8% lower, one paired HTTPX test) |
+| Incremental indexing | Reused 4 of 8 target embeddings after adding, modifying and deleting files in a small GitHub fixture |
+
+The incremental test verified that both commits remained independently queryable, unchanged vectors were reused and deleted code was absent from the new snapshot. It demonstrates reduced embedding work, not a measured speedup over a full rebuild of the updated commit.
+
+A deterministic two-process regression test using real Redis verified that concurrent indexing submissions shared one embedding execution and one completed snapshot. A focused live race also produced one shared generation, although the joining task's identity was inferred from routing. Coordination outages can still allow duplicate computation. The [final engineering report](docs/final_engineering_report.md) documents these tests and their boundaries.
+
+[Full benchmark summary](docs/final_benchmark_summary.md) · [Incremental indexing validation](docs/phase7_live_incremental_indexing_report.md)
+
+## Getting started
+
+The local application requires Python 3.11, Node.js 20, a reachable Qdrant instance and AWS credentials with access to the configured Bedrock model. Local embedding and reranking use Qwen3 models; CUDA or Apple Silicon MPS is recommended. Redis is optional for a basic local run.
+
+### Backend
+
+```bash
+git clone https://github.com/DevelopedBy-Siva/code-compass.git
+cd code-compass
+git switch v4
+conda create -n cc python=3.11 -y
+conda activate cc
+cd server
+python -m pip install -r requirements.txt
+cp .env.example .env
 ```
 
-The indexer uses Tree-sitter to split code around symbols, with bounded fallback chunks for other files. Retrieval combines dense search, BM25, path and intent signals, then Reciprocal Rank Fusion and model reranking. `POST /api/query/stream` streams Bedrock `ConverseStream` tokens end-to-end over SSE (`status`, `sources`, `delta`, `done`, `error`), keeping streamed output provisional until deterministic citation validation and repair finish. Qdrant keeps repository indexes available across sessions.
+Configure `QDRANT_URL`, `QDRANT_API_KEY` (if required), `AWS_REGION` and `BEDROCK_MODEL_ID` in `server/.env`. Use `INFERENCE_MODE=local` for local model inference. The first run may download model weights. Do not commit credentials or `.env` files.
 
-The application uses a split CPU/GPU runtime: set `INFERENCE_MODE=sagemaker` (production AWS) or `INFERENCE_MODE=http` with `INFERENCE_SERVICE_URL` (local split processes) on the CPU app (`SERVICE=cpu`) to call the dedicated embedding/reranking service (`SERVICE=inference`). `SERVICE=legacy` retains the previous monolithic SageMaker image for rollback. The Vercel API proxy (`ui/api/proxy.js`) forwards requests and incremental SSE streams over HTTPS to the CloudFront VPC-origin entrypoint (`BackendApiUrl`) using a server-side shared secret (`PROXY_SHARED_SECRET`).
+To use local Redis with the example configuration, start a container:
 
-Terraform infrastructure (`infra/terraform/`) and the consolidated CI/CD pipeline (`.github/workflows/ci-cd.yml`) support staged deployment and validation without modifying live GPU inference resources during CPU updates. See the [architecture](docs/architecture.md) and [deployment guide](docs/deployment.md).
+```bash
+docker run -d --name code-compass-redis -p 127.0.0.1:6379:6379 redis:7.4.8-alpine
+```
 
-### Deployment evidence
+Start the backend from `server/`:
 
-| GitHub Actions CI/CD | SageMaker endpoint |
+```bash
+PORT=8000 python server_app.py
+```
+
+### Frontend
+
+From the repository root in another terminal:
+
+```bash
+cd ui
+npm ci
+cp .env.example .env
+npm start
+```
+
+Open [http://localhost:3000](http://localhost:3000). The local frontend configuration points to `http://localhost:8000`.
+
+See the [deployment guide](docs/deployment.md) for environment settings, remote inference and AWS provisioning. Cloud resources incur charges while running.
+
+## Tests and repository structure
+
+Run the backend test suite from `server/` in the configured environment:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The suite covers retrieval, indexing, revision isolation, Redis integration, concurrency, streaming and deployment contracts. CI also checks Terraform, the frontend and container builds. See [GitHub Actions](https://github.com/DevelopedBy-Siva/code-compass/actions) for the latest status. The [indexing lifecycle report](docs/phase6d_indexing_lifecycle_refactor.md) records the historical 156-test validation; it is not a claim about the latest CI run.
+
+```text
+server/            FastAPI backend, retrieval and inference services
+  src/             Core implementation
+  tests/           Unit and integration tests
+  evals/           Evaluation datasets and benchmark runners
+ui/                React frontend and API proxy
+infra/terraform/   AWS infrastructure
+scripts/           Container and validation tools
+docs/              Architecture, benchmarks and deployment guides
+.github/workflows/ CI/CD
+```
+
+## Future work
+
+- **Deeper code understanding:** Follow function calls and dependencies across files to improve answers to complex questions.
+- **Cloud efficiency and scaling:** Scale resources based on active requests and model usage, manage generation limits, and reduce idle infrastructure costs.
+- **Repository updates and recovery:** Automatically index new commits, manage old snapshots and recover interrupted jobs reliably.
+- **Secure access:** Support authenticated users and private repositories.
+
+## Documentation
+
+| Guide | Contents |
 |---|---|
-| ![Successful GitHub Actions deployment](images/cicd.png) | ![SageMaker endpoint in service](images/sagemaker.png) |
+| [Architecture](docs/architecture.md) | Components, data flows and design decisions |
+| [Deployment](docs/deployment.md) | Local and cloud configuration, operations and teardown |
+| [Evaluation](docs/evaluation.md) · [Performance](docs/performance.md) | Retrieval quality and optimization methods |
+| [Final engineering report](docs/final_engineering_report.md) | Correctness evidence and system limitations |
+| [Benchmark summary](docs/final_benchmark_summary.md) | Measurements, experimental conditions and raw result references |
+| [Resource and cost review](docs/final_resource_and_cost_review.md) | Infrastructure sizing and estimated costs |
 
-| CloudWatch logs | Vercel deployment |
-|---|---|
-| ![CloudWatch deployment logs](images/cloudwatch.png) | ![Successful Vercel deployment](images/vercel.png) |
+## Author and license
 
-## Local development
-
-Prerequisites: Python 3.11+, Node.js 18+, Docker (for optional local Redis caching), a reachable Qdrant instance, and AWS credentials with access to the configured Bedrock model. Embedding and reranking models are downloaded on first use; CUDA or Apple Silicon MPS is recommended.
-
-1. Start a localhost-only Redis container (optional; retrieval falls back cleanly when Redis is unavailable):
-
-   ```bash
-   docker run -d --name code-compass-redis -p 127.0.0.1:6379:6379 redis:latest
-   ```
-
-2. Configure backend settings in `server/.env` (start from [`server/.env.example`](server/.env.example)). At minimum set `QDRANT_URL`, `QDRANT_API_KEY` when required, `AWS_REGION`, and `REDIS_URL=redis://127.0.0.1:6379/0`.
-3. Start the backend (or run split CPU + local MPS/GPU processes as described in [deployment and operations](docs/deployment.md)):
-
-   ```bash
-   conda activate cc  # or python3 -m venv .venv && source .venv/bin/activate
-   pip install -r server/requirements.txt
-   cd server
-   PORT=8000 python server_app.py
-   ```
-
-4. In another terminal, start the UI:
-
-   ```bash
-   cd ui
-   npm ci
-   cp .env.example .env
-   npm start
-   ```
-
-Open `http://localhost:3000`. Local UI configuration points to the backend at `http://localhost:8000`. See [deployment and operations](docs/deployment.md) for environment variables, API examples, and production setup.
-
-## Limitations
-
-- Only public GitHub repositories are supported.
-- Session metadata, in-memory chunk stores, and BM25/path indexes are process-local (`--workers 1`); background indexing runs in a bounded in-process worker pool (`MAX_CONCURRENT_INDEX_JOBS`) so active jobs do not survive a process restart, though stale Redis job state is recovered on restart and committed Qdrant generations remain intact.
-- Redis caching (`query_embedding`, `retrieval`, `repo_metadata`, and temporary `job_state`) is fail-open and bounded by TTLs and value size limits; Qdrant remains the authoritative source of index validity.
-- Session IDs scope requests but do not authenticate individual end users. `X-Proxy-Secret` authenticates server-side requests from the Vercel proxy to the ECS backend.
-- The system does not construct a call graph or dependency graph.
-
-## Project documentation
-
-- [Evaluation methodology and commands](docs/evaluation.md)
-- [Architecture and design decisions](docs/architecture.md)
-- [Measured performance and trade-offs](docs/performance.md)
-- [Deployment and operations guide](docs/deployment.md)
-- [Backend configuration example](server/.env.example)
-- [Frontend configuration example](ui/.env.example)
+[DevelopedBy-Siva](https://github.com/DevelopedBy-Siva)

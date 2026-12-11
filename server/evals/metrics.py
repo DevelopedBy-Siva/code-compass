@@ -111,12 +111,33 @@ def answer_quality_signals(
         and citations_present
         and (not keywords or matched_keywords > 0)
     )
+    expected_route = case.get("expected_route", "retrieve")
+    conversation_trace = result.get("conversation_trace", {})
+    actual_route = conversation_trace.get("conversation_route")
+    citations = result.get("citations") or []
+    citation_path_matches = [
+        matches_expected(citation.get("file_path", ""), case.get("expected_sources", []))
+        for citation in citations
+    ]
     return {
         "citation_present": int(citations_present),
         "expected_source_retrieved": int(source_retrieved),
         "required_keyword_count": len(keywords),
         "matched_required_keyword_count": matched_keywords,
         "grounded_answer_proxy": int(grounded),
+        "expected_route": expected_route,
+        "actual_route": actual_route,
+        "route_correct": (
+            int(actual_route == expected_route) if actual_route is not None else None
+        ),
+        "unnecessary_clarification": int(
+            actual_route == "clarify" and expected_route != "clarify"
+        ),
+        "citation_evidence_path_match_rate": (
+            round(sum(citation_path_matches) / len(citation_path_matches), 4)
+            if citation_path_matches
+            else None
+        ),
         "faithfulness_judge": faithfulness,
     }
 
@@ -167,6 +188,32 @@ def summarize_answer_quality(records: list[dict]) -> dict:
         "grounded_answer_proxy_rate": round(
             mean(record["grounded_answer_proxy"] for record in records), 4
         ),
+        "unnecessary_clarification_rate": round(
+            mean(record.get("unnecessary_clarification", 0) for record in records), 4
+        ),
+        "route_accuracy": round(
+            mean(
+                record.get("route_correct")
+                for record in records
+                if record.get("route_correct") is not None
+            ),
+            4,
+        )
+        if any(record.get("route_correct") is not None for record in records)
+        else None,
+        "citation_evidence_path_match_rate": round(
+            mean(
+                record.get("citation_evidence_path_match_rate")
+                for record in records
+                if record.get("citation_evidence_path_match_rate") is not None
+            ),
+            4,
+        )
+        if any(
+            record.get("citation_evidence_path_match_rate") is not None
+            for record in records
+        )
+        else None,
         "faithfulness_judge_mean": round(mean(scores), 4) if scores else None,
         "faithfulness_judge_coverage": len(scores),
         "latency_p95_ms": round(latencies[p95_index], 1),

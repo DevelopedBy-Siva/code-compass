@@ -27,15 +27,15 @@ class _FakeBedrock:
         }
 
 
-def _repository(status="indexed"):
+def _repository(status="indexed", owner="example", name="project", repo_id=1):
     return Repository(
-        id=1,
-        github_url="session::github:example/project@main",
-        source_url="https://github.com/example/project",
+        id=repo_id,
+        github_url=f"session::github:{owner}/{name}@main",
+        source_url=f"https://github.com/{owner}/{name}",
         session_key="test-session",
         session_expires_at=datetime.utcnow() + timedelta(hours=1),
-        owner="example",
-        name="project",
+        owner=owner,
+        name=name,
         status=status,
     )
 
@@ -78,6 +78,128 @@ class ConversationPlanningTests(unittest.TestCase):
         self.assertIn("“it”", plan.clarification_question)
         self.assertNotIn("unclear", plan.clarification_question.lower())
 
+    def test_active_repository_resolves_overview_and_vague_work_question(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        repo = _repository(owner="pallets", name="itsdangerous")
+
+        overview = system._plan_conversation(
+            "What does this library do?",
+            [],
+            repository=repo,
+        )
+        vague_overview = system._plan_conversation(
+            "How does it work?",
+            [],
+            repository=repo,
+        )
+
+        self.assertEqual(overview.route, "retrieve")
+        self.assertEqual(overview.rewritten_query, "What does this repository do?")
+        self.assertEqual(CodebaseRAGSystem._question_intent(overview.rewritten_query), "overview")
+        self.assertEqual(vague_overview.route, "retrieve")
+        self.assertEqual(
+            vague_overview.rewritten_query,
+            "What does this repository do and how does it work?",
+        )
+
+    def test_explicit_behavior_and_possessive_questions_do_not_clarify(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        repo = _repository(owner="encode", name="httpx")
+        system.llm_client = _FakeBedrock([])
+
+        questions = (
+            "How does it detect modified data?",
+            "How does HTTPX's synchronous Client.get() build and send a request through its default HTTP transport?",
+        )
+        for question in questions:
+            with self.subTest(question=question):
+                plan = system._plan_conversation(question, [], repository=repo)
+                self.assertEqual(plan.route, "retrieve")
+        self.assertEqual(system.llm_client.calls, [])
+
+    def test_unresolved_location_and_two_component_references_still_clarify(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        repo = _repository()
+
+        for question in ("Where is it implemented?", "How does it connect them?"):
+            with self.subTest(question=question):
+                plan = system._plan_conversation(question, [], repository=repo)
+                self.assertEqual(plan.route, "clarify")
+
+    def test_vague_work_follow_up_uses_history_and_selected_repository(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        system.llm_model = "test-model"
+        system.llm_client = _FakeBedrock(
+            [
+                json.dumps(
+                    {
+                        "rewritten_query": "How does TimestampSigner reject expired signatures?",
+                        "needs_clarification": False,
+                        "clarification_question": "",
+                    }
+                )
+            ]
+        )
+        repo = _repository(owner="pallets", name="itsdangerous")
+        history = [
+            {"role": "user", "content": "How does TimestampSigner check signed values?"},
+            {"role": "assistant", "content": "TimestampSigner validates the timestamp and signature."},
+        ]
+
+        plan = system._plan_conversation(
+            "How does it work?",
+            history,
+            repository=repo,
+        )
+
+        self.assertEqual(plan.route, "retrieve")
+        self.assertIn("TimestampSigner", plan.rewritten_query)
+        self.assertIn("Selected repository:\npallets/itsdangerous", plan.rewrite_prompt)
+
+    def test_repository_switch_and_reset_use_only_current_repository_context(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        repo_a = _repository(owner="pallets", name="itsdangerous", repo_id=1)
+        repo_b = _repository(owner="encode", name="httpx", repo_id=2)
+
+        after_switch = system._plan_conversation(
+            "How does it work?",
+            [],
+            repository=repo_b,
+        )
+        after_reset = system._plan_conversation(
+            "How does it work?",
+            [],
+            repository=repo_a,
+        )
+
+        self.assertEqual(after_switch.route, "retrieve")
+        self.assertEqual(after_reset.route, "retrieve")
+        self.assertIn("repository", after_switch.rewritten_query)
+        self.assertNotIn(repo_a.name, after_switch.rewritten_query)
+        self.assertNotIn(repo_b.name, after_reset.rewritten_query)
+
+    def test_answer_question_does_not_return_early_clarifications_for_resolved_questions(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        repo = _repository(status="queued", owner="encode", name="httpx")
+        system.repo_lock = RLock()
+        system.repositories = {repo.id: repo}
+        system.repo_chunks = {}
+        system.indexing_progress = {}
+        system.cancelled_repo_ids = set()
+        system.session_ttl_minutes = 120
+        system.llm_client = _FakeBedrock([])
+
+        for question in (
+            "What does this library do?",
+            "How does it work?",
+            "How does it detect modified data?",
+            "How does HTTPX's synchronous Client.get() send a request through its default HTTP transport?",
+        ):
+            with self.subTest(question=question):
+                with self.assertRaisesRegex(ValueError, "Repository is not ready"):
+                    system.answer_question(repo.id, repo.session_key, question)
+        self.assertEqual(system.llm_client.calls, [])
+
     def test_follow_up_is_rewritten_from_recent_history(self):
         system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
         system.llm_model = "test-model"
@@ -108,7 +230,7 @@ class ConversationPlanningTests(unittest.TestCase):
             },
         ]
 
-        plan = system._plan_conversation("How does it validate tokens?", history)
+        plan = system._plan_conversation("What about that?", history)
 
         self.assertEqual(plan.route, "retrieve")
         self.assertEqual(
@@ -223,10 +345,11 @@ class AnswerExperienceTests(unittest.TestCase):
 
     def test_answer_mode_matches_the_question_shape(self):
         cases = {
-            "How do invalid requests flow through validation?": "architecture",
+            "How do invalid requests flow through validation?": "implementation",
             "How is the timeout configured?": "configuration",
             "Why does token validation keep failing?": "debugging",
             "Where is the request handler implemented?": "implementation",
+            "What does this repository do?": "architecture",
         }
 
         for question, expected_mode in cases.items():
@@ -235,6 +358,161 @@ class AnswerExperienceTests(unittest.TestCase):
                     CodebaseRAGSystem._answer_mode(question),
                     expected_mode,
                 )
+
+    def test_request_process_classifier_does_not_require_response_word(self):
+        sync_question = (
+            "How does the synchronous client build and send a request through "
+            "its default transport?"
+        )
+        async_question = "How does the asynchronous client send a request through its transport?"
+
+        self.assertTrue(CodebaseRAGSystem._is_request_lifecycle_question(sync_question))
+        self.assertTrue(CodebaseRAGSystem._is_cross_file_question(sync_question))
+        self.assertEqual(CodebaseRAGSystem._question_intent(sync_question), "cross_file")
+        self.assertEqual(CodebaseRAGSystem._question_intent(async_question), "cross_file")
+        self.assertEqual(CodebaseRAGSystem._answer_mode(sync_question), "implementation")
+        expanded = CodebaseRAGSystem.__new__(CodebaseRAGSystem)._expand_query_for_intent(
+            sync_question
+        )
+        self.assertIn("request construction", expanded)
+        self.assertIn("transport selection", expanded)
+        self.assertIn("synchronous client", expanded)
+        self.assertNotIn("ASGI", expanded)
+
+    def test_explicit_sync_constraint_ranks_sync_implementation_over_async(self):
+        question = "How does synchronous Client.get send a request?"
+        sources = [
+            {
+                "id": "async-get",
+                "file_path": "httpx/_client.py",
+                "symbol_name": "AsyncClient.get",
+                "symbol_type": "function_definition",
+                "signature": "async def get(self, url):",
+                "final_score": 0.8,
+            },
+            {
+                "id": "asgi-transport",
+                "file_path": "httpx/_transports/asgi.py",
+                "symbol_name": "ASGITransport.handle_async_request",
+                "symbol_type": "function_definition",
+                "signature": "async def handle_async_request(self, request):",
+                "final_score": 0.8,
+            },
+            {
+                "id": "sync-get",
+                "file_path": "httpx/_client.py",
+                "symbol_name": "Client.get",
+                "symbol_type": "function_definition",
+                "signature": "def get(self, url):",
+                "final_score": 0.8,
+            },
+            {
+                "id": "http-transport",
+                "file_path": "httpx/_transports/default.py",
+                "symbol_name": "HTTPTransport.handle_request",
+                "symbol_type": "function_definition",
+                "signature": "def handle_request(self, request):",
+                "final_score": 0.8,
+            },
+        ]
+
+        ranked = CodebaseRAGSystem._rank_sources_for_answer(question, sources)
+        selected = CodebaseRAGSystem.__new__(CodebaseRAGSystem)._select_answer_sources(
+            question,
+            sources,
+            top_k=4,
+        )
+
+        self.assertIn(ranked[0]["symbol_name"], {"Client.get", "HTTPTransport.handle_request"})
+        self.assertIn(selected[0]["symbol_name"], {"Client.get", "HTTPTransport.handle_request"})
+
+    def test_request_flow_expands_bounded_same_file_helper_definitions(self):
+        redirect = {
+            "id": "redirect-headers",
+            "file_path": "httpx/_client.py",
+            "symbol_name": "BaseClient._redirect_headers",
+            "symbol_type": "function_definition",
+            "signature": "def _redirect_headers(self, request, url, method):",
+            "content": "def _redirect_headers(self, request, url, method):\n    if not _is_https_redirect(request.url, url):\n        headers.pop('Authorization', None)\n    return headers",
+        }
+        upgrade = {
+            "id": "https-redirect",
+            "file_path": "httpx/_client.py",
+            "symbol_name": "_is_https_redirect",
+            "symbol_type": "function_definition",
+            "signature": "def _is_https_redirect(url, location):",
+            "content": "def _is_https_redirect(url, location):\n    return url.host == location.host and _port_or_default(url) == 80 and _port_or_default(location) == 443",
+        }
+        default_port = {
+            "id": "port-default",
+            "file_path": "httpx/_client.py",
+            "symbol_name": "_port_or_default",
+            "symbol_type": "function_definition",
+            "signature": "def _port_or_default(url):",
+            "content": "def _port_or_default(url):\n    if url.port is not None:\n        return url.port\n    if url.scheme == 'https':\n        return 443\n    if url.scheme == 'http':\n        return 80\n    return None",
+        }
+        unrelated = {
+            "id": "client-request",
+            "file_path": "httpx/_api.py",
+            "symbol_name": "Client.request",
+            "symbol_type": "function_definition",
+            "signature": "def request(self, method, url):",
+            "content": "def request(self, method, url):\n    return self.send(request)",
+        }
+        selected, expansions = CodebaseRAGSystem._expand_answer_helpers(
+            "When does a redirect preserve Authorization?",
+            [redirect, unrelated],
+            [redirect, upgrade, default_port, unrelated],
+            top_k=3,
+        )
+
+        self.assertEqual(
+            {source["symbol_name"] for source in selected},
+            {"BaseClient._redirect_headers", "_is_https_redirect", "_port_or_default"},
+        )
+        self.assertEqual([item["depth"] for item in expansions], [1, 2])
+
+    def test_same_file_helper_lookup_respects_client_class_scope(self):
+        client_get = {
+            "id": "client-get",
+            "file_path": "httpx/_client.py",
+            "symbol_name": "Client.get",
+            "symbol_type": "function_definition",
+            "signature": "def get(self, url):",
+            "content": "def get(self, url):\n    return self.request('GET', url)",
+        }
+        sync_request = {
+            "id": "client-request",
+            "file_path": "httpx/_client.py",
+            "symbol_name": "Client.request",
+            "symbol_type": "function_definition",
+            "signature": "def request(self, method, url):",
+            "content": "def request(self, method, url):\n    return self.send(request)",
+        }
+        async_request = {
+            "id": "async-request",
+            "file_path": "httpx/_client.py",
+            "symbol_name": "AsyncClient.request",
+            "symbol_type": "function_definition",
+            "signature": "async def request(self, method, url):",
+            "content": "async def request(self, method, url):\n    return await self.send(request)",
+        }
+
+        selected, expansions = CodebaseRAGSystem._expand_answer_helpers(
+            "How does the synchronous Client.get method send a request?",
+            [client_get],
+            [client_get, sync_request, async_request],
+            top_k=2,
+        )
+
+        self.assertEqual([source["symbol_name"] for source in selected], ["Client.get", "Client.request"])
+        self.assertEqual(expansions[0]["symbol_name"], "Client.request")
+
+    def test_build_alone_does_not_select_setup_intent(self):
+        self.assertEqual(
+            CodebaseRAGSystem._question_intent("How does this client build a request?"),
+            "cross_file",
+        )
 
     def test_related_files_are_derived_from_retrieved_sources(self):
         sources = [
@@ -256,7 +534,12 @@ class AnswerExperienceTests(unittest.TestCase):
         )
 
         self.assertEqual([item["file_path"] for item in related], ["src/settings.py"])
-        self.assertIn("REQUEST_TIMEOUT", related[0]["description"])
+        self.assertEqual(
+            related[0]["description"],
+            "Defines assignment `REQUEST_TIMEOUT`.",
+        )
+        self.assertEqual(related[0]["symbol_name"], "REQUEST_TIMEOUT")
+        self.assertEqual(related[0]["symbol_type"], "assignment")
 
     def test_related_files_follow_flow_order_and_skip_examples(self):
         sources = [
@@ -303,10 +586,22 @@ class AnswerExperienceTests(unittest.TestCase):
                 "fastapi/exception_handlers.py",
             ],
         )
-        self.assertIn("dependency resolution", related[0]["description"])
-        self.assertIn("validation", related[0]["description"])
-        self.assertIn("error rendering", related[1]["description"])
-        self.assertIn("HTTP response", related[2]["description"])
+        self.assertEqual(related[0]["description"], "Defines function `get_request_handler`.")
+        self.assertEqual(related[1]["description"], "Defines class `RequestValidationError`.")
+        self.assertEqual(
+            related[2]["description"],
+            "Defines function `request_validation_exception_handler`.",
+        )
+
+    def test_related_file_descriptions_do_not_guess_endpoint_semantics(self):
+        source = {
+            "file_path": "itsdangerous/serializer.py",
+            "symbol_name": "serializer.py:module-overview",
+            "symbol_type": "module_overview",
+            "content": "class Serializer: ...",
+        }
+
+        self.assertIsNone(CodebaseRAGSystem._default_related_file_description(source))
 
     def test_snippets_follow_the_explanations_citation_order(self):
         snippets = [

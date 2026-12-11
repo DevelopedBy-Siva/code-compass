@@ -59,3 +59,26 @@ Answer-quality indicators are separate from retrieval metrics. The optional `ser
 Use `server/evals/run_performance_benchmark.py` for warm/cold retrieval, embedding, reranking, indexing, mock generation, and in-process concurrency measurements. Cold/indexing and mixed workloads require `--allow-indexing`; real Bedrock generation additionally requires the explicit `--allow-paid-bedrock` flag. The generic runner uses configured repository URLs, so it is not a replacement for the pinned Phase 2C quality comparison. Its thread-based concurrency is not an HTTP or production load test.
 
 All reported aggregate values are computed from query-level rankings or request-level measurements; they are not hard-coded scoring outputs. Do not remove difficult or clarification-only queries to improve metrics.
+
+## Natural-language reliability set
+
+[`server/evals/natural_language_answer_quality.json`](../server/evals/natural_language_answer_quality.json) contains 40 cases across pinned HTTPX 0.28.1, itsdangerous 2.2.0, FastAPI, and Django sources. It separates 32 development cases from 8 held-out cases and records expected facts and source paths. The FastAPI and Django revisions match the existing Phase 2C corpus pins; HTTPX uses the 0.28.1 release commit; itsdangerous uses the 2.2.0 release tag.
+
+Run each split separately against the existing isolated evaluation indexes. The runner records query planning, dense/BM25/path/fused/reranked/final source ranks, the exact generation context and prompt, citations, snippets, and latency. Full contexts and prompts may contain repository source; keep result files local. The optional faithfulness judge is disabled by default to avoid an extra model call per answer.
+
+```bash
+conda activate cc
+CODEBASE_RAG_EVAL_SET=server/evals/natural_language_answer_quality.json \
+CODEBASE_RAG_EVAL_SPLIT=development \
+CODEBASE_RAG_ENABLE_FAITHFULNESS=0 \
+CODEBASE_RAG_RAG_EVAL_OUTPUT=/private/tmp/code-compass-answer-quality-development.json \
+python server/evals/run_rag_eval.py
+
+CODEBASE_RAG_EVAL_SET=server/evals/natural_language_answer_quality.json \
+CODEBASE_RAG_EVAL_SPLIT=held_out \
+CODEBASE_RAG_ENABLE_FAITHFULNESS=0 \
+CODEBASE_RAG_RAG_EVAL_OUTPUT=/private/tmp/code-compass-answer-quality-held-out.json \
+python server/evals/run_rag_eval.py
+```
+
+`must_include_any`, route correctness, and citation-to-expected-path matching are diagnostic proxies. Review `expected_facts` and `human_review` against the cited source context to score correctness, completeness, groundedness, and claim-level citation accuracy. Do not treat retrieval Hit@K, lexical indicators, or the proxy groundedness score as answer accuracy. Compare before/after latency only with the same pinned revisions, cache state, model versions, and hardware.

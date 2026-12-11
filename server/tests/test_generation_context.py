@@ -239,6 +239,49 @@ class GenerationContextBuilderTests(unittest.TestCase):
         self.assertTrue(any("failure path begins" in label for label in labels))
         self.assertTrue(any("exception-handling path" in label for label in labels))
 
+    def test_annotations_ignore_docstrings_comments_and_string_literals(self):
+        content = '''def verify(errors):
+    """raise ValueError if errors and resolve_dependencies is mentioned."""
+    note = "if errors: raise ValueError"
+    # raise ValueError when errors are present
+    if errors:
+        raise ValueError("invalid")
+    return True'''
+
+        snippet = self.builder.build_display_snippet(
+            _source(content, symbol="verify", line_start=100),
+            question="How does verify handle errors?",
+        )
+
+        self.assertEqual(
+            [item["line"] for item in snippet["annotations"]],
+            [104, 105],
+        )
+        self.assertTrue(any("failure path begins" in item["label"] for item in snippet["annotations"]))
+        self.assertTrue(any("exception-handling path" in item["label"] for item in snippet["annotations"]))
+
+    def test_annotations_are_omitted_when_source_syntax_cannot_be_verified(self):
+        content = "def verify(errors):\n    if errors:\n        raise ValueError("
+
+        snippet = self.builder.build_display_snippet(
+            _source(content, symbol="verify", language="python"),
+            question="How does verify handle errors?",
+        )
+
+        self.assertEqual(snippet["annotations"], [])
+
+    def test_annotations_are_omitted_for_unparsed_languages(self):
+        snippet = self.builder.build_display_snippet(
+            _source(
+                "function verify() { if (errors) throw new Error(); }",
+                symbol="verify",
+                language="javascript",
+            ),
+            question="How does verify handle errors?",
+        )
+
+        self.assertEqual(snippet["annotations"], [])
+
     def test_document_context_selects_complete_matching_heading_section(self):
         introduction = "\n".join(
             f"General project background paragraph {index}." for index in range(70)

@@ -1,0 +1,1112 @@
+{
+  "schema_version": 1,
+  "title": "Natural language answer reliability evaluation",
+  "case_count": 40,
+  "splits": {
+    "development": 32,
+    "held_out": 8
+  },
+  "repositories": [
+    {
+      "id": "httpx",
+      "name": "httpx",
+      "github_url": "https://github.com/encode/httpx.git/tree/26d48e0634e6ee9cdc0533996db289ce4b430177",
+      "version": "0.28.1",
+      "commit": "26d48e0634e6ee9cdc0533996db289ce4b430177",
+      "cases": [
+        {
+          "id": "httpx-overview",
+          "split": "development",
+          "category": "overview",
+          "question": "What does this library do and how does it work?",
+          "ground_truth": "HTTPX provides synchronous and asynchronous HTTP client APIs. Its repository contains client behavior, transports, request and response models, and configuration.",
+          "expected_sources": [
+            "README.md",
+            "httpx/_client.py",
+            "httpx/_transports/default.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "HTTPX provides synchronous and asynchronous HTTP client APIs. Its repository contains client behavior, transports, request and response models, and configuration.",
+              "evidence_paths": [
+                "README.md",
+                "httpx/_client.py",
+                "httpx/_transports/default.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "synchronous",
+            "asynchronous"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-sync-get-flow",
+          "split": "development",
+          "category": "execution-flow",
+          "question": "How does HTTPX's synchronous Client.get() method build and send a request through its default HTTP transport?",
+          "ground_truth": "Client.get delegates to Client.request. The request path builds and sends a request through synchronous redirect handling, selects the client transport for the URL, and uses HTTPTransport by default.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_transports/default.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Client.get delegates to Client.request. The request path builds and sends a request through synchronous redirect handling, selects the client transport for the URL, and uses HTTPTransport by default.",
+              "evidence_paths": [
+                "httpx/_client.py",
+                "httpx/_transports/default.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "Client.get",
+            "HTTPTransport"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-async-path",
+          "split": "development",
+          "category": "sync-async",
+          "question": "How does the asynchronous client send a request, and which parts differ from the synchronous path?",
+          "ground_truth": "AsyncClient uses async request and send methods and defaults to AsyncHTTPTransport, separate from Client and HTTPTransport.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_transports/default.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "AsyncClient uses async request and send methods and defaults to AsyncHTTPTransport, separate from Client and HTTPTransport.",
+              "evidence_paths": [
+                "httpx/_client.py",
+                "httpx/_transports/default.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "AsyncClient",
+            "AsyncHTTPTransport"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-authorization-upgrade",
+          "split": "development",
+          "category": "helper-conditions",
+          "question": "When does HTTPX preserve Authorization when a redirect changes the request origin?",
+          "ground_truth": "HTTPX strips Authorization on cross-origin redirects except a same-host HTTP-to-HTTPS upgrade from default port 80 to default port 443. _is_https_redirect checks the host, schemes, and default ports.",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "HTTPX strips Authorization on cross-origin redirects except a same-host HTTP-to-HTTPS upgrade from default port 80 to default port 443. _is_https_redirect checks the host, schemes, and default ports.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "Authorization",
+            "same host"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-default-transport",
+          "split": "development",
+          "category": "defaults",
+          "question": "If I construct a Client without passing a transport, what handles the request?",
+          "ground_truth": "Client._init_transport returns a supplied transport when present and otherwise creates HTTPTransport using the configured verify, cert, trust_env, protocol, and limits settings. URL mounts may select another transport.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_transports/default.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Client._init_transport returns a supplied transport when present and otherwise creates HTTPTransport using the configured verify, cert, trust_env, protocol, and limits settings. URL mounts may select another transport.",
+              "evidence_paths": [
+                "httpx/_client.py",
+                "httpx/_transports/default.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "HTTPTransport"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-timeout-default",
+          "split": "development",
+          "category": "default-values",
+          "question": "What timeout does an HTTPX client use if I do not set one?",
+          "ground_truth": "The default timeout configuration is 5 seconds for connect, read, write, and pool inactivity timeouts unless another timeout is configured.",
+          "expected_sources": [
+            "httpx/_config.py",
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "The default timeout configuration is 5 seconds for connect, read, write, and pool inactivity timeouts unless another timeout is configured.",
+              "evidence_paths": [
+                "httpx/_config.py",
+                "httpx/_client.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "5.0"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-raise-status",
+          "split": "development",
+          "category": "exceptions",
+          "question": "What happens when I call raise_for_status() on a response that has an error status?",
+          "ground_truth": "Response.raise_for_status raises HTTPStatusError for a non-success status and includes the request and response; successful statuses return the response.",
+          "expected_sources": [
+            "httpx/_models.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Response.raise_for_status raises HTTPStatusError for a non-success status and includes the request and response; successful statuses return the response.",
+              "evidence_paths": [
+                "httpx/_models.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "HTTPStatusError"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-context-manager",
+          "split": "development",
+          "category": "lifecycle",
+          "question": "Does leaving a Client context manager close its connections?",
+          "ground_truth": "Client.__exit__ calls close. Client.close closes the primary transport and each non-null mounted transport.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_transports/default.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Client.__exit__ calls close. Client.close closes the primary transport and each non-null mounted transport.",
+              "evidence_paths": [
+                "httpx/_client.py",
+                "httpx/_transports/default.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "close"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-redirect-default",
+          "split": "held_out",
+          "category": "default-values",
+          "question": "Does a Client follow redirects unless I ask it to?",
+          "ground_truth": "Client defaults follow_redirects to False and max_redirects to 20. Redirect following can be enabled at the client or request level.",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Client defaults follow_redirects to False and max_redirects to 20. Redirect following can be enabled at the client or request level.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "False",
+            "20"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "httpx-async-followup",
+          "split": "held_out",
+          "category": "multi-turn",
+          "question": "What about the async client?",
+          "ground_truth": "In context, the follow-up asks about the asynchronous counterpart: AsyncClient uses async methods and defaults to AsyncHTTPTransport.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_transports/default.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "In context, the follow-up asks about the asynchronous counterpart: AsyncClient uses async methods and defaults to AsyncHTTPTransport.",
+              "evidence_paths": [
+                "httpx/_client.py",
+                "httpx/_transports/default.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "AsyncClient",
+            "AsyncHTTPTransport"
+          ],
+          "expected_route": "retrieve",
+          "turns": [
+            {
+              "role": "user",
+              "content": "How does the synchronous Client send requests through its transport?"
+            },
+            {
+              "role": "assistant",
+              "content": "Client.get delegates to request and uses the synchronous HTTPTransport path."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "itsdangerous",
+      "name": "itsdangerous",
+      "github_url": "https://github.com/pallets/itsdangerous.git/tree/2.2.0",
+      "version": "2.2.0",
+      "commit": "2.2.0",
+      "cases": [
+        {
+          "id": "itsdangerous-overview",
+          "split": "development",
+          "category": "overview",
+          "question": "What does this library do and how does it work?",
+          "ground_truth": "itsdangerous serializes values and signs them so they can travel through an untrusted environment and be checked later. Serializer and Signer provide core operations with URL-safe and timestamp-aware variants.",
+          "expected_sources": [
+            "README.rst",
+            "src/itsdangerous/__init__.py",
+            "src/itsdangerous/serializer.py",
+            "src/itsdangerous/signer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "itsdangerous serializes values and signs them so they can travel through an untrusted environment and be checked later. Serializer and Signer provide core operations with URL-safe and timestamp-aware variants.",
+              "evidence_paths": [
+                "README.rst",
+                "src/itsdangerous/__init__.py",
+                "src/itsdangerous/serializer.py",
+                "src/itsdangerous/signer.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "sign",
+            "serialize"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "itsdangerous-sign-data",
+          "split": "development",
+          "category": "implementation",
+          "question": "How does a value become signed data that can be sent to another service?",
+          "ground_truth": "Serializer.dumps serializes the value, signs the serialized payload, and returns the signed representation. Loading verifies the signature before deserializing.",
+          "expected_sources": [
+            "src/itsdangerous/serializer.py",
+            "src/itsdangerous/signer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Serializer.dumps serializes the value, signs the serialized payload, and returns the signed representation. Loading verifies the signature before deserializing.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py",
+                "src/itsdangerous/signer.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "dumps",
+            "signer"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "itsdangerous-tampering",
+          "split": "development",
+          "category": "self-contained-pronoun",
+          "question": "How does it detect if someone has modified the signed data?",
+          "ground_truth": "Signer.unsign recomputes the signature and compares it to the supplied signature using constant-time comparison; mismatch raises BadSignature.",
+          "expected_sources": [
+            "src/itsdangerous/signer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Signer.unsign recomputes the signature and compares it to the supplied signature using constant-time comparison; mismatch raises BadSignature.",
+              "evidence_paths": [
+                "src/itsdangerous/signer.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "BadSignature",
+            "compare_digest"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "itsdangerous-expiry",
+          "split": "development",
+          "category": "conditional-behavior",
+          "question": "Can I make signed data expire after a while, and how does that check work?",
+          "ground_truth": "TimestampSigner appends a signed timestamp. unsign validates the signature, decodes the timestamp, computes its age, and raises SignatureExpired when age exceeds max_age.",
+          "expected_sources": [
+            "src/itsdangerous/timed.py",
+            "src/itsdangerous/serializer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "TimestampSigner appends a signed timestamp. unsign validates the signature, decodes the timestamp, computes its age, and raises SignatureExpired when age exceeds max_age.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py",
+                "src/itsdangerous/serializer.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "max_age",
+            "SignatureExpired"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "itsdangerous-signer-defaults",
+          "split": "development",
+          "category": "default-values",
+          "question": "Which salt and digest does a Signer use if I do not configure them?",
+          "ground_truth": "Signer defaults to salt \"itsdangerous.Signer\", key derivation \"django-concat\", and SHA-1 unless overridden.",
+          "expected_sources": [
+            "src/itsdangerous/signer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Signer defaults to salt \"itsdangerous.Signer\", key derivation \"django-concat\", and SHA-1 unless overridden.",
+              "evidence_paths": [
+                "src/itsdangerous/signer.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "django-concat",
+            "sha1"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "itsdangerous-url-safe",
+          "split": "development",
+          "category": "implementation",
+          "question": "How are values turned into URL-safe signed strings?",
+          "ground_truth": "URLSafeSerializer combines serializer and signer behavior, encoding serialized bytes as URL-safe base64 and decoding them when loading.",
+          "expected_sources": [
+            "src/itsdangerous/url_safe.py",
+            "src/itsdangerous/serializer.py",
+            "src/itsdangerous/signer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "URLSafeSerializer combines serializer and signer behavior, encoding serialized bytes as URL-safe base64 and decoding them when loading.",
+              "evidence_paths": [
+                "src/itsdangerous/url_safe.py",
+                "src/itsdangerous/serializer.py",
+                "src/itsdangerous/signer.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "base64"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "itsdangerous-key-rotation",
+          "split": "development",
+          "category": "helper-definitions",
+          "question": "How can a serializer accept signatures created with an older signing key?",
+          "ground_truth": "Serializer supports fallback_signers and tries the primary signer plus configured fallback signers when unsigning.",
+          "expected_sources": [
+            "src/itsdangerous/serializer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Serializer supports fallback_signers and tries the primary signer plus configured fallback signers when unsigning.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "fallback_signers"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "itsdangerous-expiry-boundary",
+          "split": "development",
+          "category": "boundary-condition",
+          "question": "Does a timestamped signature expire exactly at max_age or only after it?",
+          "ground_truth": "TimestampSigner raises SignatureExpired when age is greater than max_age, using a strict greater-than comparison.",
+          "expected_sources": [
+            "src/itsdangerous/timed.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "TimestampSigner raises SignatureExpired when age is greater than max_age, using a strict greater-than comparison.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "max_age"
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "itsdangerous-time-followup",
+          "split": "held_out",
+          "category": "multi-turn",
+          "question": "How does it check the timestamp?",
+          "ground_truth": "The follow-up refers to TimestampSigner: it verifies the signed value, decodes the appended timestamp, computes age, and compares it to max_age.",
+          "expected_sources": [
+            "src/itsdangerous/timed.py",
+            "src/itsdangerous/signer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "The follow-up refers to TimestampSigner: it verifies the signed value, decodes the appended timestamp, computes age, and compares it to max_age.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py",
+                "src/itsdangerous/signer.py"
+              ]
+            }
+          ],
+          "must_include_any": [
+            "max_age"
+          ],
+          "expected_route": "retrieve",
+          "turns": [
+            {
+              "role": "user",
+              "content": "Can signed data expire after a period?"
+            },
+            {
+              "role": "assistant",
+              "content": "TimestampSigner signs a timestamp with the value and accepts a max_age limit."
+            }
+          ]
+        },
+        {
+          "id": "itsdangerous-ambiguous",
+          "split": "held_out",
+          "category": "ambiguous-reference",
+          "question": "How does it distinguish between them?",
+          "ground_truth": "The question does not identify the two components or behaviors to compare and should request a targeted clarification.",
+          "expected_sources": [
+            "src/itsdangerous/serializer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "The question does not identify the two components or behaviors to compare and should request a targeted clarification.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ]
+            }
+          ],
+          "must_include_any": [],
+          "expected_route": "clarify"
+        }
+      ]
+    },
+    {
+      "id": "fastapi",
+      "name": "FastAPI",
+      "github_url": "https://github.com/fastapi/fastapi/tree/0124309edd2a59c8413716739e267c4f4e6e2d14",
+      "version": "0124309edd2a59c8413716739e267c4f4e6e2d14",
+      "commit": "0124309edd2a59c8413716739e267c4f4e6e2d14",
+      "cases": [
+        {
+          "id": "fastapi-purpose",
+          "category": "architecture",
+          "question": "What is FastAPI and what is it built on top of?",
+          "ground_truth": "FastAPI is a Python web framework for building APIs. It builds on Starlette for web functionality and Pydantic for data validation and serialization, and it generates OpenAPI-based documentation.",
+          "expected_sources": [
+            "README.md",
+            "fastapi/applications.py",
+            "pyproject.toml"
+          ],
+          "must_include_any": [
+            "Starlette",
+            "Pydantic",
+            "OpenAPI"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "FastAPI is a Python web framework for building APIs. It builds on Starlette for web functionality and Pydantic for data validation and serialization, and it generates OpenAPI-based documentation.",
+              "evidence_paths": [
+                "README.md",
+                "fastapi/applications.py",
+                "pyproject.toml"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-dependency-injection",
+          "category": "cross-file",
+          "question": "How does FastAPI resolve dependencies declared with Depends()?",
+          "ground_truth": "Depends-related parameter declarations are defined in FastAPI's parameter modules, while dependency tree construction and request-time resolution live under fastapi/dependencies and are integrated into routing.",
+          "expected_sources": [
+            "fastapi/dependencies/utils.py",
+            "fastapi/params.py",
+            "fastapi/param_functions.py",
+            "fastapi/routing.py"
+          ],
+          "must_include_any": [
+            "Depends",
+            "dependencies/utils.py",
+            "dependency",
+            "routing.py"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "Depends-related parameter declarations are defined in FastAPI's parameter modules, while dependency tree construction and request-time resolution live under fastapi/dependencies and are integrated into routing.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py",
+                "fastapi/params.py",
+                "fastapi/param_functions.py",
+                "fastapi/routing.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-sync-async-dependencies",
+          "category": "implementation",
+          "question": "How does FastAPI run synchronous and asynchronous dependency callables?",
+          "ground_truth": "FastAPI inspects whether a dependency is async and runs it accordingly; synchronous callables are sent through the thread pool while async callables are awaited.",
+          "expected_sources": [
+            "fastapi/dependencies/utils.py",
+            "fastapi/concurrency.py"
+          ],
+          "must_include_any": [
+            "thread pool",
+            "await",
+            "dependency"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "FastAPI inspects whether a dependency is async and runs it accordingly; synchronous callables are sent through the thread pool while async callables are awaited.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py",
+                "fastapi/concurrency.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-lifespan",
+          "category": "architecture",
+          "question": "How does FastAPI run setup and cleanup code around an application lifespan?",
+          "ground_truth": "A lifespan context manager passed to the FastAPI application runs setup before yield and cleanup after yield during shutdown.",
+          "expected_sources": [
+            "fastapi/applications.py",
+            "docs/en/docs/advanced/events.md"
+          ],
+          "must_include_any": [
+            "lifespan",
+            "startup",
+            "shutdown"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "A lifespan context manager passed to the FastAPI application runs setup before yield and cleanup after yield during shutdown.",
+              "evidence_paths": [
+                "fastapi/applications.py",
+                "docs/en/docs/advanced/events.md"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-dependency-tree",
+          "category": "cross-file",
+          "question": "How does FastAPI turn Depends declarations into dependencies to solve for a request?",
+          "ground_truth": "Depends is represented by parameter metadata, dependency analysis builds a dependency graph, and request-time solving resolves its nodes before calling the path operation. Routing invokes dependency utilities.",
+          "expected_sources": [
+            "fastapi/params.py",
+            "fastapi/param_functions.py",
+            "fastapi/dependencies/utils.py",
+            "fastapi/routing.py"
+          ],
+          "must_include_any": [
+            "Depends",
+            "dependency graph",
+            "solve_dependencies"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "Depends is represented by parameter metadata, dependency analysis builds a dependency graph, and request-time solving resolves its nodes before calling the path operation. Routing invokes dependency utilities.",
+              "evidence_paths": [
+                "fastapi/params.py",
+                "fastapi/param_functions.py",
+                "fastapi/dependencies/utils.py",
+                "fastapi/routing.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-validation-error-response",
+          "category": "error-handling",
+          "question": "How does FastAPI turn request validation failures into an error response?",
+          "ground_truth": "FastAPI represents request validation failures with RequestValidationError and registers a default handler that returns a structured 422 response.",
+          "expected_sources": [
+            "fastapi/exceptions.py",
+            "fastapi/exception_handlers.py",
+            "fastapi/routing.py"
+          ],
+          "must_include_any": [
+            "RequestValidationError",
+            "422",
+            "exception handler"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "FastAPI represents request validation failures with RequestValidationError and registers a default handler that returns a structured 422 response.",
+              "evidence_paths": [
+                "fastapi/exceptions.py",
+                "fastapi/exception_handlers.py",
+                "fastapi/routing.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-form-file-parsing",
+          "category": "cross-file",
+          "question": "How does FastAPI distinguish form fields and uploaded files from JSON request bodies?",
+          "ground_truth": "FastAPI uses File and Form declarations for multipart/form-data inputs. Routing and dependency parsing read the form body and populate endpoint parameters.",
+          "expected_sources": [
+            "fastapi/params.py",
+            "fastapi/dependencies/utils.py",
+            "fastapi/routing.py",
+            "docs/en/docs/tutorial/request-forms-and-files.md"
+          ],
+          "must_include_any": [
+            "File",
+            "Form",
+            "multipart"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "FastAPI uses File and Form declarations for multipart/form-data inputs. Routing and dependency parsing read the form body and populate endpoint parameters.",
+              "evidence_paths": [
+                "fastapi/params.py",
+                "fastapi/dependencies/utils.py",
+                "fastapi/routing.py",
+                "docs/en/docs/tutorial/request-forms-and-files.md"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-request-body-validation",
+          "category": "cross-file",
+          "question": "How does a Pydantic model declared as a request body reach a path operation?",
+          "ground_truth": "FastAPI inspects endpoint parameters to build body fields, parses the incoming body, validates values using the declared model, and passes the result to the endpoint.",
+          "expected_sources": [
+            "fastapi/dependencies/utils.py",
+            "fastapi/routing.py",
+            "docs/en/docs/tutorial/body.md"
+          ],
+          "must_include_any": [
+            "body",
+            "Pydantic",
+            "endpoint"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "FastAPI inspects endpoint parameters to build body fields, parses the incoming body, validates values using the declared model, and passes the result to the endpoint.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py",
+                "fastapi/routing.py",
+                "docs/en/docs/tutorial/body.md"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-dependency-overrides",
+          "category": "testing",
+          "question": "How can a test replace an application dependency without calling the original dependency?",
+          "ground_truth": "Tests can set app.dependency_overrides, mapping the original dependency callable to a replacement. FastAPI uses the replacement during dependency solving; the guide shows how to clear overrides.",
+          "expected_sources": [
+            "fastapi/dependencies/utils.py",
+            "docs/en/docs/advanced/testing-dependencies.md"
+          ],
+          "must_include_any": [
+            "dependency_overrides",
+            "override",
+            "testing"
+          ],
+          "split": "held_out",
+          "expected_facts": [
+            {
+              "fact": "Tests can set app.dependency_overrides, mapping the original dependency callable to a replacement. FastAPI uses the replacement during dependency solving; the guide shows how to clear overrides.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py",
+                "docs/en/docs/advanced/testing-dependencies.md"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "fastapi-yield-dependencies",
+          "category": "implementation",
+          "question": "How are dependencies that use yield cleaned up after a request?",
+          "ground_truth": "FastAPI supports yield dependencies by entering their context and scheduling post-yield cleanup in request handling. Dependency utilities contain the context-manager and exit-stack logic.",
+          "expected_sources": [
+            "fastapi/dependencies/utils.py",
+            "docs/en/docs/tutorial/dependencies/dependencies-with-yield.md"
+          ],
+          "must_include_any": [
+            "yield",
+            "cleanup",
+            "dependencies/utils.py"
+          ],
+          "split": "held_out",
+          "expected_facts": [
+            {
+              "fact": "FastAPI supports yield dependencies by entering their context and scheduling post-yield cleanup in request handling. Dependency utilities contain the context-manager and exit-stack logic.",
+              "evidence_paths": [
+                "fastapi/dependencies/utils.py",
+                "docs/en/docs/tutorial/dependencies/dependencies-with-yield.md"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        }
+      ]
+    },
+    {
+      "id": "django",
+      "name": "Django",
+      "github_url": "https://github.com/django/django/tree/81cf005f834a2c3fecadd11797749894838f2570",
+      "version": "81cf005f834a2c3fecadd11797749894838f2570",
+      "commit": "81cf005f834a2c3fecadd11797749894838f2570",
+      "cases": [
+        {
+          "id": "django-purpose",
+          "category": "architecture",
+          "question": "What is Django and how is the repository organized at a high level?",
+          "ground_truth": "Django is a high-level Python web framework. Framework implementation code lives under django/, documentation under docs/, and the main test suite under tests/.",
+          "expected_sources": [
+            "README.rst",
+            "django",
+            "docs",
+            "tests"
+          ],
+          "must_include_any": [
+            "web framework",
+            "django",
+            "docs",
+            "tests"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "Django is a high-level Python web framework. Framework implementation code lives under django/, documentation under docs/, and the main test suite under tests/.",
+              "evidence_paths": [
+                "README.rst",
+                "django",
+                "docs",
+                "tests"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-request-response",
+          "category": "cross-file",
+          "question": "How does an incoming HTTP request reach a Django view and become a response?",
+          "ground_truth": "Django request handling crosses the core handler layer, middleware processing, URL resolution, the selected view, and HTTP response classes before the response is returned.",
+          "expected_sources": [
+            "django/core/handlers",
+            "django/urls",
+            "django/http"
+          ],
+          "must_include_any": [
+            "handler",
+            "middleware",
+            "URL",
+            "view",
+            "response"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "Django request handling crosses the core handler layer, middleware processing, URL resolution, the selected view, and HTTP response classes before the response is returned.",
+              "evidence_paths": [
+                "django/core/handlers",
+                "django/urls",
+                "django/http"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-base-handler-lifecycle",
+          "category": "cross-file",
+          "question": "How does Django's base handler process a request through middleware and dispatch it?",
+          "ground_truth": "The base handler loads middleware, builds the middleware chain, and handles request processing that resolves and invokes the view before returning a response. WSGI and ASGI handlers adapt their protocols into that shared behavior.",
+          "expected_sources": [
+            "django/core/handlers/base.py",
+            "django/core/handlers/wsgi.py",
+            "django/core/handlers/asgi.py"
+          ],
+          "must_include_any": [
+            "BaseHandler",
+            "middleware",
+            "view"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "The base handler loads middleware, builds the middleware chain, and handles request processing that resolves and invokes the view before returning a response. WSGI and ASGI handlers adapt their protocols into that shared behavior.",
+              "evidence_paths": [
+                "django/core/handlers/base.py",
+                "django/core/handlers/wsgi.py",
+                "django/core/handlers/asgi.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-exception-conversion",
+          "category": "error-handling",
+          "question": "Where does Django convert exceptions raised during request handling into HTTP responses?",
+          "ground_truth": "Django core handler exception utilities convert exceptions into appropriate responses, with middleware wrappers and the base handler applying that conversion during request processing.",
+          "expected_sources": [
+            "django/core/handlers/exception.py",
+            "django/core/handlers/base.py"
+          ],
+          "must_include_any": [
+            "convert_exception_to_response",
+            "exception",
+            "response"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "Django core handler exception utilities convert exceptions into appropriate responses, with middleware wrappers and the base handler applying that conversion during request processing.",
+              "evidence_paths": [
+                "django/core/handlers/exception.py",
+                "django/core/handlers/base.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-path-converters",
+          "category": "specific-function",
+          "question": "Where are Django path converters defined and what do they do?",
+          "ground_truth": "Built-in path converters are implemented in django/urls/converters.py. They convert matched URL text to typed values and provide a regular expression for route matching.",
+          "expected_sources": [
+            "django/urls/converters.py",
+            "django/urls/resolvers.py"
+          ],
+          "must_include_any": [
+            "converters.py",
+            "to_python",
+            "regex"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "Built-in path converters are implemented in django/urls/converters.py. They convert matched URL text to typed values and provide a regular expression for route matching.",
+              "evidence_paths": [
+                "django/urls/converters.py",
+                "django/urls/resolvers.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-queryset-laziness",
+          "category": "specific-function",
+          "question": "Why can a Django QuerySet be chained without immediately querying the database?",
+          "ground_truth": "QuerySets are lazy: filters and other operations return or clone a query representation, and database evaluation is deferred until results are requested or the queryset is otherwise evaluated.",
+          "expected_sources": [
+            "django/db/models/query.py"
+          ],
+          "must_include_any": [
+            "QuerySet",
+            "lazy",
+            "database"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "QuerySets are lazy: filters and other operations return or clone a query representation, and database evaluation is deferred until results are requested or the queryset is otherwise evaluated.",
+              "evidence_paths": [
+                "django/db/models/query.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-middleware-order",
+          "category": "cross-file",
+          "question": "How does Django use MIDDLEWARE ordering when building its request-response chain?",
+          "ground_truth": "The base handler loads middleware in configured order and wraps the handler chain; request and response processing order follows the nesting of those callables.",
+          "expected_sources": [
+            "django/core/handlers/base.py"
+          ],
+          "must_include_any": [
+            "MIDDLEWARE",
+            "middleware chain",
+            "order"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "The base handler loads middleware in configured order and wraps the handler chain; request and response processing order follows the nesting of those callables.",
+              "evidence_paths": [
+                "django/core/handlers/base.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-form-validation-flow",
+          "category": "cross-file",
+          "question": "How does a Django form validate submitted data and expose cleaned values?",
+          "ground_truth": "Form validation runs through is_valid and full_clean, populating errors or cleaned_data after field and form-level cleaning.",
+          "expected_sources": [
+            "django/forms/forms.py",
+            "django/forms/fields.py"
+          ],
+          "must_include_any": [
+            "is_valid",
+            "full_clean",
+            "cleaned_data"
+          ],
+          "split": "development",
+          "expected_facts": [
+            {
+              "fact": "Form validation runs through is_valid and full_clean, populating errors or cleaned_data after field and form-level cleaning.",
+              "evidence_paths": [
+                "django/forms/forms.py",
+                "django/forms/fields.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-session-middleware",
+          "category": "implementation",
+          "question": "How does SessionMiddleware attach session state to a request and persist it on the response?",
+          "ground_truth": "SessionMiddleware loads a session for the request and saves or expires it while processing the response, using the configured session engine and cookie settings.",
+          "expected_sources": [
+            "django/contrib/sessions/middleware.py",
+            "django/contrib/sessions/backends/base.py"
+          ],
+          "must_include_any": [
+            "SessionMiddleware",
+            "session",
+            "cookie"
+          ],
+          "split": "held_out",
+          "expected_facts": [
+            {
+              "fact": "SessionMiddleware loads a session for the request and saves or expires it while processing the response, using the configured session engine and cookie settings.",
+              "evidence_paths": [
+                "django/contrib/sessions/middleware.py",
+                "django/contrib/sessions/backends/base.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        },
+        {
+          "id": "django-followup-request-path",
+          "category": "conversation",
+          "question": "Which code adapts the web server protocol before the shared handler processes the request?",
+          "ground_truth": "For WSGI, Django uses WSGIHandler; for ASGI, it uses ASGIHandler. Both adapt protocol input to shared BaseHandler processing.",
+          "expected_sources": [
+            "django/core/handlers/wsgi.py",
+            "django/core/handlers/asgi.py",
+            "django/core/handlers/base.py"
+          ],
+          "must_include_any": [
+            "WSGIHandler",
+            "ASGIHandler",
+            "BaseHandler"
+          ],
+          "turns": [
+            {
+              "role": "user",
+              "content": "How does a request move through Django before reaching a view?"
+            },
+            {
+              "role": "assistant",
+              "content": "The server-specific handler adapts the request, then the shared base handler applies middleware and URL resolution before calling the view."
+            }
+          ],
+          "split": "held_out",
+          "expected_facts": [
+            {
+              "fact": "For WSGI, Django uses WSGIHandler; for ASGI, it uses ASGIHandler. Both adapt protocol input to shared BaseHandler processing.",
+              "evidence_paths": [
+                "django/core/handlers/wsgi.py",
+                "django/core/handlers/asgi.py",
+                "django/core/handlers/base.py"
+              ]
+            }
+          ],
+          "expected_route": "retrieve"
+        }
+      ]
+    }
+  ],
+  "metrics_guidance": {
+    "retrieval": "Hit@K and MRR are diagnostic retrieval measures only.",
+    "answer": "Use expected_facts and evidence_paths for manual correctness, completeness, groundedness, and citation review.",
+    "proxy": "must_include_any is a lexical signal, not an answer correctness score.",
+    "latency": "Compare per-case latency on the same machine, warmed indexes, model version, and cache policy."
+  }
+}
