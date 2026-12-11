@@ -168,10 +168,48 @@ def _poll_job_until_done(client: httpx.Client, base_url: str, job_id: str, heade
         r = client.get(f"{base_url}/api/jobs/{job_id}", headers=headers, timeout=5.0)
         if r.status_code == 200:
             body = r.json()
-            if body.get("status") in {"completed", "failed"}:
+            if body.get("status") in {"completed", "failed", "interrupted"}:
                 return body
         time.sleep(0.1)
     raise TimeoutError(f"Job {job_id} did not finish within {timeout}s")
+
+
+def _poll_repository_until_done(
+    client: httpx.Client,
+    base_url: str,
+    repo_id: int,
+    headers: dict,
+    timeout: float = 25.0,
+) -> dict:
+    """Resolve an indexing response that raced before its job ID was persisted."""
+    deadline = time.monotonic() + timeout
+    last_status = "unknown"
+    while time.monotonic() < deadline:
+        response = client.get(
+            f"{base_url}/api/repos/{repo_id}", headers=headers, timeout=5.0
+        )
+        if response.status_code == 200:
+            repo = response.json()
+            last_status = str(repo.get("status") or "unknown")
+            job_id = repo.get("job_id")
+            if job_id:
+                remaining = max(0.0, deadline - time.monotonic())
+                return _poll_job_until_done(
+                    client, base_url, str(job_id), headers, timeout=remaining
+                )
+            if last_status == "indexed":
+                return {"status": "completed", "repo_id": repo_id, "repo": repo}
+            if last_status == "failed":
+                return {"status": "failed", "repo_id": repo_id, "repo": repo}
+            if last_status not in {"preparing", "queued", "indexing"}:
+                raise AssertionError(
+                    f"Repository {repo_id} entered unexpected status {last_status!r}: {repo}"
+                )
+        time.sleep(0.1)
+    raise TimeoutError(
+        f"Repository {repo_id} did not reach a terminal indexing state within "
+        f"{timeout}s (last status: {last_status})"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -891,6 +929,16 @@ class TestPhase5DistributedReplicas(unittest.TestCase):
             )
             self.assertEqual(job["status"], "completed", job)
             return {**job, "repo_id": repo.get("id") or job.get("repo_id")}
+        if repo.get("id") and repo.get("status") in {"preparing", "queued", "indexing"}:
+            target_poll = poll_base_url or base_url
+            job = _poll_repository_until_done(
+                self.client,
+                target_poll,
+                int(repo["id"]),
+                self._headers(session_id),
+            )
+            self.assertEqual(job["status"], "completed", job)
+            return job
         return {
             "status": "completed" if repo.get("status") == "indexed" else str(repo.get("status")),
             "repo_id": repo.get("id"),

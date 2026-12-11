@@ -226,22 +226,23 @@ resource "aws_appautoscaling_target" "ecs" {
   }
 }
 
-resource "aws_appautoscaling_policy" "ecs_cpu" {
+resource "aws_appautoscaling_policy" "ecs_alb_request_count" {
   count = var.enable_ecs_service && var.enable_ecs_autoscaling ? 1 : 0
 
-  name               = "${local.name_prefix}-ecs-cpu-target-tracking"
+  name               = "${local.name_prefix}-ecs-alb-request-count-target-tracking"
   policy_type        = "TargetTrackingScaling"
   resource_id        = aws_appautoscaling_target.ecs[0].resource_id
   scalable_dimension = aws_appautoscaling_target.ecs[0].scalable_dimension
   service_namespace  = aws_appautoscaling_target.ecs[0].service_namespace
 
   target_tracking_scaling_policy_configuration {
-    target_value       = var.ecs_cpu_target_value
+    target_value       = var.ecs_alb_request_count_target
     scale_out_cooldown = var.ecs_scale_out_cooldown_seconds
     scale_in_cooldown  = var.ecs_scale_in_cooldown_seconds
 
     predefined_metric_specification {
-      predefined_metric_type = "ECSServiceAverageCPUUtilization"
+      predefined_metric_type = "ALBRequestCountPerTarget"
+      resource_label         = "${aws_lb.internal.arn_suffix}/${aws_lb_target_group.api.arn_suffix}"
     }
   }
 }

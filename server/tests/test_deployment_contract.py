@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -51,6 +52,7 @@ class DeploymentContractTests(unittest.TestCase):
         tf_text = "\n".join(
             path.read_text(encoding="utf-8") for path in sorted(tf_dir.glob("*.tf"))
         )
+        variables_text = (tf_dir / "variables.tf").read_text(encoding="utf-8")
 
         self.assertIn('resource "aws_cloudfront_vpc_origin" "alb"', tf_text)
         self.assertIn('resource "aws_cloudfront_distribution" "api"', tf_text)
@@ -66,7 +68,47 @@ class DeploymentContractTests(unittest.TestCase):
         self.assertIn("deployment_minimum_healthy_percent = var.ecs_deployment_minimum_healthy_percent", tf_text)
         self.assertIn("deployment_maximum_percent         = var.ecs_deployment_maximum_percent", tf_text)
         self.assertIn('resource "aws_appautoscaling_target" "ecs"', tf_text)
-        self.assertIn('resource "aws_appautoscaling_policy" "ecs_cpu"', tf_text)
+        self.assertIn(
+            'resource "aws_appautoscaling_policy" "ecs_alb_request_count"', tf_text
+        )
+        self.assertIn('predefined_metric_type = "ALBRequestCountPerTarget"', tf_text)
+        self.assertIn(
+            'resource_label         = "${aws_lb.internal.arn_suffix}/${aws_lb_target_group.api.arn_suffix}"',
+            tf_text,
+        )
+        self.assertIn("target_value       = var.ecs_alb_request_count_target", tf_text)
+        self.assertIn("count = var.enable_ecs_service && var.enable_ecs_autoscaling ? 1 : 0", tf_text)
+        self.assertIn("max_capacity       = var.ecs_max_capacity", tf_text)
+        self.assertIn("min_capacity       = var.ecs_min_capacity", tf_text)
+        self.assertIn("scale_out_cooldown = var.ecs_scale_out_cooldown_seconds", tf_text)
+        self.assertIn("scale_in_cooldown  = var.ecs_scale_in_cooldown_seconds", tf_text)
+        self.assertRegex(
+            variables_text,
+            r'variable "enable_ecs_autoscaling" \{(?s:.*?)default\s+= false',
+        )
+        self.assertRegex(
+            variables_text,
+            r'variable "ecs_min_capacity" \{(?s:.*?)default\s+= 1(?s:.*?)'
+            r'var\.ecs_min_capacity >= 1 && var\.ecs_min_capacity <= 10',
+        )
+        self.assertRegex(
+            variables_text,
+            r'variable "ecs_max_capacity" \{(?s:.*?)default\s+= 3(?s:.*?)'
+            r'var\.ecs_max_capacity >= 1 && var\.ecs_max_capacity <= 10',
+        )
+        self.assertRegex(
+            variables_text,
+            r'variable "ecs_alb_request_count_target" \{(?s:.*?)default\s+= 100',
+        )
+        self.assertRegex(
+            variables_text,
+            r'variable "ecs_scale_out_cooldown_seconds" \{(?s:.*?)default\s+= 120',
+        )
+        self.assertRegex(
+            variables_text,
+            r'variable "ecs_scale_in_cooldown_seconds" \{(?s:.*?)default\s+= 300',
+        )
+        self.assertNotIn('resource "aws_appautoscaling_policy" "ecs_cpu"', tf_text)
         self.assertIn('resource "aws_appautoscaling_target" "sagemaker"', tf_text)
         self.assertIn('resource "aws_appautoscaling_policy" "sagemaker"', tf_text)
         self.assertIn("enable_ecs_multi_replica", tf_text)

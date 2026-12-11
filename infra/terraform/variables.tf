@@ -184,21 +184,21 @@ variable "ecs_max_capacity" {
   }
 }
 
-variable "ecs_cpu_target_value" {
-  description = "Target average ECS service CPU utilization percentage for TargetTrackingScaling."
+variable "ecs_alb_request_count_target" {
+  description = "Target ALB requests per target per minute for ECS TargetTrackingScaling."
   type        = number
-  default     = 60
+  default     = 100
 
   validation {
-    condition     = var.ecs_cpu_target_value >= 10 && var.ecs_cpu_target_value <= 90
-    error_message = "ecs_cpu_target_value must be between 10 and 90."
+    condition     = var.ecs_alb_request_count_target > 0
+    error_message = "ecs_alb_request_count_target must be greater than zero."
   }
 }
 
 variable "ecs_scale_out_cooldown_seconds" {
   description = "ECS scale-out cooldown in seconds."
   type        = number
-  default     = 60
+  default     = 120
 
   validation {
     condition     = var.ecs_scale_out_cooldown_seconds >= 0
