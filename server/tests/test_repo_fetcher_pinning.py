@@ -33,10 +33,19 @@ class RepoFetcherPinningTests(unittest.TestCase):
             subprocess.run(["git", "-C", str(work), "add", "."], check=True, env=env)
             subprocess.run(["git", "-C", str(work), "commit", "-m", "one"], check=True, env=env, capture_output=True)
             first = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
-            subprocess.run(["git", "-C", str(work), "tag", "light-v1"], check=True)
-            subprocess.run(["git", "-C", str(work), "tag", "-a", "annotated-v1", "-m", "tag"], check=True)
+            subprocess.run(["git", "-C", str(work), "tag", "light-v1"], check=True, env=env)
+            subprocess.run(
+                ["git", "-C", str(work), "tag", "-a", "annotated-v1", "-m", "tag"],
+                check=True,
+                env=env,
+            )
             subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(origin)], check=True)
             subprocess.run(["git", "-C", str(work), "push", "origin", "main", "--tags"], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(origin), "symbolic-ref", "HEAD", "refs/heads/main"],
+                check=True,
+                capture_output=True,
+            )
 
             class LocalFetcher(RepoFetcher):
                 def parse_github_url(self, github_url):
@@ -53,7 +62,13 @@ class RepoFetcherPinningTests(unittest.TestCase):
                 f"https://github.com/example/project/tree/{first}",
             ]
             resolved = [fetcher.resolve_remote_revision(url) for url in refs]
-            self.assertEqual({item["source_revision"] for item in resolved}, {first})
+            revisions_by_ref = {
+                ref: item.get("source_revision") for ref, item in zip(refs, resolved)
+            }
+            self.assertEqual(
+                list(revisions_by_ref.values()), [first] * len(refs),
+                f"Git references did not resolve to commit {first}: {revisions_by_ref}",
+            )
 
             # Move the branch after resolution. Cloning remains pinned to the
             # earlier SHA returned for the URL.

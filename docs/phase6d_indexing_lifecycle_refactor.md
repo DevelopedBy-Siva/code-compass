@@ -3,7 +3,7 @@
 - **Date**: 2026-12-10 (America/Phoenix)
 - **Scope**: Local indexing lifecycle and Git revision correctness refactor.
 - **Production state**: Not changed. No production Redis, Qdrant, S3, AWS, ECS, SageMaker, Terraform, or container registry operation was performed.
-- **Implementation status**: Requested local validation is complete in the `cc` Conda environment with Docker Desktop. All Redis 7.4.8 tests, the deterministic independent-process race, the full backend suite, CPU image checks, and CPU smoke passed. No implementation changes were needed during validation; the regression tests were strengthened to assert both joined sessions query the same generation and to cover legacy-key reuse and ownership renewal.
+- **Implementation status**: Requested local validation is complete in the `cc` Conda environment with Docker Desktop. All Redis 7.4.8 tests, the deterministic independent-process race, the full backend suite, CPU image checks, and CPU smoke passed. No implementation changes were needed during validation; regression fixtures now cover both joined-session queries, legacy-key reuse, ownership renewal, deterministic annotated tags, and explicit default-branch setup.
 
 ## 1. Confirmed root causes
 
@@ -120,6 +120,8 @@ No fallback flag keeps the old job lifecycle active. Session state, local future
 - Real Redis 7.4.8 owner tests cover create/join, wrong-token mutation rejection, expiration recovery, and rejection of an old owner's terminal update. Renewal mutations while queued and while indexing advance the authoritative expiration with the current owner token.
 - A legacy snapshot regression seeds a complete generation under `github:example/sample-repo@main`, then verifies a canonical-key request reuses that exact generation without another embedding pass. Existing revision-isolation, incremental reuse, and manifest fallback tests also pass.
 - Local Git fixtures cover default and explicit branch references, lightweight and annotated tags, commit URLs, tag/commit SHA equivalence, and movement of a branch after resolution followed by checkout of the original pinned commit.
+- The Git pinning suite passes with global Git configuration disabled; fixture author/committer identity is supplied explicitly for commits and annotated tags.
+- Linux reproduction identified the prior CI failure: the bare test remote was initialized with Git's Linux default `HEAD` at `refs/heads/master`, then only `main` was pushed. Because `master` remained unborn, `git ls-remote --symref <remote> HEAD` returned no commit SHA. The URL with no explicit branch (`https://github.com/example/project`) therefore resolved to `None`; explicit `main`, lightweight tag, annotated tag, and commit SHA references resolved correctly. This was a fixture setup defect, not a production resolver defect. The fixture now points bare `HEAD` at `refs/heads/main` after pushing, and the assertion reports each ref URL alongside its resolved SHA.
 - Existing direct `index_repository` callers now pass through the same reservation path before execution. Existing cross-replica, incremental, outage, S3, immutable-generation, and session tests remain in place with assertions updated for the new lifecycle.
 
 The exact reservation-to-worker-start race ran against real Redis 7.4.8 through two independent API processes. No test in the Redis integration class was skipped.
@@ -130,7 +132,9 @@ The exact reservation-to-worker-start race ran against real Redis 7.4.8 through 
 | --- | --- |
 | Python compile check (`server/src`, `server/server_app.py`, `server/tests`) | Passed in `cc` |
 | Full backend test suite (`server/tests`) | Passed: 156 passed, 23 subtests passed; no failures or skips; 17 warnings |
+| CI-equivalent `python -m unittest discover -s tests -v` with global Git config disabled | Passed: 156 tests, `OK` |
 | Real Redis 7.4.8 integration suite | Passed: 4 passed, 0 skipped |
+| Git revision pinning suite in Linux Docker with global Git config disabled | Passed: 3 passed; default-branch fixture reproduced before the fix and passed after explicit remote `HEAD` setup |
 | Deterministic two-process pause-and-join race | Passed: queued polling did not mutate authoritative job fields; one embedding execution, one ready Qdrant generation, two S3 objects; both sessions queried the same generation |
 | Ownership expiration, stale-owner fencing, and renewal | Passed against real Redis 7.4.8; expiry recovery and stale mutation rejection passed, and queued/indexing renewal advanced expiry |
 | Canonical repository key, commit isolation, incremental reuse, legacy snapshot | Passed: revision/config/repository identities remain isolated; incremental reuse tests passed; legacy-key snapshot was reused without re-embedding |
@@ -166,4 +170,4 @@ This report authorizes no deployment. After code review and local validation:
 
 The refactor adds one atomic create-or-join job operation, one owner-fenced mutation operation, exact Git SHA checkout, legacy snapshot-key lookup, and deterministic race/reference regression coverage. It removes the independent reservation and worker-lease coordination and the process-local abandoned-job decision path.
 
-**Net change:** 8 implementation/test files modified, plus this report, with 846 added and 937 removed lines in the code/test diff at final review. Validation added focused ownership, pause-and-join query, and legacy-key regression assertions; the key implementation reduction is from multiple mutable job authorities to one authoritative Redis record.
+**Net change:** 8 implementation/test files modified, plus this report, with 846 added and 937 removed lines in the code/test diff before the final test-fixture portability adjustment. Validation added focused ownership, pause-and-join query, and legacy-key regression assertions; the key implementation reduction is from multiple mutable job authorities to one authoritative Redis record.
