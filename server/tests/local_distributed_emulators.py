@@ -487,6 +487,68 @@ class LocalRedisServer:
                 self._data[cur_key] = (str(nxt).encode("utf-8"), exp)
                 self._bump_version(cur_key)
                 return 1
+            if "payload.owner_expires_at = now_s + tonumber(ARGV[3])" in script:
+                import json
+
+                identity_key = keys[0]
+                payload_raw, job_ttl, owner_ttl, reuse_completed, prefix, source_revision, config_sig = argv
+                now = time.time()
+                self._purge_if_expired(identity_key)
+                current_id_entry = self._data.get(identity_key)
+                if current_id_entry is not None:
+                    current_id = current_id_entry[0].decode("utf-8")
+                    current_key = prefix + current_id
+                    self._purge_if_expired(current_key)
+                    current_entry = self._data.get(current_key)
+                    if current_entry is not None:
+                        current = json.loads(current_entry[0].decode("utf-8"))
+                        active = current.get("status") in {"queued", "indexing"} and float(current.get("owner_expires_at") or 0) > now
+                        reusable = (reuse_completed == "1" and current.get("status") == "completed"
+                                    and current.get("cache_generation")
+                                    and current.get("source_revision") == source_revision
+                                    and current.get("index_config_signature") == config_sig)
+                        if active or reusable:
+                            incoming = json.loads(payload_raw)
+                            current["session_hashes"] = sorted(set(current.get("session_hashes", [])) | set(incoming.get("session_hashes", [])))
+                            if active:
+                                self._data[current_key] = (json.dumps(current, separators=(",", ":")).encode(), now + float(job_ttl))
+                                self._bump_version(current_key)
+                            return [0, json.dumps(current, separators=(",", ":")).encode()]
+                payload = json.loads(payload_raw)
+                payload.setdefault("created_at", str(now))
+                payload["updated_at"] = str(now)
+                payload["owner_expires_at"] = now + float(owner_ttl)
+                encoded = json.dumps(payload, separators=(",", ":")).encode()
+                self._data[prefix + payload["job_id"]] = (encoded, now + float(job_ttl))
+                self._bump_version(prefix + payload["job_id"])
+                self._data[identity_key] = (str(payload["job_id"]).encode(), now + float(job_ttl))
+                self._bump_version(identity_key)
+                return [1, encoded]
+            if "job.owner_expires_at = now_s + tonumber(ARGV[5])" in script:
+                import json
+
+                job_key = keys[0]
+                job_id, owner_token, updates_raw, renew_mode, renew_ttl, job_ttl = argv
+                now = time.time()
+                self._purge_if_expired(job_key)
+                current_entry = self._data.get(job_key)
+                if current_entry is None:
+                    return [0, b""]
+                job = json.loads(current_entry[0].decode("utf-8"))
+                if (job.get("job_id") != job_id or job.get("owner_token") != owner_token
+                        or float(job.get("owner_expires_at") or 0) <= now
+                        or job.get("status") not in {"queued", "indexing"}):
+                    return [0, current_entry[0]]
+                job.update(json.loads(updates_raw))
+                job["updated_at"] = str(now)
+                if renew_mode == "renew":
+                    job["owner_expires_at"] = now + float(renew_ttl)
+                if job.get("status") in {"completed", "failed", "interrupted"}:
+                    job["owner_expires_at"] = 0
+                encoded = json.dumps(job, separators=(",", ":")).encode()
+                self._data[job_key] = (encoded, now + float(job_ttl))
+                self._bump_version(job_key)
+                return [1, encoded]
             return RuntimeError("ERR unsupported test Lua script")
         return RuntimeError(f"ERR unsupported test command '{op}'")
 

@@ -573,66 +573,32 @@ class TestPhase5ComponentInvariants(unittest.TestCase):
         self.assertIn("gen-A", ready_gens)
         self.assertIn("gen-B", ready_gens)
 
-    def test_interrupted_indexing_stale_worker_and_lease_fencing(self) -> None:
-        from src.config import Settings
-        from src.rag_system import CodebaseRAGSystem
-
+    def test_interrupted_indexing_stale_worker_and_job_owner_fencing(self) -> None:
         rc = RedisCache(
             redis_url=self.redis.url,
-            key_prefix="cc:t5:lease",
+            key_prefix="cc:t5:job-owner",
             session_ttl_seconds=3600,
             session_max_lifetime_seconds=86400,
         )
         self.addCleanup(rc.close)
 
-        # Acquire indexing lease for worker A, attempt hijack by worker B, renew by A, release with wrong token fails
-        self.assertTrue(rc.acquire_indexing_lease("owner/repo", "worker-A-token", ttl_seconds=30))
-        self.assertFalse(rc.acquire_indexing_lease("owner/repo", "worker-B-token", ttl_seconds=30))
-        self.assertFalse(rc.renew_indexing_lease("owner/repo", "worker-B-token", ttl_seconds=30))
-        self.assertTrue(rc.renew_indexing_lease("owner/repo", "worker-A-token", ttl_seconds=30))
-        # Wrong owner release must leave worker A's lease intact; right owner release frees it
-        rc.release_indexing_lease("owner/repo", "worker-B-token")
-        self.assertFalse(rc.acquire_indexing_lease("owner/repo", "worker-C-token", ttl_seconds=30))
-        self.assertTrue(rc.release_indexing_lease("owner/repo", "worker-A-token"))
-        self.assertTrue(rc.acquire_indexing_lease("owner/repo", "worker-C-token", ttl_seconds=30))
-
-        # Stale worker record from an exited process_instance_id triggers interrupted recovery instead of hanging
-        from dataclasses import replace as dc_replace
-
-        inf = LocalInferenceServer(dim=64)
-        self.addCleanup(inf.close)
-        base_settings = Settings.from_env(require_external_services=False)
-        rag = CodebaseRAGSystem(
-            settings=dc_replace(
-                base_settings,
-                app_env="test",
-                inference_mode="http",
-                inference_service_url=inf.url,
-                qdrant_url=self.qdrant.url,
-                qdrant_collection="phase5_stale_worker",
-                redis_url=self.redis.url,
-                redis_key_prefix="cc:t5:lease",
-                repo_cache_dir=str(self.temp_dir / "repos"),
-            )
-        )
-        self.addCleanup(rag.close)
-        stale_job = {
-            "job_id": "stale-job-1",
-            "repository_key": "owner/repo",
-            "status": "indexing",
-            "process_instance_id": "dead-worker-pid-999",
-            "updated_at": __import__("datetime").datetime.utcnow().isoformat(),
-        }
-        rc.set_indexing_job("owner/repo", stale_job)
-        # Missing lease + dead worker -> _is_remote_job_active returns False so new indexing safely recovers/retries!
-        self.assertFalse(rag._is_remote_job_active(stale_job, "owner/repo"))
-        # Citation-completeness guard skips local hydration ONLY when full usable chunk fields are cached
-        self.assertTrue(
-            rag._is_usable_cached_retrieval(
-                {"final_sources": [{"id": "1", "file_path": "a.py", "line_start": 1, "line_end": 2, "content": "x"}]}
-            )
-        )
-        self.assertFalse(rag._is_usable_cached_retrieval({"final_sources": [{"id": "1", "file_path": "a.py"}]}))
+        identity = {"repository_key": "owner/repo", "source_revision": "a" * 40,
+                    "index_config_signature": "cfg", "reindex_requested": True}
+        owner, old = rc.create_or_join_indexing_job(identity, {
+            "job_id": "old", "owner_token": "worker-A-token", "repository_key": "owner/repo",
+            "source_revision": "a" * 40, "index_config_signature": "cfg", "status": "queued",
+        }, ownership_ttl_seconds=1)
+        self.assertTrue(owner)
+        self.assertIsNone(rc.mutate_owned_indexing_job("old", "wrong-token", {"status": "failed"}))
+        time.sleep(1.1)
+        new_owner, current = rc.create_or_join_indexing_job(identity, {
+            "job_id": "new", "owner_token": "worker-B-token", "repository_key": "owner/repo",
+            "source_revision": "a" * 40, "index_config_signature": "cfg", "status": "queued",
+        }, ownership_ttl_seconds=30)
+        self.assertTrue(new_owner)
+        self.assertEqual(current["job_id"], "new")
+        self.assertIsNone(rc.mutate_owned_indexing_job("old", "worker-A-token", {"status": "completed"}))
+        self.assertEqual(rc.get_indexing_job_by_id("new")["status"], "queued")
 
     def test_phase6a_auto_cleanup_disabled_stale_worker_guard_and_lazy_s3_repair(self) -> None:
         from dataclasses import replace as dc_replace

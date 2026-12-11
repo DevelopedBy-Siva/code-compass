@@ -7,6 +7,7 @@ if Docker / Redis 7.4.8 is unavailable in the current runner.
 
 from __future__ import annotations
 
+import json
 import shutil
 import socket
 import subprocess
@@ -33,6 +34,7 @@ from src.redis_cache import RedisCache, RedisUnavailableError  # noqa: E402
 from tests.local_distributed_emulators import (  # noqa: E402
     LocalInferenceServer,
     LocalQdrantServer,
+    LocalS3Server,
 )
 from tests.test_distributed_phase5 import _ReplicaProcess  # noqa: E402
 
@@ -67,14 +69,14 @@ def _reserve_job_process(redis_url: str, identity: dict, job_id: str, session_ha
         payload = {
             "job_id": job_id,
             "repository_key": identity["repository_key"],
-            "process_instance_id": f"proc-{job_id}",
+            "owner_token": f"owner-{job_id}",
             "session_hashes": [session_hash],
             "status": "queued",
+            "source_revision": identity["source_revision"],
             "target_revision": identity["source_revision"],
             "index_config_signature": identity["index_config_signature"],
-            "reservation_key": client._job_reservation_key(identity),
         }
-        owner, shared = client.reserve_indexing_job(identity, identity["repository_key"], payload)
+        owner, shared = client.create_or_join_indexing_job(identity, payload)
         output.put((owner, shared["job_id"]))
     finally:
         client.close()
@@ -195,16 +197,36 @@ class TestRealRedis748Validation(unittest.TestCase):
         self.assertGreater(ttl_remaining, 0)
         self.assertLessEqual(ttl_remaining, 90)
 
-        # 4. Lua indexing lease acquire/renew/release fencing
-        self.assertTrue(rc_a.acquire_indexing_lease("owner/repo", "tok-a", ttl_seconds=45))
-        self.assertFalse(rc_b.acquire_indexing_lease("owner/repo", "tok-b", ttl_seconds=45))
-        self.assertEqual(rc_b.get_indexing_lease_owner("owner/repo"), "tok-a")
-        self.assertFalse(rc_b.renew_indexing_lease("owner/repo", "tok-b", ttl_seconds=45))
-        self.assertTrue(rc_a.renew_indexing_lease("owner/repo", "tok-a", ttl_seconds=60))
-        rc_b.release_indexing_lease("owner/repo", "tok-b")
-        self.assertEqual(rc_a.get_indexing_lease_owner("owner/repo"), "tok-a")
-        rc_a.release_indexing_lease("owner/repo", "tok-a")
-        self.assertIsNone(rc_b.get_indexing_lease_owner("owner/repo"))
+        # 4. One job record owns status and its expiration token fences all mutations.
+        identity = {"repository_key": "owner/repo", "source_revision": "a" * 40,
+                    "index_config_signature": "cfg", "reindex_requested": True}
+        owner, job = rc_a.create_or_join_indexing_job(identity, {
+            "job_id": "owned-job", "repository_key": "owner/repo", "source_revision": "a" * 40,
+            "index_config_signature": "cfg", "owner_token": "tok-a", "status": "queued",
+        }, ownership_ttl_seconds=45)
+        self.assertTrue(owner)
+        joiner, shared = rc_b.create_or_join_indexing_job(identity, {
+            "job_id": "wrong-job", "repository_key": "owner/repo", "source_revision": "a" * 40,
+            "index_config_signature": "cfg", "owner_token": "tok-b", "status": "queued",
+        }, ownership_ttl_seconds=45)
+        self.assertFalse(joiner)
+        self.assertEqual(shared["job_id"], "owned-job")
+        self.assertIsNone(rc_b.mutate_owned_indexing_job("owned-job", "tok-b", {"status": "failed"}))
+        queued_expiry = float(shared["owner_expires_at"])
+        queued_renewed = rc_a.mutate_owned_indexing_job(
+            "owned-job", "tok-a", {"progress": 1}, renew_seconds=60
+        )
+        self.assertIsNotNone(queued_renewed)
+        self.assertEqual(queued_renewed["status"], "queued")
+        self.assertGreater(float(queued_renewed["owner_expires_at"]), queued_expiry)
+        indexing_renewed = rc_a.mutate_owned_indexing_job(
+            "owned-job", "tok-a", {"status": "indexing", "progress": 2}, renew_seconds=90
+        )
+        self.assertIsNotNone(indexing_renewed)
+        self.assertGreater(
+            float(indexing_renewed["owner_expires_at"]),
+            float(queued_renewed["owner_expires_at"]),
+        )
 
         # 5. Atomic shared Lua sliding-window rate limit across two clients
         allowed = [
@@ -341,17 +363,18 @@ class TestRealRedis748Validation(unittest.TestCase):
                 self.assertIsNotNone(persisted)
                 self.assertEqual(len(persisted.get("session_hashes", [])), count)
                 self.assertEqual(sum(1 for owner, _ in results if owner), 1)
-                shared.set_indexing_job(
-                    identity["repository_key"],
-                    {**persisted, "status": "completed", "phase": "completed"},
+                shared.mutate_owned_indexing_job(
+                    results[0][1], persisted["owner_token"],
+                    {"status": "completed", "phase": "completed", "cache_generation": "gen-1"},
                 )
                 completed = shared.get_indexing_job_by_id(results[0][1])
                 self.assertEqual(completed["status"], "completed")
                 self.assertEqual(len(completed.get("session_hashes", [])), count)
-                new_owner, new_job = shared.reserve_indexing_job(
-                    identity,
-                    identity["repository_key"],
-                    {"job_id": f"after-completion-{count}", "status": "queued", "session_hashes": []},
+                new_owner, new_job = shared.create_or_join_indexing_job(
+                    identity, {"job_id": f"after-completion-{count}", "owner_token": "new-owner",
+                              "source_revision": identity["source_revision"],
+                              "index_config_signature": identity["index_config_signature"],
+                              "status": "queued", "session_hashes": []},
                 )
                 self.assertTrue(new_owner)
                 self.assertEqual(new_job["job_id"], f"after-completion-{count}")
@@ -372,10 +395,11 @@ class TestRealRedis748Validation(unittest.TestCase):
                 ("configuration", {"index_config_signature": "config-v2"}),
             ):
                 identity = {**base, **change, "case": suffix}
-                owner, job = independent.reserve_indexing_job(
-                    identity,
-                    identity["repository_key"],
-                    {"job_id": f"independent-{suffix}", "status": "queued", "session_hashes": []},
+                owner, job = independent.create_or_join_indexing_job(
+                    identity, {"job_id": f"independent-{suffix}", "owner_token": "owner",
+                              "source_revision": identity["source_revision"],
+                              "index_config_signature": identity["index_config_signature"],
+                              "status": "queued", "session_hashes": []},
                 )
                 self.assertTrue(owner)
                 self.assertEqual(job["job_id"], f"independent-{suffix}")
@@ -385,7 +409,7 @@ class TestRealRedis748Validation(unittest.TestCase):
         short = RedisCache(
             redis_url=self.redis_url,
             key_prefix=f"cc:p6c:abandoned:{time.time_ns()}",
-            job_ttl_seconds=1,
+            job_ttl_seconds=10,
         )
         try:
             identity = {
@@ -394,20 +418,23 @@ class TestRealRedis748Validation(unittest.TestCase):
                 "index_config_signature": "config-v1",
                 "reindex_requested": False,
             }
-            owner, _ = short.reserve_indexing_job(
-                identity,
-                identity["repository_key"],
-                {"job_id": "abandoned-first", "status": "queued", "session_hashes": []},
+            owner, first = short.create_or_join_indexing_job(
+                identity, {"job_id": "abandoned-first", "owner_token": "old-owner",
+                           "source_revision": identity["source_revision"],
+                           "index_config_signature": identity["index_config_signature"],
+                           "status": "queued", "session_hashes": []}, ownership_ttl_seconds=1,
             )
             self.assertTrue(owner)
             time.sleep(1.1)
-            recovered_owner, recovered = short.reserve_indexing_job(
-                identity,
-                identity["repository_key"],
-                {"job_id": "abandoned-recovered", "status": "queued", "session_hashes": []},
+            recovered_owner, recovered = short.create_or_join_indexing_job(
+                identity, {"job_id": "abandoned-recovered", "owner_token": "new-owner",
+                           "source_revision": identity["source_revision"],
+                           "index_config_signature": identity["index_config_signature"],
+                           "status": "queued", "session_hashes": []}, ownership_ttl_seconds=30,
             )
             self.assertTrue(recovered_owner)
             self.assertEqual(recovered["job_id"], "abandoned-recovered")
+            self.assertIsNone(short.mutate_owned_indexing_job("abandoned-first", "old-owner", {"status": "completed"}))
         finally:
             short.close()
 
@@ -417,10 +444,12 @@ class TestRealRedis748Validation(unittest.TestCase):
 
         inference = LocalInferenceServer(dim=64)
         qdrant = LocalQdrantServer()
+        s3 = LocalS3Server()
         tmp = Path(tempfile.mkdtemp(prefix="cc_p6c_two_processes_"))
         self.addCleanup(lambda: shutil.rmtree(tmp, ignore_errors=True))
         self.addCleanup(inference.close)
         self.addCleanup(qdrant.close)
+        self.addCleanup(s3.close)
 
         work = tmp / "work"
         bare = tmp / "phase6corg" / "repo.git"
@@ -439,11 +468,16 @@ class TestRealRedis748Validation(unittest.TestCase):
         )
         subprocess.run(["git", "add", "."], cwd=work, env=git_env, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "init"], cwd=work, env=git_env, check=True, capture_output=True)
+        source_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=work, check=True, capture_output=True, text=True
+        ).stdout.strip()
+        subprocess.run(["git", "tag", "-a", "v1.0", "-m", "annotated fixture"], cwd=work, env=git_env, check=True, capture_output=True)
         subprocess.run(["git", "clone", "--bare", str(work), str(bare)], cwd=tmp, env=git_env, check=True, capture_output=True)
 
         prefix = f"cc:p6c:http:{time.time_ns()}"
         collection = f"p6c_atomic_{time.time_ns()}"
         proxy_secret = "phase6c-corrective-test-secret"
+        start_gate = tmp / "owner-start-gate"
         replicas = []
         try:
             for index in range(2):
@@ -460,8 +494,11 @@ class TestRealRedis748Validation(unittest.TestCase):
                     "REDIS_KEY_PREFIX": prefix,
                     "QDRANT_URL": qdrant.url,
                     "QDRANT_COLLECTION": collection,
-                    "S3_INDEX_ARTIFACTS_ENABLED": "false",
+                    "S3_INDEX_ARTIFACTS_ENABLED": "true",
+                    "S3_INDEX_BUCKET": "phase6d-artifacts",
+                    "S3_ENDPOINT_URL": s3.url,
                     "REPO_CACHE_DIR": str(replica_root / "repos"),
+                    "INDEXING_TEST_OWNER_START_GATE_FILE": str(start_gate),
                     "AWS_ACCESS_KEY_ID": "test",
                     "AWS_SECRET_ACCESS_KEY": "test",
                     "AWS_DEFAULT_REGION": "us-east-2",
@@ -478,25 +515,60 @@ class TestRealRedis748Validation(unittest.TestCase):
                 replicas.append(replica)
                 replica.wait_ready()
 
-            start_barrier = threading.Barrier(2)
-            repo_url = "https://github.com/phase6corg/repo"
+            repo_url = "https://github.com/phase6corg/repo/tree/v1.0"
+            commit_url = f"https://github.com/phase6corg/repo/tree/{source_commit}"
 
-            def submit(index: int):
+            def submit(index: int, source_url: str = repo_url):
                 session = f"phase6c-session-{index}"
-                start_barrier.wait(timeout=10)
                 response = httpx.post(
                     f"{replicas[index].base_url}/api/repos/index",
                     headers={
                         "X-Session-Id": session,
                         "X-Proxy-Secret": proxy_secret,
                     },
-                    json={"github_url": repo_url, "reindex": False},
+                    json={"github_url": source_url, "reindex": False},
                     timeout=20,
                 )
                 return response, session
 
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                submitted = list(pool.map(submit, range(2)))
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                owner_future = pool.submit(submit, 0)
+                entered = Path(f"{start_gate}.entered")
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not entered.exists():
+                    time.sleep(0.01)
+                self.assertTrue(entered.exists(), "Reservation owner did not reach worker-start gate")
+                owner_state = RedisCache(redis_url=self.redis_url, key_prefix=prefix)
+                self.addCleanup(owner_state.close)
+                joined_response, joined_session = submit(1)
+                self.assertEqual(joined_response.status_code, 200, joined_response.text)
+                owner_job = joined_response.json()["job"]
+                job_before_poll = owner_state.get_indexing_job_by_id(owner_job["job_id"])
+                self.assertEqual(job_before_poll["status"], "queued")
+                self.assertTrue(job_before_poll.get("owner_token"))
+                self.assertGreater(float(job_before_poll.get("owner_expires_at") or 0), time.time())
+                polled_job = httpx.get(
+                    f"{replicas[1].base_url}/api/jobs/{owner_job['job_id']}",
+                    headers={"X-Session-Id": joined_session, "X-Proxy-Secret": proxy_secret},
+                    timeout=5,
+                )
+                self.assertEqual(polled_job.status_code, 200, polled_job.text)
+                self.assertEqual(polled_job.json()["status"], "queued")
+                joined_repo_id = joined_response.json()["repo"]["id"]
+                repo_during_gate = httpx.get(
+                    f"{replicas[1].base_url}/api/repos/{joined_repo_id}",
+                    headers={"X-Session-Id": joined_session, "X-Proxy-Secret": proxy_secret},
+                    timeout=5,
+                )
+                self.assertEqual(repo_during_gate.status_code, 200)
+                self.assertEqual(repo_during_gate.json()["status"], "queued")
+                job_after_poll = owner_state.get_indexing_job_by_id(owner_job["job_id"])
+                self.assertEqual(job_after_poll["status"], "queued")
+                self.assertEqual(job_after_poll.get("owner_token"), job_before_poll.get("owner_token"))
+                self.assertEqual(job_after_poll.get("updated_at"), job_before_poll.get("updated_at"))
+                start_gate.touch()
+                owner_response, owner_session = owner_future.result(timeout=20)
+                submitted = [(owner_response, owner_session), (joined_response, joined_session)]
             self.assertEqual([response.status_code for response, _ in submitted], [200, 200])
             job_ids = [response.json()["job"]["job_id"] for response, _ in submitted]
             self.assertEqual(len(set(job_ids)), 1, job_ids)
@@ -522,6 +594,21 @@ class TestRealRedis748Validation(unittest.TestCase):
                 + "\n".join(replica.read_logs() for replica in replicas),
             )
             self.assertEqual(final_status["status"], "completed", final_status)
+            ready_repositories = []
+            for index, (response, session) in enumerate(submitted):
+                repo_id = response.json()["repo"]["id"]
+                ready = httpx.get(
+                    f"{replicas[index].base_url}/api/repos/{repo_id}",
+                    headers={"X-Session-Id": session, "X-Proxy-Secret": proxy_secret},
+                    timeout=5,
+                )
+                self.assertEqual(ready.status_code, 200, ready.text)
+                self.assertEqual(ready.json()["status"], "indexed", ready.json())
+                ready_repositories.append(ready.json())
+            self.assertEqual(
+                {item["cache_generation"] for item in ready_repositories},
+                {final_status["cache_generation"]},
+            )
             self.assertEqual(inference.metrics["embed_batch_calls"], 1)
 
             from src.vector_store import QdrantVectorStore
@@ -531,8 +618,9 @@ class TestRealRedis748Validation(unittest.TestCase):
                 url=qdrant.url,
                 collection_name=collection,
             )
-            generations = vector_store.list_ready_generations("github:phase6corg/repo@main")
+            generations = vector_store.list_ready_generations("github:phase6corg/repo")
             self.assertEqual(len(generations), 1, generations)
+            self.assertEqual(s3.metrics["puts"], 2, s3.metrics)
 
             cached_response = httpx.post(
                 f"{replicas[0].base_url}/api/repos/index",
@@ -540,13 +628,55 @@ class TestRealRedis748Validation(unittest.TestCase):
                     "X-Session-Id": "phase6c-cache-hit-session",
                     "X-Proxy-Secret": proxy_secret,
                 },
-                json={"github_url": repo_url, "reindex": False},
+                json={"github_url": commit_url, "reindex": False},
                 timeout=20,
             )
             self.assertEqual(cached_response.status_code, 200, cached_response.text)
             self.assertEqual(cached_response.json()["repo"]["status"], "indexed")
             self.assertNotIn("job", cached_response.json())
+            self.assertEqual(
+                cached_response.json()["repo"]["cache_generation"],
+                final_status["cache_generation"],
+            )
             self.assertEqual(inference.metrics["embed_batch_calls"], 1)
+
+            # Both independently joined sessions must query through their own API
+            # process and resolve the same generation completed by the owner.
+            query_generations = []
+            for index, (response, session) in enumerate(submitted):
+                query_repo_id = response.json()["repo"]["id"]
+                with httpx.stream(
+                    "POST",
+                    f"{replicas[index].base_url}/api/query/stream",
+                    headers={
+                        "X-Session-Id": session,
+                        "X-Proxy-Secret": proxy_secret,
+                    },
+                    json={
+                        "repo_id": query_repo_id,
+                        "question": "Where is shared_work defined?",
+                        "request_id": f"pause-join-query-{index}",
+                    },
+                    timeout=20,
+                ) as query_response:
+                    self.assertEqual(query_response.status_code, 200)
+                    done_event = None
+                    error_events = []
+                    for line in query_response.iter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        event = json.loads(line[6:])
+                        if event.get("type") == "done":
+                            done_event = event
+                        elif event.get("type") == "error":
+                            error_events.append(event)
+                self.assertFalse(error_events, error_events)
+                self.assertIsNotNone(done_event)
+                self.assertTrue(done_event.get("validated"), done_event)
+                query_generations.append(
+                    (done_event.get("repo") or {}).get("cache_generation")
+                )
+            self.assertEqual(set(query_generations), {final_status["cache_generation"]})
 
             # A completed snapshot does not suppress an explicit reindex, while
             # equivalent forced requests in flight still join one new job.
@@ -590,8 +720,10 @@ class TestRealRedis748Validation(unittest.TestCase):
                 time.sleep(0.1)
             self.assertIsNotNone(forced_status, f"Forced reindex job did not finish: {last_forced_poll}; " + "\n".join(replica.read_logs() for replica in replicas))
             self.assertEqual(forced_status["status"], "completed", forced_status)
-            self.assertEqual(inference.metrics["embed_batch_calls"], 2)
-            generations = vector_store.list_ready_generations("github:phase6corg/repo@main")
+            self.assertEqual(inference.metrics["embed_batch_calls"], 1)
+            self.assertEqual(forced_status["chunks_embedded"], 0)
+            self.assertGreater(forced_status["chunks_reused"], 0)
+            generations = vector_store.list_ready_generations("github:phase6corg/repo")
             self.assertEqual(len(generations), 2, generations)
         finally:
             for replica in replicas:

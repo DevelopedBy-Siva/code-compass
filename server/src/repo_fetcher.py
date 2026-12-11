@@ -167,7 +167,7 @@ class RepoFetcher:
             "repo_url": repo_url,
         }
 
-    def clone_repository(self, github_url: str) -> dict:
+    def clone_repository(self, github_url: str, expected_commit: str | None = None) -> dict:
         info = self.parse_github_url(github_url)
         base_resolved = self.base_dir.resolve()
         target_dir = self.base_dir / info["slug"]
@@ -178,7 +178,8 @@ class RepoFetcher:
             shutil.rmtree(target_dir)
 
         git_env = self._git_env()
-        if re.fullmatch(r"[0-9a-f]{40}", info["branch"], flags=re.IGNORECASE):
+        pinned_commit = (expected_commit or info["branch"]).lower()
+        if re.fullmatch(r"[0-9a-f]{40}", pinned_commit, flags=re.IGNORECASE):
             target_dir.mkdir(parents=True)
             commands = (
                 ["git", "-C", str(target_dir), "init"],
@@ -199,7 +200,7 @@ class RepoFetcher:
                     "--depth",
                     "1",
                     "origin",
-                    info["branch"],
+                    pinned_commit,
                 ],
                 [
                     "git",
@@ -235,13 +236,8 @@ class RepoFetcher:
                 str(target_dir),
             ]
 
-            result = subprocess.run(
-                clone_cmd,
-                capture_output=True,
-                text=True,
-                timeout=self.git_timeout_seconds,
-                env=git_env,
-            )
+            result = subprocess.run(clone_cmd, capture_output=True, text=True,
+                                    timeout=self.git_timeout_seconds, env=git_env)
             if result.returncode != 0 and info["branch"] != "main":
                 info["branch"] = "main"
                 clone_cmd[5] = "main"
@@ -281,11 +277,7 @@ class RepoFetcher:
             if revision_result.returncode == 0
             else None
         )
-        if (
-            re.fullmatch(r"[0-9a-f]{40}", info["branch"], flags=re.IGNORECASE)
-            and source_revision
-            and source_revision.lower() != info["branch"].lower()
-        ):
+        if pinned_commit and re.fullmatch(r"[0-9a-f]{40}", pinned_commit) and source_revision != pinned_commit:
             raise RuntimeError("Checked out revision does not match pinned commit")
         return {
             **info,
@@ -337,6 +329,7 @@ class RepoFetcher:
                     [
                         "git",
                         "ls-remote",
+                        "--refs",
                         "--",
                         info["repo_url"],
                         f"refs/heads/{branch}",
@@ -348,14 +341,25 @@ class RepoFetcher:
                     env=git_env,
                 )
                 if result.returncode == 0:
+                    refs = {}
                     for line in result.stdout.splitlines():
                         parts = line.split("\t", 1)
                         if len(parts) == 2 and parts[0].strip():
-                            return {
-                                **info,
-                                "source_revision": parts[0].strip().lower(),
-                                "resolved_remote": True,
-                            }
+                            refs[parts[1].strip()] = parts[0].strip().lower()
+                    source_revision = refs.get(f"refs/heads/{branch}") or refs.get(f"refs/tags/{branch}")
+                    if source_revision and f"refs/tags/{branch}" in refs:
+                        peeled = subprocess.run(
+                            ["git", "ls-remote", "--", info["repo_url"], f"refs/tags/{branch}^{{}}"],
+                            capture_output=True, text=True, timeout=15, env=git_env,
+                        )
+                        if peeled.returncode == 0:
+                            for line in peeled.stdout.splitlines():
+                                parts = line.split("\t", 1)
+                                if len(parts) == 2 and parts[1].strip() == f"refs/tags/{branch}^{{}}":
+                                    source_revision = parts[0].strip().lower()
+                                    break
+                    if source_revision:
+                        return {**info, "source_revision": source_revision, "resolved_remote": True}
             else:
                 result = subprocess.run(
                     ["git", "ls-remote", "--symref", "--", info["repo_url"], "HEAD"],

@@ -390,7 +390,6 @@ class CodebaseRAGSystem:
         self._repo_path_indexes: Dict[int, tuple[int, "_RepoPathIndex"]] = {}
         self.cancelled_repo_ids = set()
         self.index_locks: Dict[str, Lock] = {}
-        self._process_instance_id = str(uuid4())
         self._active_jobs: Dict[str, dict] = {}
         self.jobs: Dict[str, dict] = {}
         self._retrieval_executor = ThreadPoolExecutor(
@@ -483,7 +482,7 @@ class CodebaseRAGSystem:
         )
 
     @staticmethod
-    def _indexing_lease_scope(
+    def _indexing_job_scope(
         repository_key: str,
         source_revision: Optional[str],
         index_config_signature: str,
@@ -518,27 +517,36 @@ class CodebaseRAGSystem:
         repository_key: str,
         target_revision: Optional[str],
         config_sig: str,
+        legacy_repository_keys: tuple[str, ...] = (),
     ) -> tuple[Optional[dict], bool]:
         """Verify committed Qdrant state and check if it matches target commit and config.
 
         Returns (qdrant_summary_or_None, is_exact_unchanged_match).
         """
         cache = getattr(self, "cache", None)
-        cached_meta = cache.get_repo_metadata(repository_key) if cache is not None else None
-        qdrant_summary = self.vector_store.get_repository_index_summary(
-            repository_key,
-            source_revision=target_revision,
-        )
+        qdrant_summary = None
+        storage_key = repository_key
+        cached_meta = None
+        for candidate in (repository_key, *legacy_repository_keys):
+            cached_meta = cache.get_repo_metadata(candidate) if cache is not None else None
+            qdrant_summary = self.vector_store.get_repository_index_summary(
+                candidate, source_revision=target_revision,
+            )
+            if qdrant_summary is not None:
+                storage_key = candidate
+                break
         if qdrant_summary is None:
             if cached_meta is not None and cache is not None:
                 cache.delete_repo_metadata(repository_key)
             return None, False
 
+        qdrant_summary["storage_repository_key"] = storage_key
+
         if cache is not None and (
             cached_meta is None
             or cached_meta.get("cache_generation") != qdrant_summary.get("cache_generation")
         ):
-            cache.set_repo_metadata(repository_key, qdrant_summary)
+            cache.set_repo_metadata(storage_key, qdrant_summary)
 
         existing_sig = qdrant_summary.get("index_config_signature")
         config_compatible = (not existing_sig) or (existing_sig == config_sig)
@@ -743,9 +751,6 @@ class CodebaseRAGSystem:
             "reindex_requested": bool(repo.reindex_requested),
             "indexing_mode": repo.indexing_mode,
             "job_id": repo.job_id,
-            "status": repo.status,
-            "error_message": repo.error_message,
-            "last_index_error": repo.last_index_error,
             "file_count": int(repo.file_count),
             "chunk_count": int(repo.chunk_count),
             "indexed_at": repo.indexed_at.isoformat() if repo.indexed_at else None,
@@ -770,8 +775,11 @@ class CodebaseRAGSystem:
             source_revision=rec.get("source_revision") or None,
             cache_hit=bool(rec.get("cache_hit", False)),
             reindex_requested=bool(rec.get("reindex_requested", False)),
-            status=str(rec.get("status") or "queued"),
-            error_message=rec.get("error_message") or None,
+            status=str(rec.get("status") or (
+                "indexed" if rec.get("cache_generation") else
+                "queued" if rec.get("job_id") else "preparing"
+            )),
+            error_message=None,
             file_count=int(rec.get("file_count") or 0),
             chunk_count=int(rec.get("chunk_count") or 0),
             indexed_at=(
@@ -791,7 +799,7 @@ class CodebaseRAGSystem:
             ),
             job_id=rec.get("job_id") or None,
             indexing_mode=rec.get("indexing_mode") or None,
-            last_index_error=rec.get("last_index_error") or None,
+            last_index_error=None,
         )
 
     def _merge_job_into_repo(self, repo: Repository, job: Optional[dict]) -> bool:
@@ -813,7 +821,7 @@ class CodebaseRAGSystem:
                 repo.reindex_requested = False
                 repo.indexed_at = repo.indexed_at or datetime.utcnow()
                 changed = True
-        elif job_status in {"failed", "interrupted"} and repo.status in {"queued", "indexing"}:
+        elif job_status in {"failed", "interrupted"} and repo.status in {"preparing", "queued", "indexing"}:
             if job.get("preserved_prior_index") and repo.cache_generation:
                 repo.status = "indexed"
                 repo.last_index_error = job.get("error_message")
@@ -823,7 +831,10 @@ class CodebaseRAGSystem:
                 repo.last_index_error = repo.error_message
             repo.reindex_requested = False
             changed = True
-        elif job_status == "indexing" and repo.status == "queued":
+        elif job_status == "queued" and repo.status == "preparing":
+            repo.status = "queued"
+            changed = True
+        elif job_status == "indexing" and repo.status in {"preparing", "queued"}:
             repo.status = "indexing"
             changed = True
         return changed
@@ -868,11 +879,9 @@ class CodebaseRAGSystem:
             if not isinstance(rec, dict) or "id" not in rec:
                 continue
             repo = self._repository_from_session_record(session_key, rec)
-            job_data = None
-            if repo.job_id:
-                job_data = cache.get_indexing_job_by_id(repo.job_id)
-            if job_data is None and repo.repository_key:
-                job_data = cache.get_indexing_job(repo.repository_key)
+            job_data = cache.get_indexing_job_by_id(repo.job_id) if repo.job_id else None
+            if repo.job_id and job_data is None and not repo.cache_generation:
+                repo.status = "preparing"
             if job_data is not None and (
                 not repo.job_id or job_data.get("job_id") == repo.job_id
             ):
@@ -982,6 +991,8 @@ class CodebaseRAGSystem:
                         "name": resolved["repo"],
                         "branch": resolved["branch"],
                         "source_revision": target_revision or existing_rec.get("source_revision"),
+                        "status": "preparing",
+                        "job_id": None,
                         "created_at": existing_rec.get("created_at") or now_iso,
                         "updated_at": now_iso,
                     }
@@ -1041,99 +1052,68 @@ class CodebaseRAGSystem:
                 self.repository_registry[registry_key] = repo.id
             return repo
 
-    def _is_remote_job_active(self, prior_job: Optional[dict], repository_key: str) -> bool:
-        """Determine whether a Redis job entry represents a live worker on another replica."""
-        if not prior_job or prior_job.get("status") not in {"queued", "indexing"}:
-            return False
-        if prior_job.get("process_instance_id") == self._process_instance_id:
-            return False
+    def _record_job_state(
+        self, job_id: str, repository_key: str, *, session_key: Optional[str] = None, **updates
+    ) -> dict:
+        """Apply worker state through the authoritative owner-fenced Redis record."""
+        with self.repo_lock:
+            current = dict(self.jobs.get(job_id) or {"job_id": job_id, "repository_key": repository_key})
+            owner_token = current.get("owner_token")
         cache = getattr(self, "cache", None)
+        updated = None
         if cache is not None and cache.enabled:
-            reservation_key = str(prior_job.get("reservation_key") or "")
-            if reservation_key:
-                try:
-                    reserved_raw = cache._client.get(reservation_key)
-                    if reserved_raw:
-                        if isinstance(reserved_raw, bytes):
-                            reserved_raw = reserved_raw.decode("utf-8")
-                        reserved = json.loads(reserved_raw)
-                        if (
-                            reserved.get("job_id") == prior_job.get("job_id")
-                            and reserved.get("status") in {"queued", "indexing"}
-                        ):
-                            return True
-                except Exception:
-                    return False
-        heartbeat = prior_job.get("heartbeat_at")
-        lease_owner = prior_job.get("lease_owner")
-        if not heartbeat or not lease_owner:
-            return False
-        try:
-            hb_dt = self._parse_cached_datetime(heartbeat)
-            if (datetime.utcnow() - hb_dt).total_seconds() > 90:
+            next_status = updates.get("status", current.get("status", "indexing"))
+            renew_seconds = 90 if next_status in {"queued", "indexing"} else None
+            updated = cache.mutate_owned_indexing_job(
+                job_id, str(owner_token or ""), updates, renew_seconds=renew_seconds
+            )
+            if updated is None and cache.ping():
+                raise RuntimeError("Indexing job ownership expired or was superseded")
+            if updated is not None:
+                current.update(updated)
+            else:
+                # Documented Redis outage mode: continue locally, at-least-once.
+                current.update(updates)
+        else:
+            current.update(updates)
+        current["updated_at"] = datetime.utcnow().isoformat()
+        if session_key:
+            current.setdefault("session_keys", []).append(session_key)
+        if cache is None or not cache.enabled or updated is None:
+            with self.repo_lock:
+                self.jobs[job_id] = current
+        return self._public_job_view(updated or current)
+
+    def _renew_job_ownership(self, job_id: str) -> bool:
+        cache = getattr(self, "cache", None)
+        if cache is None or not cache.enabled:
+            return True
+        with self.repo_lock:
+            job = self.jobs.get(job_id) or {}
+            owner_token = str(job.get("owner_token") or "")
+        renewed = cache.mutate_owned_indexing_job(
+            job_id, owner_token, {}, renew_seconds=90
+        )
+        if renewed is None:
+            if cache.ping():
                 return False
-        except Exception:
-            return False
-        if cache is not None and cache.enabled:
-            try:
-                lease_scope = str(prior_job.get("lease_scope") or repository_key)
-                raw_lease = cache._client.get(cache._lease_key(lease_scope))
-                if raw_lease is None:
-                    return False
-            except Exception:
-                return False
+            return True
         return True
 
-    def _record_job_state(
-        self,
-        job_id: str,
-        repository_key: str,
-        *,
-        session_key: Optional[str] = None,
-        **updates,
-    ) -> dict:
-        now = datetime.utcnow().isoformat()
-        with self.repo_lock:
-            current = dict(
-                self.jobs.get(job_id)
-                or {
-                    "job_id": job_id,
-                    "repository_key": repository_key,
-                    "process_instance_id": self._process_instance_id,
-                    "session_keys": [],
-                    "session_hashes": [],
-                    "created_at": now,
-                }
-            )
-            sessions = set(current.get("session_keys") or ())
-            session_hashes = set(current.get("session_hashes") or ())
-            if session_key:
-                sessions.add(session_key)
-                session_hashes.add(canonical_hash(session_key))
-            current.update(updates)
-            current["session_keys"] = sorted(sessions)
-            current["session_hashes"] = sorted(session_hashes)
-            current["updated_at"] = now
-            self.jobs[job_id] = current
-            snapshot = self._public_job_view(current)
-
-        cache = getattr(self, "cache", None)
-        if cache is not None:
-            redis_payload = {
-                **snapshot,
-                "process_instance_id": self._process_instance_id,
-                "session_hashes": current["session_hashes"],
-            }
-            cache.set_indexing_job(repository_key, redis_payload)
-        return snapshot
+    def _wait_at_test_worker_start_gate(self) -> None:
+        """Deterministic integration-test pause between reservation and scheduling."""
+        gate = os.getenv("INDEXING_TEST_OWNER_START_GATE_FILE", "").strip()
+        if getattr(self, "app_env", "local") != "test" or not gate:
+            return
+        gate_path = Path(gate)
+        Path(f"{gate}.entered").touch()
+        while not gate_path.exists():
+            time.sleep(0.01)
 
     @staticmethod
     def _public_job_view(job: dict) -> dict:
-        return {
-            key: value
-            for key, value in job.items()
-            if key not in {"session_keys", "session_hashes", "process_instance_id"}
-        }
+        return {key: value for key, value in job.items()
+                if key not in {"session_keys", "session_hashes", "owner_token"}}
 
     @staticmethod
     def _sanitize_error_message(exc: Exception) -> str:
@@ -1153,53 +1133,36 @@ class CodebaseRAGSystem:
             return "Failed to clone repository. Verify the URL and branch."
         return "Repository indexing failed."
 
-    def get_job_status(
-        self,
-        job_id: str,
-        session_key: Optional[str] = None,
-    ) -> Optional[dict]:
+    def get_job_status(self, job_id: str, session_key: Optional[str] = None) -> Optional[dict]:
         cache = getattr(self, "cache", None)
-        with self.repo_lock:
-            job = self.jobs.get(job_id)
-            local_owner = (
-                job is not None
-                and job.get("process_instance_id") == self._process_instance_id
-            )
-            if job is not None and (
-                local_owner or cache is None or not cache.enabled
-            ):
-                if session_key is not None:
-                    allowed_sessions = set(job.get("session_keys") or ())
-                    allowed_hashes = set(job.get("session_hashes") or ())
-                    has_matching_repo = any(
-                        r.session_key == session_key and r.job_id == job_id
-                        for r in self.repositories.values()
-                    )
-                    if (
-                        session_key not in allowed_sessions
-                        and canonical_hash(session_key) not in allowed_hashes
-                        and not has_matching_repo
-                    ):
-                        return None
-                return self._public_job_view(job)
-
         if cache is not None and cache.enabled:
             remote_job = cache.get_indexing_job_by_id(job_id)
             if remote_job is None:
+                if cache.ping():
+                    return None
+                with self.repo_lock:
+                    local = self.jobs.get(job_id)
+                    if local is not None and (
+                        session_key is None
+                        or session_key in set(local.get("session_keys") or ())
+                    ):
+                        return self._public_job_view(local)
                 return None
             if session_key is not None:
                 allowed_hashes = set(remote_job.get("session_hashes") or ())
                 if canonical_hash(session_key) not in allowed_hashes:
-                    # Also check Redis session bindings in case the session attached via repo_id
                     _, sess_data = self._sync_session_from_redis(session_key, touch=False)
                     repos_map = (sess_data or {}).get("repos") or {}
-                    if not any(
-                        isinstance(r, dict) and r.get("job_id") == job_id
-                        for r in repos_map.values()
-                    ):
+                    if not any(isinstance(r, dict) and r.get("job_id") == job_id for r in repos_map.values()):
                         return None
             return self._public_job_view(remote_job)
-        return None
+        with self.repo_lock:
+            job = self.jobs.get(job_id)
+            if job is None:
+                return None
+            if session_key is not None and session_key not in set(job.get("session_keys") or ()):
+                return None
+            return self._public_job_view(job)
 
     def get_cache_metrics(self) -> dict:
         cache = getattr(self, "cache", None)
@@ -1231,128 +1194,40 @@ class CodebaseRAGSystem:
         reindex: bool = False,
     ) -> Repository:
         resolved = self.repo_fetcher.resolve_remote_revision(github_url)
+        if not resolved.get("source_revision"):
+            raise ValueError("Could not resolve the requested Git reference to a commit")
         repository_key = self._build_repository_key(resolved)
         registry_key = self._build_registry_key(session_key, repository_key)
         target_revision = resolved.get("source_revision")
         config_sig = self._index_config_signature()
-        active_scope = self._indexing_lease_scope(
-            repository_key, target_revision, config_sig, bool(reindex)
+        legacy_keys = tuple(dict.fromkeys((
+            f"{repository_key}@{str(target_revision).lower()}",
+            f"{repository_key}@{resolved.get('branch')}",
+        )))
+        ready_summary, exact_reuse = self._find_compatible_ready_index(
+            repository_key,
+            target_revision,
+            config_sig,
+            legacy_repository_keys=legacy_keys,
         )
-
-        with self.repo_lock:
-            self._cleanup_expired_sessions()
-            active_job = self._active_jobs.get(active_scope)
-            if (
-                active_job is not None
-                and not active_job["future"].done()
-                and active_job.get("target_revision") == target_revision
-                and active_job.get("index_config_signature") == config_sig
-                and bool(active_job.get("reindex_requested")) == bool(reindex)
-            ):
-                repo = self._allocate_session_repo(
-                    session_key=session_key,
-                    repository_key=repository_key,
-                    github_url=github_url,
-                    resolved=resolved,
-                    target_revision=target_revision,
-                )
-                repo.lease_scope = active_scope
-                with self.repo_lock:
-                    repo.session_expires_at = self._session_expiry()
-                    repo.job_id = active_job["job_id"]
-                    repo.indexing_mode = active_job.get("indexing_mode")
-                    repo.status = "queued"
-                    self._mark_repo_updated(repo)
-                    self.cancelled_repo_ids.discard(repo.id)
-                    active_job["repo_ids"].add(repo.id)
-                self._persist_repo_to_session(session_key, repo)
-                if active_job.get("job_id"):
-                    self._record_job_state(
-                        active_job["job_id"],
-                        repository_key,
-                        session_key=session_key,
-                    )
-                return repo
-
-        cache = getattr(self, "cache", None)
-        if cache is not None:
-            prior_job = cache.get_indexing_job(repository_key)
-            if (
-                prior_job
-                and prior_job.get("status") in {"queued", "indexing"}
-                and prior_job.get("process_instance_id") != self._process_instance_id
-            ):
-                if (
-                    prior_job.get("target_revision") == target_revision
-                    and prior_job.get("index_config_signature") == config_sig
-                    and bool(prior_job.get("reindex_requested")) == bool(reindex)
-                    and self._is_remote_job_active(prior_job, repository_key)
-                ):
-                    remote_job_id = str(prior_job["job_id"])
-                    repo = self._allocate_session_repo(
-                        session_key=session_key,
-                        repository_key=repository_key,
-                        github_url=github_url,
-                        resolved=resolved,
-                        target_revision=target_revision,
-                    )
-                    with self.repo_lock:
-                        repo.session_expires_at = self._session_expiry()
-                        repo.job_id = remote_job_id
-                        repo.lease_scope = str(
-                            prior_job.get("lease_scope")
-                            or self._indexing_lease_scope(
-                                repository_key,
-                                target_revision,
-                                config_sig,
-                                bool(reindex),
-                            )
-                        )
-                        repo.indexing_mode = prior_job.get("indexing_mode")
-                        repo.status = str(prior_job.get("status") or "indexing")
-                        self._mark_repo_updated(repo)
-                        self.cancelled_repo_ids.discard(repo.id)
-                    self._persist_repo_to_session(session_key, repo)
-                    # Attach this session hash to the shared job record
-                    session_hashes = set(prior_job.get("session_hashes") or ())
-                    session_hashes.add(canonical_hash(session_key))
-                    cache.set_indexing_job(
-                        repository_key,
-                        {**prior_job, "session_hashes": sorted(session_hashes)},
-                    )
-                    return repo
-                self._record_job_state(
-                    str(prior_job.get("job_id") or uuid4()),
-                    repository_key,
-                    status="interrupted",
-                    error_message="Previous indexing worker exited before completion",
-                )
-
-        ready_summary = None
-        exact_reuse = False
         reused_snapshot: Optional[LocalRepoSnapshot] = None
-        if not reindex:
-            ready_summary, exact_reuse = self._find_compatible_ready_index(
-                repository_key,
-                target_revision,
-                config_sig,
-            )
-            if exact_reuse and ready_summary is not None:
-                gen = ready_summary.get("cache_generation")
-                if gen:
-                    reg = self._get_local_registry()
-                    with reg.pin_or_hydrate(
-                        repository_key,
-                        gen,
-                        lambda: self._hydrate_snapshot(
-                            repository_key=repository_key,
-                            cache_generation=gen,
-                            source_revision=ready_summary.get("source_revision"),
-                            file_count=int(ready_summary.get("file_count") or 0),
-                            indexed_at=self._parse_cached_datetime(ready_summary.get("indexed_at")),
-                        ),
-                    ) as snap:
-                        reused_snapshot = snap
+        if not reindex and exact_reuse and ready_summary is not None:
+            gen = ready_summary.get("cache_generation")
+            if gen:
+                storage_key = str(ready_summary.get("storage_repository_key") or repository_key)
+                reg = self._get_local_registry()
+                with reg.pin_or_hydrate(
+                    storage_key,
+                    gen,
+                    lambda: self._hydrate_snapshot(
+                        repository_key=storage_key,
+                        cache_generation=gen,
+                        source_revision=ready_summary.get("source_revision"),
+                        file_count=int(ready_summary.get("file_count") or 0),
+                        indexed_at=self._parse_cached_datetime(ready_summary.get("indexed_at")),
+                    ),
+                ) as snap:
+                    reused_snapshot = snap
 
         repo = self._allocate_session_repo(
             session_key=session_key,
@@ -1364,13 +1239,6 @@ class CodebaseRAGSystem:
 
         with self.repo_lock:
             self._cleanup_expired_sessions()
-            if repo.status in {"queued", "indexing"} and repo.job_id and not reindex:
-                # Only short-circuit if this replica or a live remote worker owns that job
-                if active_scope in self._active_jobs:
-                    repo.session_expires_at = self._session_expiry()
-                    self._mark_repo_updated(repo)
-                    return repo
-
             repo.source_url = github_url
             repo.session_key = session_key
             repo.session_expires_at = self._session_expiry()
@@ -1384,12 +1252,12 @@ class CodebaseRAGSystem:
             self.cancelled_repo_ids.discard(repo.id)
 
             repo.reindex_requested = bool(reindex)
-            repo.lease_scope = active_scope
             repo.error_message = None
             repo.last_index_error = None
             self.indexing_progress.pop(repo.id, None)
 
             if reused_snapshot is not None:
+                repo.repository_key = reused_snapshot.repository_key
                 repo.indexing_mode = "reused"
                 repo.job_id = None
                 self._apply_snapshot_to_repo(repo, reused_snapshot, cache_hit=True)
@@ -1403,10 +1271,9 @@ class CodebaseRAGSystem:
                     )
                 )
                 repo.indexing_mode = "incremental" if has_compatible_prior else "full"
-                repo.status = "queued"
+                repo.status = "preparing"
                 repo.cache_hit = False
-                job_id = str(uuid4())
-                repo.job_id = job_id
+                repo.job_id = None
                 if not reindex and repo.cache_generation is None:
                     repo.file_count = 0
                     repo.chunk_count = 0
@@ -1415,151 +1282,145 @@ class CodebaseRAGSystem:
                     self.repo_chunks.pop(repo.id, None)
                     self._repo_path_indexes.pop(repo.id, None)
 
-        self._persist_repo_to_session(session_key, repo)
-
-        if reused_snapshot is None and repo.job_id:
-            self._record_job_state(
-                repo.job_id,
-                repository_key,
-                session_key=repo.session_key,
-                repo_id=repo.id,
-                owner=repo.owner,
-                name=repo.name,
-                branch=repo.branch,
-                target_revision=target_revision,
-                index_config_signature=config_sig,
-                reindex_requested=bool(reindex),
-                lease_scope=repo.lease_scope,
-                indexing_mode=repo.indexing_mode,
-                status="queued",
-                phase="queued",
-                message="Queued for repository indexing",
-            )
+        if reused_snapshot is not None:
+            self._persist_repo_to_session(session_key, repo)
 
         return repo
 
     def submit_indexing_job(self, repo_id: int) -> Optional[dict]:
-        """Submit repository indexing onto the bounded worker pool, preventing duplicates."""
+        """Atomically reserve/join a shared indexing job, then schedule only its owner."""
         with self.repo_lock:
             repo = self.repositories.get(repo_id)
             if repo is None:
                 return None
             if repo.status == "indexed" and not repo.reindex_requested:
                 return None
-
-            index_config_signature = self._index_config_signature()
-            active_scope = getattr(repo, "lease_scope", None) or self._indexing_lease_scope(
-                repo.repository_key,
-                repo.source_revision,
-                index_config_signature,
-                bool(repo.reindex_requested),
-            )
-            repo.lease_scope = active_scope
-            active = self._active_jobs.get(active_scope)
-            if active is not None and not active["future"].done():
-                if (
-                    active.get("target_revision") == repo.source_revision
-                    and active.get("index_config_signature") == index_config_signature
-                    and bool(active.get("reindex_requested")) == bool(repo.reindex_requested)
-                ):
-                    active["repo_ids"].add(repo.id)
-                    repo.job_id = active["job_id"]
-                    repo.indexing_mode = active.get("indexing_mode") or repo.indexing_mode
-                    self._persist_repo_to_session(repo.session_key, repo)
-                    return self._record_job_state(
-                        active["job_id"],
-                        repo.repository_key,
-                        session_key=repo.session_key,
-                    )
-
+            config_sig = self._index_config_signature()
+            identity = {
+                "repository_key": repo.repository_key,
+                "source_revision": repo.source_revision,
+                "index_config_signature": config_sig,
+                "reindex_requested": bool(repo.reindex_requested),
+            }
+            job_id = str(uuid4())
+            owner_token = str(uuid4())
+            payload = {
+                "job_id": job_id,
+                "repository_key": repo.repository_key,
+                "source_revision": repo.source_revision,
+                "target_revision": repo.source_revision,
+                "index_config_signature": config_sig,
+                "reindex_requested": bool(repo.reindex_requested),
+                "indexing_mode": repo.indexing_mode,
+                "owner_token": owner_token,
+                "status": "queued",
+                "phase": "queued",
+                "message": "Queued for repository indexing",
+                "session_hashes": [canonical_hash(repo.session_key)],
+                "created_at": datetime.utcnow().isoformat(),
+            }
             cache = getattr(self, "cache", None)
-            job_id = repo.job_id or str(uuid4())
-            repo.job_id = job_id
-            reservation_owner = True
             if cache is not None and cache.enabled:
-                proposed = cache.get_indexing_job_by_id(job_id) or {
-                    "job_id": job_id,
-                    "repository_key": repo.repository_key,
-                    "process_instance_id": self._process_instance_id,
-                    "session_hashes": [],
-                    "status": "queued",
-                    "phase": "queued",
-                    "target_revision": repo.source_revision,
-                    "index_config_signature": index_config_signature,
-                    "indexing_mode": repo.indexing_mode,
-                    "reindex_requested": bool(repo.reindex_requested),
-                }
-                identity = {
-                    "repository_key": repo.repository_key,
-                    "source_revision": repo.source_revision,
-                    "index_config_signature": index_config_signature,
-                    "reindex_requested": bool(repo.reindex_requested),
-                }
-                proposed.update(
-                    job_id=job_id,
-                    repository_key=repo.repository_key,
-                    process_instance_id=self._process_instance_id,
-                    status="queued",
-                    phase="queued",
-                    target_revision=repo.source_revision,
-                    index_config_signature=identity["index_config_signature"],
-                    indexing_mode=repo.indexing_mode,
-                    reindex_requested=bool(repo.reindex_requested),
-                    lease_scope=repo.lease_scope,
+                owns_job, shared = cache.create_or_join_indexing_job(
+                    identity, payload, reuse_completed=not repo.reindex_requested
                 )
-                proposed["session_hashes"] = sorted(
-                    set(proposed.get("session_hashes") or ())
-                    | {canonical_hash(repo.session_key)}
+            else:
+                scope = f"{repo.repository_key}::{canonical_hash(identity)}"
+                active = self._active_jobs.get(scope)
+                if active is not None and not active["future"].done():
+                    owns_job, shared = False, dict(self.jobs.get(active["job_id"], payload))
+                else:
+                    owns_job, shared = True, payload
+
+            repo.job_id = str(shared["job_id"])
+            repo.status = str(shared.get("status") or "queued")
+            repo.indexing_mode = shared.get("indexing_mode") or repo.indexing_mode
+            repo.source_revision = shared.get("source_revision") or repo.source_revision
+            repo.error_message = shared.get("error_message")
+            if shared.get("status") == "completed":
+                summary, compatible = self._find_compatible_ready_index(
+                    repo.repository_key, repo.source_revision, config_sig
                 )
-                reservation_key = cache._job_reservation_key(identity)
-                proposed["reservation_key"] = reservation_key
-                reservation_owner, shared_job = cache.reserve_indexing_job(
-                    identity, repo.repository_key, proposed
+                verified = bool(
+                    compatible and summary
+                    and summary.get("cache_generation") == shared.get("cache_generation")
+                    and summary.get("source_revision") == repo.source_revision
+                    and int(summary.get("chunk_count") or 0) > 0
                 )
-                repo.job_id = str(shared_job["job_id"])
-                repo.indexing_mode = shared_job.get("indexing_mode") or repo.indexing_mode
-                repo.status = str(shared_job.get("status") or "queued")
-                with self.repo_lock:
-                    self.jobs[repo.job_id] = {
-                        **shared_job,
-                        "session_keys": [repo.session_key],
-                        "session_hashes": list(shared_job.get("session_hashes") or ()),
-                    }
-                index_logger.info(
-                    "%s",
-                    fields(
-                        operation="index_job_reservation",
-                        task_identity=getattr(self, "task_identity", "local"),
-                        job_id=repo.job_id,
-                        reservation_owner=reservation_owner,
-                        repository=f"{repo.owner}/{repo.name}",
-                        target_revision=repo.source_revision,
-                    ),
+                if verified:
+                    self._merge_job_into_repo(repo, shared)
+                    self._persist_repo_to_session(repo.session_key, repo)
+                    return self._public_job_view(shared)
+                # Qdrant is authoritative. Ignore an orphaned completed Redis
+                # result and atomically establish a fresh attempt.
+                payload["job_id"] = str(uuid4())
+                payload["owner_token"] = str(uuid4())
+                owns_job, shared = cache.create_or_join_indexing_job(
+                    identity, payload, reuse_completed=False
                 )
-            repo.job_reservation_owner = reservation_owner
-            if not reservation_owner:
-                self._persist_repo_to_session(repo.session_key, repo)
-                return self.get_job_status(repo.job_id, session_key=repo.session_key)
-            future = self._index_executor.submit(self.index_repository, repo.id)
-            self._active_jobs[active_scope] = {
+                repo.job_id = str(shared["job_id"])
+                repo.status = str(shared.get("status") or "queued")
+
+            self._persist_repo_to_session(repo.session_key, repo)
+            if not owns_job:
+                return self._public_job_view(shared)
+
+            self._wait_at_test_worker_start_gate()
+
+            local_job = {"job_id": repo.job_id, "owner_token": owner_token,
+                         "repository_key": repo.repository_key,
+                         "session_keys": [repo.session_key]}
+            self.jobs[repo.job_id] = local_job
+            scope = f"{repo.repository_key}::{canonical_hash(identity)}"
+            try:
+                future = self._index_executor.submit(self.index_repository, repo.id)
+            except Exception as exc:
+                self._record_job_state(
+                    repo.job_id, repo.repository_key,
+                    status="failed", phase="failed",
+                    error_message=self._sanitize_error_message(exc),
+                )
+                raise
+            self._active_jobs[scope] = {
                 "job_id": repo.job_id,
                 "repository_key": repo.repository_key,
-                "target_revision": repo.source_revision,
-                "index_config_signature": index_config_signature,
-                "reindex_requested": bool(repo.reindex_requested),
-                "lease_scope": repo.lease_scope,
-                "indexing_mode": repo.indexing_mode,
+                "owner_token": owner_token,
                 "future": future,
                 "repo_ids": {repo.id},
             }
-        return self.get_job_status(job_id, session_key=repo.session_key)
+            index_logger.info(
+                "%s",
+                fields(operation="index_job_reservation", task_identity=getattr(self, "task_identity", "local"),
+                       job_id=repo.job_id, reservation_owner=True,
+                       repository=f"{repo.owner}/{repo.name}", target_revision=repo.source_revision),
+            )
+        return self.get_job_status(repo.job_id, session_key=repo.session_key)
 
     def index_repository(self, repo_id: int):
+        # Preserve the synchronous internal entry point while ensuring every
+        # execution still passes through the same atomic reservation protocol.
+        with self.repo_lock:
+            entry_repo = self.repositories.get(repo_id)
+            has_owner = bool(
+                entry_repo and entry_repo.job_id
+                and (self.jobs.get(entry_repo.job_id) or {}).get("owner_token")
+            )
+        if entry_repo is None:
+            return
+        if not has_owner:
+            submitted = self.submit_indexing_job(repo_id)
+            if submitted is None or submitted.get("status") == "completed":
+                return
+            for active in list(self._active_jobs.values()):
+                if active.get("job_id") == submitted.get("job_id"):
+                    active["future"].result()
+                    return
+            return
         with self.repo_lock:
             repo = self.repositories.get(repo_id)
             if repo is None:
                 return
-            active_scope = getattr(repo, "lease_scope", None) or self._indexing_lease_scope(
+            active_scope = self._indexing_job_scope(
                 repo.repository_key,
                 repo.source_revision,
                 self._index_config_signature(),
@@ -1603,13 +1464,16 @@ class CodebaseRAGSystem:
             rel_path = str(file_path.resolve().relative_to(root_resolved))
             file_entries.append((file_path, rel_path))
 
-        ready_summary = None
-        if not repo.reindex_requested:
-            ready_summary, _ = self._find_compatible_ready_index(
-                repository_key,
-                repo.source_revision,
-                config_sig,
-            )
+        legacy_keys = tuple(dict.fromkeys((
+            f"{repository_key}@{str(repo.source_revision or '').lower()}",
+            f"{repository_key}@{repo.branch}",
+        )))
+        ready_summary, _ = self._find_compatible_ready_index(
+            repository_key,
+            repo.source_revision,
+            config_sig,
+            legacy_repository_keys=legacy_keys,
+        )
 
         prev_chunks: List[dict] = []
         can_incremental = bool(
@@ -1620,8 +1484,9 @@ class CodebaseRAGSystem:
             )
         )
         if can_incremental:
+            previous_storage_key = str(ready_summary.get("storage_repository_key") or repository_key)
             prev_chunks = self._load_chunks_for_generation(
-                repository_key,
+                previous_storage_key,
                 generation=ready_summary.get("cache_generation"),
             )
             if not prev_chunks:
@@ -1807,10 +1672,8 @@ class CodebaseRAGSystem:
         generation_activated = False
         job_id = None
         repository_key = None
-        lease_scope = None
-        lease_owner = None
-        lease_acquired = False
-        last_lease_renew = 0.0
+        owner_token = None
+        last_owner_renew = 0.0
         protection_acquired = False
         index_started_at = time.perf_counter()
         timings = {}
@@ -1836,62 +1699,31 @@ class CodebaseRAGSystem:
                 repository_key = repo.repository_key
                 job_id = repo.job_id or str(uuid4())
                 repo.job_id = job_id
-                lease_scope = getattr(repo, "lease_scope", None) or self._indexing_lease_scope(
-                    repo.repository_key,
-                    repo.source_revision,
-                    self._index_config_signature(),
-                    bool(repo.reindex_requested),
-                )
                 staged_generation = str(uuid4())
 
             self._get_task_protection().acquire(expires_in_minutes=15)
             protection_acquired = True
 
             cache = getattr(self, "cache", None)
-            lease_owner = f"{self._process_instance_id}:{job_id}"
-            if cache is not None:
-                lease_acquired = cache.acquire_indexing_lease(
-                    lease_scope,
-                    lease_owner,
-                    ttl_seconds=90,
-                )
-                if cache.enabled and not lease_acquired:
-                    raise RuntimeError("Another worker owns the indexing lease for this job")
-                last_lease_renew = time.monotonic()
-
-            self._set_progress(repo.id, phase="cloning", message="Cloning repository")
             self._record_job_state(
-                job_id,
-                repository_key,
-                status="indexing",
-                phase="cloning",
-                lease_owner=lease_owner,
-                lease_scope=lease_scope,
-                heartbeat_at=datetime.utcnow().isoformat(),
+                job_id, repository_key, status="indexing", phase="cloning",
                 message="Cloning repository",
             )
+            last_owner_renew = time.monotonic()
 
             stage_started_at = time.perf_counter()
             with profile_span("index.clone"):
                 clone_info = self.repo_fetcher.clone_repository(
-                    repo.source_url or repo.github_url
+                    repo.source_url or repo.github_url,
+                    expected_commit=repo.source_revision,
                 )
             timings["repository_clone_seconds"] = time.perf_counter() - stage_started_at
             self._ensure_repo_not_cancelled(repo.id)
             with self.repo_lock:
                 self._ensure_repo_still_exists(repo.id)
+                if (clone_info.get("source_revision") or "").lower() != (repo.source_revision or "").lower():
+                    raise RuntimeError("Checked out revision does not match reserved source commit")
                 repo.branch = clone_info["branch"]
-                repo.source_revision = clone_info.get("source_revision")
-                resolved_repo_key = self._build_repository_key(
-                    {
-                        "owner": repo.owner,
-                        "repo": repo.name,
-                        "branch": repo.branch,
-                    }
-                )
-                if resolved_repo_key != repository_key:
-                    repository_key = resolved_repo_key
-                    repo.repository_key = resolved_repo_key
                 repo.local_path = None
                 self._mark_repo_updated(repo)
 
@@ -2042,36 +1874,11 @@ class CodebaseRAGSystem:
 
             for window_start in range(0, total_chunks, window_size):
                 self._ensure_repo_not_cancelled(repo.id)
-                if (
-                    cache is not None
-                    and lease_acquired
-                    and lease_owner
-                    and (time.monotonic() - last_lease_renew) >= 20.0
-                ):
-                    renewed = cache.renew_indexing_lease(
-                        lease_scope,
-                        lease_owner,
-                        ttl_seconds=90,
-                    )
-                    if not renewed:
-                        if cache.ping():
-                            raise RuntimeError("Indexing lease expired or was superseded")
-                        error_logger.warning(
-                            "%s",
-                            fields(
-                                operation="index_lease_renewal",
-                                status="redis_unavailable",
-                                task_identity=getattr(self, "task_identity", "local"),
-                                job_id=job_id,
-                            ),
-                        )
+                if (time.monotonic() - last_owner_renew) >= 20.0:
+                    if not self._renew_job_ownership(job_id):
+                        raise RuntimeError("Indexing job ownership expired or was superseded")
                     self._get_task_protection().renew(expires_in_minutes=15)
-                    self._record_job_state(
-                        job_id,
-                        repository_key,
-                        heartbeat_at=datetime.utcnow().isoformat(),
-                    )
-                    last_lease_renew = time.monotonic()
+                    last_owner_renew = time.monotonic()
                 window_end = min(window_start + window_size, total_chunks)
                 window_indices = list(range(window_start, window_end))
 
@@ -2256,22 +2063,9 @@ class CodebaseRAGSystem:
                 corpus_tokens = [tokenize(chunk["searchable_text"]) for chunk in serialized]
                 bm25_index = FastBM25Index(corpus_tokens) if corpus_tokens else FastBM25Index([])
             self._ensure_repo_not_cancelled(repo.id)
-            if cache is not None and cache.enabled and lease_owner:
-                current_owner = cache.get_indexing_lease_owner(lease_scope)
-                if current_owner is None and not cache.ping():
-                    error_logger.warning(
-                        "%s",
-                        fields(
-                            operation="index_lease_publication_check",
-                            status="redis_unavailable",
-                            task_identity=getattr(self, "task_identity", "local"),
-                            job_id=job_id,
-                        ),
-                    )
-                elif current_owner != lease_owner:
-                    raise RuntimeError(
-                        "Indexing lease was superseded by another worker before publication"
-                    )
+            if cache is not None and cache.enabled:
+                if not self._renew_job_ownership(job_id):
+                    raise RuntimeError("Indexing job ownership expired or was superseded before publication")
             latest_ready = self.vector_store.get_repository_index_summary(repository_key)
             if (
                 latest_ready is not None
@@ -2335,6 +2129,16 @@ class CodebaseRAGSystem:
                     bm25=bm25_index,
                     path_index=path_index,
                 )
+
+            completed_summary = self.vector_store.get_repository_index_summary(repository_key)
+            if (
+                not completed_summary
+                or completed_summary.get("cache_generation") != staged_generation
+                or completed_summary.get("source_revision") != repo.source_revision
+                or completed_summary.get("index_config_signature") != config_sig
+                or int(completed_summary.get("chunk_count") or 0) != len(created_rows)
+            ):
+                raise RuntimeError("Published Qdrant generation failed completion verification")
 
             cache = getattr(self, "cache", None)
             if cache is not None:
@@ -2450,16 +2254,20 @@ class CodebaseRAGSystem:
                 except Exception:
                     fallback_chunks = []
             safe_error = self._sanitize_error_message(exc)
+            owns_failure_transition = True
             if job_id and repository_key:
-                self._record_job_state(
-                    job_id,
-                    repository_key,
-                    status="failed",
-                    phase="failed",
-                    error_message=safe_error,
-                    preserved_prior_index=bool(fallback_chunks),
-                    message="Repository indexing failed",
-                )
+                try:
+                    self._record_job_state(
+                        job_id,
+                        repository_key,
+                        status="failed",
+                        phase="failed",
+                        error_message=safe_error,
+                        preserved_prior_index=bool(fallback_chunks),
+                        message="Repository indexing failed",
+                    )
+                except RuntimeError:
+                    owns_failure_transition = False
             repo_to_persist = None
             with self.repo_lock:
                 repo = self.repositories.get(repo_id)
@@ -2480,7 +2288,7 @@ class CodebaseRAGSystem:
                         repo.last_index_error = safe_error
                         self._mark_repo_updated(repo)
                         repo_to_persist = repo
-            if repo_to_persist is not None:
+            if repo_to_persist is not None and owns_failure_transition:
                 self._persist_repo_to_session(repo_to_persist.session_key, repo_to_persist)
             try:
                 if clone_info:
@@ -2498,10 +2306,6 @@ class CodebaseRAGSystem:
             # server emit the same traceback a second time.
             return
         finally:
-            if lease_acquired and lease_owner and repository_key:
-                cache = getattr(self, "cache", None)
-                if cache is not None:
-                    cache.release_indexing_lease(lease_scope or repository_key, lease_owner)
             if protection_acquired:
                 self._get_task_protection().release()
             profile_duration_ms(
@@ -2531,9 +2335,24 @@ class CodebaseRAGSystem:
         session_key: str,
         repo_id: int,
     ) -> Optional[int]:
-        info = self.repo_fetcher.parse_github_url(github_url)
+        info = self.repo_fetcher.resolve_remote_revision(github_url)
+        if not info.get("source_revision"):
+            return None
         repository_key = self._build_repository_key(info)
-        summary = self.vector_store.get_repository_index_summary(repository_key)
+        summary = self.vector_store.get_repository_index_summary(
+            repository_key, source_revision=info["source_revision"]
+        )
+        if summary is None:
+            for legacy_key in dict.fromkeys((
+                f"{repository_key}@{str(info['source_revision']).lower()}",
+                f"{repository_key}@{info.get('branch')}",
+            )):
+                summary = self.vector_store.get_repository_index_summary(
+                    legacy_key, source_revision=info["source_revision"]
+                )
+                if summary is not None:
+                    repository_key = legacy_key
+                    break
         snapshot: Optional[LocalRepoSnapshot] = None
         if summary and summary.get("cache_generation"):
             gen = summary["cache_generation"]
@@ -3832,15 +3651,6 @@ Explain this question from the implementation:
                     )
                 except Exception:
                     pass
-            cache = getattr(self, "cache", None)
-            if cache is not None and job_id:
-                try:
-                    cache.release_indexing_lease(
-                        str(info.get("lease_scope") or active_scope),
-                        f"{self._process_instance_id}:{job_id}",
-                    )
-                except Exception:
-                    pass
         if active_snapshot:
             for _, info in active_snapshot:
                 future = info.get("future")
@@ -4482,6 +4292,8 @@ Explain where the behavior is implemented, how the relevant code works, and how 
         return payload
 
     def _set_progress(self, repo_id: int, **progress):
+        job_id = None
+        repository_key = None
         with self.repo_lock:
             updated = {
                 **self.indexing_progress.get(repo_id, {}),
@@ -4490,14 +4302,11 @@ Explain where the behavior is implemented, how the relevant code works, and how 
             }
             self.indexing_progress[repo_id] = updated
             repo = self.repositories.get(repo_id)
-            if repo is not None and hasattr(self, "_active_jobs"):
-                active = self._active_jobs.get(
-                    getattr(repo, "lease_scope", None) or repo.repository_key
-                )
-                if active is not None:
-                    for sibling_id in active.get("repo_ids", ()):
-                        if sibling_id != repo_id:
-                            self.indexing_progress[sibling_id] = dict(updated)
+            if repo is not None:
+                job_id = repo.job_id
+                repository_key = repo.repository_key
+        if job_id and repository_key:
+            self._record_job_state(job_id, repository_key, **updated)
 
     def _touch_session(self, session_key: str):
         expiry = self._session_expiry()
@@ -6329,8 +6138,7 @@ Follow-up question:
     def _build_repository_key(info: dict) -> str:
         owner = str(info["owner"]).strip().lower()
         name = str(info["repo"]).strip().lower()
-        branch = str(info.get("branch") or "main").strip()
-        return f"github:{owner}/{name}@{branch}"
+        return f"github:{owner}/{name}"
 
     @staticmethod
     def _build_registry_key(session_key: str, repository_key: str) -> str:

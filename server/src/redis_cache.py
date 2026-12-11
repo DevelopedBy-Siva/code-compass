@@ -7,6 +7,7 @@ import json
 import random
 import threading
 import time
+import uuid
 from collections import defaultdict
 from typing import Any, Callable, Dict, Optional
 
@@ -23,71 +24,66 @@ CACHE_SCHEMA_VERSION = "1"
 _VECTOR_DTYPE = np.dtype("<f4")
 _CAS_MAX_RETRIES = 16
 
-_LUA_RELEASE_LEASE = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-  return redis.call('del', KEYS[1])
-end
-return 0
-"""
-
-_LUA_RENEW_LEASE = """
-if redis.call('get', KEYS[1]) == ARGV[1] then
-  return redis.call('expire', KEYS[1], tonumber(ARGV[2]))
-end
-return 0
-"""
-
-_LUA_RESERVE_INDEXING_JOB = """
-local existing_raw = redis.call('get', KEYS[1])
-if existing_raw then
-  local existing = cjson.decode(existing_raw)
-  if existing.status == 'queued' or existing.status == 'indexing' then
-    local hashes = {}
-    for _, value in ipairs(existing.session_hashes or {}) do hashes[value] = true end
-    local incoming = cjson.decode(ARGV[1])
-    for _, value in ipairs(incoming.session_hashes or {}) do hashes[value] = true end
-    local merged = {}
-    for value, _ in pairs(hashes) do table.insert(merged, value) end
-    existing.session_hashes = merged
-    local reservation_ttl = tonumber(ARGV[3])
-    redis.call('set', KEYS[1], cjson.encode(existing), 'EX', reservation_ttl)
-    redis.call('set', KEYS[3], cjson.encode(existing), 'EX', tonumber(ARGV[2]))
-    redis.call('set', ARGV[4] .. existing.job_id, cjson.encode(existing), 'EX', tonumber(ARGV[2]))
-    return {0, cjson.encode(existing)}
+# The identity key contains only an ID. All mutable lifecycle fields live in
+# the job-ID record, so no mirrored status documents can disagree.
+_LUA_CREATE_OR_JOIN_JOB = """
+local now = redis.call('time')
+local now_s = tonumber(now[1]) + tonumber(now[2]) / 1000000
+local current_id = redis.call('get', KEYS[1])
+if current_id then
+  local current_key = ARGV[5] .. current_id
+  local raw = redis.call('get', current_key)
+  if raw then
+    local current = cjson.decode(raw)
+    local active = (current.status == 'queued' or current.status == 'indexing')
+      and tonumber(current.owner_expires_at or 0) > now_s
+    local reusable = ARGV[4] == '1' and current.status == 'completed'
+      and current.cache_generation and current.source_revision == ARGV[6]
+      and current.index_config_signature == ARGV[7]
+    if active or reusable then
+      local incoming = cjson.decode(ARGV[1])
+      local hashes = {}
+      for _, value in ipairs(current.session_hashes or {}) do hashes[value] = true end
+      for _, value in ipairs(incoming.session_hashes or {}) do hashes[value] = true end
+      local merged = {}
+      for value, _ in pairs(hashes) do table.insert(merged, value) end
+      current.session_hashes = merged
+      if active then redis.call('set', current_key, cjson.encode(current), 'EX', tonumber(ARGV[2])) end
+      return {0, cjson.encode(current)}
+    end
   end
 end
 local payload = cjson.decode(ARGV[1])
+payload.created_at = payload.created_at or tostring(now_s)
+payload.updated_at = tostring(now_s)
+payload.owner_expires_at = now_s + tonumber(ARGV[3])
 local encoded = cjson.encode(payload)
-redis.call('set', KEYS[1], encoded, 'EX', tonumber(ARGV[3]))
-redis.call('set', KEYS[2], encoded, 'EX', tonumber(ARGV[2]))
-redis.call('set', KEYS[3], encoded, 'EX', tonumber(ARGV[2]))
+redis.call('set', ARGV[5] .. payload.job_id, encoded, 'EX', tonumber(ARGV[2]))
+redis.call('set', KEYS[1], payload.job_id, 'EX', tonumber(ARGV[2]))
 return {1, encoded}
 """
 
-_LUA_UPDATE_INDEXING_JOB = """
-local payload = cjson.decode(ARGV[1])
-local existing_raw = redis.call('get', KEYS[2])
-if existing_raw then
-  local existing = cjson.decode(existing_raw)
-  local hashes = {}
-  for _, value in ipairs(existing.session_hashes or {}) do hashes[value] = true end
-  for _, value in ipairs(payload.session_hashes or {}) do hashes[value] = true end
-  local merged = {}
-  for value, _ in pairs(hashes) do table.insert(merged, value) end
-  payload.session_hashes = merged
+_LUA_MUTATE_OWNED_JOB = """
+local raw = redis.call('get', KEYS[1])
+if not raw then return {0, ''} end
+local job = cjson.decode(raw)
+local now = redis.call('time')
+local now_s = tonumber(now[1]) + tonumber(now[2]) / 1000000
+if job.job_id ~= ARGV[1] or job.owner_token ~= ARGV[2]
+  or tonumber(job.owner_expires_at or 0) <= now_s
+  or (job.status ~= 'queued' and job.status ~= 'indexing') then
+  return {0, raw}
 end
-local encoded = cjson.encode(payload)
-local ttl = tonumber(ARGV[2])
-redis.call('set', KEYS[1], encoded, 'EX', ttl)
-redis.call('set', KEYS[2], encoded, 'EX', ttl)
-if KEYS[3] ~= '-' then
-  local reservation_ttl = ttl
-  if payload.status == 'queued' or payload.status == 'indexing' then
-    reservation_ttl = math.min(ttl, 90)
-  end
-  redis.call('set', KEYS[3], encoded, 'EX', reservation_ttl)
+local updates = cjson.decode(ARGV[3])
+for key, value in pairs(updates) do job[key] = value end
+job.updated_at = tostring(now_s)
+if ARGV[4] == 'renew' then job.owner_expires_at = now_s + tonumber(ARGV[5]) end
+if job.status == 'completed' or job.status == 'failed' or job.status == 'interrupted' then
+  job.owner_expires_at = 0
 end
-return encoded
+local encoded = cjson.encode(job)
+redis.call('set', KEYS[1], encoded, 'EX', tonumber(ARGV[6]))
+return {1, encoded}
 """
 
 _LUA_SLIDING_RATE_LIMIT = """
@@ -163,7 +159,7 @@ class RedisCache:
         self.conversation_max_chars = max(512, int(conversation_max_chars))
         self.max_value_bytes = max(1024, int(max_value_bytes))
         self._cas_local_lock = threading.Lock()
-        self._reservation_local_lock = threading.Lock()
+        self._job_local_lock = threading.Lock()
 
         self._metrics_lock = threading.Lock()
         self._metrics: Dict[str, Dict[str, float]] = defaultdict(
@@ -301,19 +297,9 @@ class RedisCache:
     def _repo_epoch_key(self, repository_key: str) -> str:
         return f"{self.namespace}:repoepoch:{canonical_hash(repository_key)}"
 
-    def _job_key(self, repository_key: str) -> str:
-        return f"{self.namespace}:job:{canonical_hash(repository_key)}"
-
     def _job_id_key(self, job_id: str) -> str:
-        # Job IDs are UUIDs; keeping them in the Redis key lets Lua atomically
-        # update the shared record after a join without a client-side read race.
+        # This is the one mutable lifecycle record for the job.
         return f"{self.namespace}:job:id:{job_id}"
-
-    def _lease_key(self, repository_key: str) -> str:
-        return f"{self.namespace}:lease:{canonical_hash(repository_key)}"
-
-    def _job_reservation_key(self, identity: dict) -> str:
-        return f"{self.namespace}:job:reservation:{canonical_hash(identity)}"
 
     def _session_key(self, session_key: str) -> str:
         return f"{self.namespace}:sess:{canonical_hash(session_key)}"
@@ -463,224 +449,92 @@ class RedisCache:
         except Exception as exc:
             self._record_error("retrieval", "invalidate", exc, started)
 
-    def set_indexing_job(self, repository_key: str, job_payload: dict) -> bool:
-        job_id = str(job_payload.get("job_id") or "").strip()
-        reservation_key = str(job_payload.get("reservation_key") or "")
-        if self._client is None:
-            return True
-        eval_fn = getattr(self._client, "eval", None)
-        if not callable(eval_fn):
-            ok = self._set_json(
-                "job_state", self._job_key(repository_key), job_payload,
-                ttl_seconds=self.job_ttl_seconds,
-            )
-            if job_id:
-                self._set_json(
-                    "job_state", self._job_id_key(job_id), job_payload,
-                    ttl_seconds=self.job_ttl_seconds,
-                )
-            if reservation_key:
-                active = job_payload.get("status") in {"queued", "indexing"}
-                self._set_json(
-                    "job_state", reservation_key, job_payload,
-                    ttl_seconds=min(self.job_ttl_seconds, 90) if active else self.job_ttl_seconds,
-                )
-            return ok
-        started = time.perf_counter()
-        try:
-            eval_fn(
-                _LUA_UPDATE_INDEXING_JOB,
-                3,
-                self._job_key(repository_key),
-                self._job_id_key(job_id),
-                reservation_key or "-",
-                json.dumps(job_payload, sort_keys=True, separators=(",", ":")),
-                str(self.job_ttl_seconds),
-            )
-            self._record_op("job_state", (time.perf_counter() - started) * 1000)
-            return True
-        except Exception as exc:
-            if isinstance(exc, redis.exceptions.ResponseError):
-                ok = self._set_json(
-                    "job_state", self._job_key(repository_key), job_payload,
-                    ttl_seconds=self.job_ttl_seconds,
-                )
-                if job_id:
-                    self._set_json(
-                        "job_state", self._job_id_key(job_id), job_payload,
-                        ttl_seconds=self.job_ttl_seconds,
-                    )
-                if reservation_key:
-                    active = job_payload.get("status") in {"queued", "indexing"}
-                    self._set_json(
-                        "job_state", reservation_key, job_payload,
-                        ttl_seconds=min(self.job_ttl_seconds, 90) if active else self.job_ttl_seconds,
-                    )
-                return ok
-            self._record_error("job_state", "update_job", exc, started)
-            return False
-
-    def reserve_indexing_job(
-        self, identity: dict, repository_key: str, job_payload: dict
+    def create_or_join_indexing_job(
+        self, identity: dict, job_payload: dict, *, ownership_ttl_seconds: int = 90,
+        reuse_completed: bool = False,
     ) -> tuple[bool, dict]:
-        """Atomically publish a new shared job or join its queued/running reservation."""
+        """Atomically create/join one job and establish ownership before queuing it."""
         if self._client is None:
-            return True, dict(job_payload)
-        eval_fn = getattr(self._client, "eval", None)
-        if not callable(eval_fn):
-            with self._reservation_local_lock:
-                reservation_key = self._job_reservation_key(identity)
-                existing = self._get_json("job_state", reservation_key)
-                if isinstance(existing, dict) and existing.get("status") in {"queued", "indexing"}:
-                    merged = dict(existing)
-                    merged["session_hashes"] = sorted(
-                        set(existing.get("session_hashes") or ())
-                        | set(job_payload.get("session_hashes") or ())
-                    )
-                    self._set_json("job_state", reservation_key, merged, ttl_seconds=min(self.job_ttl_seconds, 90))
-                    self._set_json("job_state", self._job_key(repository_key), merged, ttl_seconds=self.job_ttl_seconds)
-                    return False, merged
-                self._set_json("job_state", reservation_key, job_payload, ttl_seconds=min(self.job_ttl_seconds, 90))
-                self._set_json("job_state", self._job_id_key(str(job_payload["job_id"])), job_payload, ttl_seconds=self.job_ttl_seconds)
-                self._set_json("job_state", self._job_key(repository_key), job_payload, ttl_seconds=self.job_ttl_seconds)
-                return True, dict(job_payload)
+            # Redis outage mode remains at-least-once and process-local.
+            payload = dict(job_payload)
+            payload.setdefault("owner_token", str(uuid.uuid4()))
+            payload.setdefault("owner_expires_at", time.time() + ownership_ttl_seconds)
+            return True, payload
+        started = time.perf_counter()
+        identity_key = f"{self.namespace}:job:identity:{canonical_hash(identity)}"
+        try:
+            eval_fn = getattr(self._client, "eval", None)
+            if not callable(eval_fn):
+                with self._job_local_lock:
+                    raw_id = self._client.get(identity_key)
+                    existing = self.get_indexing_job_by_id(raw_id.decode() if isinstance(raw_id, bytes) else str(raw_id)) if raw_id else None
+                    now = time.time()
+                    active = existing and existing.get("status") in {"queued", "indexing"} and float(existing.get("owner_expires_at") or 0) > now
+                    reusable = reuse_completed and existing and existing.get("status") == "completed" and existing.get("cache_generation") and existing.get("source_revision") == identity.get("source_revision") and existing.get("index_config_signature") == identity.get("index_config_signature")
+                    if active or reusable:
+                        existing["session_hashes"] = sorted(set(existing.get("session_hashes") or ()) | set(job_payload.get("session_hashes") or ()))
+                        if active:
+                            self._set_json("job_state", self._job_id_key(str(existing["job_id"])), existing, ttl_seconds=self.job_ttl_seconds)
+                        return False, existing
+                    payload = dict(job_payload)
+                    payload["owner_expires_at"] = now + max(1, int(ownership_ttl_seconds))
+                    self._set_json("job_state", self._job_id_key(str(payload["job_id"])), payload, ttl_seconds=self.job_ttl_seconds)
+                    self._client.set(identity_key, str(payload["job_id"]).encode(), ex=self.job_ttl_seconds)
+                    return True, payload
+            result = eval_fn(
+                _LUA_CREATE_OR_JOIN_JOB, 1, identity_key,
+                json.dumps(job_payload, sort_keys=True, separators=(",", ":")),
+                str(self.job_ttl_seconds), str(max(1, int(ownership_ttl_seconds))),
+                "1" if reuse_completed else "0", f"{self.namespace}:job:id:",
+                str(identity.get("source_revision") or ""),
+                str(identity.get("index_config_signature") or ""),
+            )
+            raw = result[1].decode() if isinstance(result[1], bytes) else result[1]
+            self._record_op("job_state", (time.perf_counter() - started) * 1000)
+            return bool(int(result[0])), json.loads(raw)
+        except Exception as exc:
+            self._record_error("job_state", "create_or_join_job", exc, started)
+            # Coordination failure must not claim deduplication.
+            payload = dict(job_payload)
+            payload.setdefault("owner_token", str(uuid.uuid4()))
+            payload.setdefault("owner_expires_at", time.time() + ownership_ttl_seconds)
+            return True, payload
+
+    def mutate_owned_indexing_job(
+        self, job_id: str, owner_token: str, updates: dict, *, renew_seconds: int | None = None,
+    ) -> Optional[dict]:
+        """Update or renew the authoritative job only while its owner is current."""
+        if self._client is None:
+            return {"job_id": job_id, **updates}
         started = time.perf_counter()
         try:
+            eval_fn = getattr(self._client, "eval", None)
+            if not callable(eval_fn):
+                with self._job_local_lock:
+                    current = self.get_indexing_job_by_id(job_id)
+                    if not current or current.get("owner_token") != owner_token or float(current.get("owner_expires_at") or 0) <= time.time() or current.get("status") not in {"queued", "indexing"}:
+                        return None
+                    current.update(updates)
+                    if renew_seconds:
+                        current["owner_expires_at"] = time.time() + int(renew_seconds)
+                    self._set_json("job_state", self._job_id_key(job_id), current, ttl_seconds=self.job_ttl_seconds)
+                    return current
             result = eval_fn(
-                _LUA_RESERVE_INDEXING_JOB,
-                3,
-                self._job_reservation_key(identity),
-                self._job_id_key(str(job_payload["job_id"])),
-                self._job_key(repository_key),
-                json.dumps(job_payload, sort_keys=True, separators=(",", ":")),
+                _LUA_MUTATE_OWNED_JOB, 1, self._job_id_key(job_id), job_id, owner_token,
+                json.dumps(updates, sort_keys=True, separators=(",", ":")),
+                "renew" if renew_seconds else "update", str(max(1, int(renew_seconds or 1))),
                 str(self.job_ttl_seconds),
-                str(min(self.job_ttl_seconds, 90)),
-                f"{self.namespace}:job:id:",
             )
-            owner = bool(int(result[0]))
-            raw_payload = result[1]
-            if isinstance(raw_payload, bytes):
-                raw_payload = raw_payload.decode("utf-8")
-            payload = json.loads(raw_payload)
+            raw = result[1].decode() if isinstance(result[1], bytes) else result[1]
             self._record_op("job_state", (time.perf_counter() - started) * 1000)
-            return owner, payload
+            return json.loads(raw) if int(result[0]) and raw else None
         except Exception as exc:
-            if isinstance(exc, redis.exceptions.ResponseError):
-                with self._reservation_local_lock:
-                    reservation_key = self._job_reservation_key(identity)
-                    existing = self._get_json("job_state", reservation_key)
-                    if isinstance(existing, dict) and existing.get("status") in {"queued", "indexing"}:
-                        merged = dict(existing)
-                        merged["session_hashes"] = sorted(
-                            set(existing.get("session_hashes") or ())
-                            | set(job_payload.get("session_hashes") or ())
-                        )
-                        self._set_json("job_state", reservation_key, merged, ttl_seconds=min(self.job_ttl_seconds, 90))
-                        self._set_json("job_state", self._job_key(repository_key), merged, ttl_seconds=self.job_ttl_seconds)
-                        self._set_json("job_state", self._job_id_key(str(merged["job_id"])), merged, ttl_seconds=self.job_ttl_seconds)
-                        return False, merged
-                    self._set_json("job_state", reservation_key, job_payload, ttl_seconds=min(self.job_ttl_seconds, 90))
-                    self._set_json("job_state", self._job_id_key(str(job_payload["job_id"])), job_payload, ttl_seconds=self.job_ttl_seconds)
-                    self._set_json("job_state", self._job_key(repository_key), job_payload, ttl_seconds=self.job_ttl_seconds)
-                    return True, dict(job_payload)
-            self._record_error("job_state", "reserve_job", exc, started)
-            # Coordination failure must not claim deduplication. The caller may
-            # continue with a fresh job; immutable snapshot publication remains fenced.
-            return True, dict(job_payload)
-
-    def get_indexing_job(self, repository_key: str) -> Optional[dict]:
-        data = self._get_json("job_state", self._job_key(repository_key))
-        return data if isinstance(data, dict) else None
+            self._record_error("job_state", "mutate_owned_job", exc, started)
+            return None
 
     def get_indexing_job_by_id(self, job_id: str) -> Optional[dict]:
         data = self._get_json("job_state", self._job_id_key(job_id))
         return data if isinstance(data, dict) else None
-
-    def acquire_indexing_lease(
-        self,
-        repository_key: str,
-        owner_token: str,
-        *,
-        ttl_seconds: Optional[int] = None,
-    ) -> bool:
-        if self._client is None:
-            return True
-        started = time.perf_counter()
-        lease_ttl = max(30, int(ttl_seconds or self.job_ttl_seconds))
-        try:
-            acquired = bool(
-                self._client.set(
-                    self._lease_key(repository_key),
-                    owner_token.encode("utf-8"),
-                    nx=True,
-                    ex=lease_ttl,
-                )
-            )
-            self._record_op("job_state", (time.perf_counter() - started) * 1000)
-            return acquired
-        except Exception as exc:
-            self._record_error("job_state", "acquire_lease", exc, started)
-            return True
-
-    def renew_indexing_lease(
-        self,
-        repository_key: str,
-        owner_token: str,
-        *,
-        ttl_seconds: Optional[int] = None,
-    ) -> bool:
-        if self._client is None:
-            return True
-        started = time.perf_counter()
-        key = self._lease_key(repository_key)
-        lease_ttl = max(30, int(ttl_seconds or self.job_ttl_seconds))
-        try:
-            eval_fn = getattr(self._client, "eval", None)
-            if callable(eval_fn):
-                res = int(eval_fn(_LUA_RENEW_LEASE, 1, key, owner_token, str(lease_ttl)) or 0)
-            else:
-                current = self._client.get(key)
-                if current is not None and current.decode("utf-8", errors="ignore") == owner_token:
-                    res = 1 if self._client.expire(key, lease_ttl) else 0
-                else:
-                    res = 0
-            self._record_op("job_state", (time.perf_counter() - started) * 1000)
-            return bool(res)
-        except Exception as exc:
-            self._record_error("job_state", "renew_lease", exc, started)
-            return False
-
-    def release_indexing_lease(self, repository_key: str, owner_token: str) -> bool:
-        if self._client is None:
-            return True
-        started = time.perf_counter()
-        key = self._lease_key(repository_key)
-        try:
-            eval_fn = getattr(self._client, "eval", None)
-            if callable(eval_fn):
-                eval_fn(_LUA_RELEASE_LEASE, 1, key, owner_token)
-            else:
-                current = self._client.get(key)
-                if current is not None and current.decode("utf-8", errors="ignore") == owner_token:
-                    self._client.delete(key)
-            self._record_op("job_state", (time.perf_counter() - started) * 1000)
-            return True
-        except Exception as exc:
-            self._record_error("job_state", "release_lease", exc, started)
-            return False
-
-    def get_indexing_lease_owner(self, repository_key: str) -> Optional[str]:
-        if self._client is None:
-            return None
-        try:
-            raw = self._client.get(self._lease_key(repository_key))
-            if raw is None:
-                return None
-            if isinstance(raw, bytes):
-                return raw.decode("utf-8", errors="ignore")
-            return str(raw)
-        except Exception:
-            return None
 
     def _effective_session_ttl(self, payload: dict, now: float) -> int:
         hard_exp = float(payload.get("hard_expires_at") or (now + self.session_max_lifetime_seconds))

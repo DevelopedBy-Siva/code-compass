@@ -200,26 +200,27 @@ class _LocalGitRepoFetcher(RepoFetcher):
         info = self.parse_github_url(github_url)
         if info["repo_url"] in self.url_to_local:
             mapped = self._mapped_url(github_url)
-            res = subprocess.run(
-                ["git", "ls-remote", "--symref", mapped, "HEAD"],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
             branch = info["branch"]
-            sha = None
-            for line in res.stdout.splitlines():
-                if line.startswith("ref: ") and "\tHEAD" in line:
-                    branch = line.split("\t", 1)[0].removeprefix("ref: refs/heads/").strip()
-                elif line.endswith("\tHEAD"):
-                    sha = line.split("\t", 1)[0].strip().lower()
+            local_repo = self.url_to_local[info["repo_url"]]
+            if not self._has_explicit_branch(github_url):
+                branch = _git(local_repo, "symbolic-ref", "--short", "HEAD")
+            rev = subprocess.run(
+                ["git", "-C", str(local_repo), "rev-parse", f"{branch}^{{commit}}"],
+                capture_output=True, text=True,
+            )
+            if rev.returncode != 0 and __import__("re").fullmatch(r"[0-9a-fA-F]{40}", branch):
+                sha = branch.lower()
+            elif rev.returncode == 0:
+                sha = rev.stdout.strip().lower()
+            else:
+                raise ValueError("Unknown local Git fixture reference")
             return {**info, "branch": branch, "source_revision": sha, "resolved_remote": True}
         return super().resolve_remote_revision(github_url)
 
-    def clone_repository(self, github_url: str) -> dict:
+    def clone_repository(self, github_url: str, expected_commit: str | None = None) -> dict:
         info = self.parse_github_url(github_url)
         if info["repo_url"] not in self.url_to_local:
-            return super().clone_repository(github_url)
+            return super().clone_repository(github_url, expected_commit=expected_commit)
         target_dir = self.base_dir / info["slug"]
         if target_dir.exists():
             import shutil
@@ -228,12 +229,9 @@ class _LocalGitRepoFetcher(RepoFetcher):
         mapped = self._mapped_url(github_url)
         resolved = self.resolve_remote_revision(github_url)
         branch = resolved["branch"]
-        subprocess.run(
-            ["git", "clone", "--depth", "1", "--branch", branch, mapped, str(target_dir)],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        subprocess.run(["git", "clone", mapped, str(target_dir)], capture_output=True, text=True, check=True)
+        if expected_commit:
+            subprocess.run(["git", "-C", str(target_dir), "checkout", "--detach", expected_commit], capture_output=True, text=True, check=True)
         rev = subprocess.run(
             ["git", "-C", str(target_dir), "rev-parse", "HEAD"],
             capture_output=True,
@@ -350,7 +348,6 @@ def _build_test_rag_system(
     rag._repo_path_indexes = {}
     rag.cancelled_repo_ids = set()
     rag.index_locks = {}
-    rag._process_instance_id = "proc-1"
     rag._active_jobs = {}
     rag.jobs = {}
     rag._retrieval_executor = ThreadPoolExecutor(max_workers=2)
@@ -359,6 +356,40 @@ def _build_test_rag_system(
 
 
 class IncrementalIndexingAndCachingTests(unittest.TestCase):
+    def test_legacy_repository_storage_key_snapshot_is_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            origin = work / "origin_repo"
+            source_revision = _init_git_repo(origin)
+            url = "https://github.com/example/sample-repo"
+            rag = _build_test_rag_system(work_dir=work, url_to_local={url: origin})
+            legacy_key = "github:example/sample-repo@main"
+            try:
+                # Seed a complete committed generation under the old ref-scoped
+                # storage key, as written by pre-refactor versions.
+                with patch.object(rag, "_build_repository_key", return_value=legacy_key):
+                    old_repo = rag.create_or_reset_repository(url, "legacy-session")
+                    rag.index_repository(old_repo.id)
+                old_state = rag.get_repository_for_session(old_repo.id, "legacy-session")
+                embedding_calls = rag.embedder.embed_batch_calls
+
+                # A current request uses the canonical key first, discovers the
+                # legacy snapshot fallback, and reuses that exact generation.
+                reopened = rag.create_or_reset_repository(url, "current-session")
+                current_state = rag.get_repository_for_session(
+                    reopened.id, "current-session"
+                )
+                self.assertEqual(current_state["status"], "indexed")
+                self.assertEqual(reopened.indexing_mode, "reused")
+                self.assertEqual(reopened.repository_key, legacy_key)
+                self.assertEqual(reopened.source_revision, source_revision)
+                self.assertEqual(
+                    reopened.cache_generation, old_state["cache_generation"]
+                )
+                self.assertEqual(rag.embedder.embed_batch_calls, embedding_calls)
+            finally:
+                rag.close()
+
     def test_full_reuse_incremental_add_modify_delete_rename_and_manifest_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -369,7 +400,7 @@ class IncrementalIndexingAndCachingTests(unittest.TestCase):
             try:
                 # 1. First-time full indexing
                 repo = rag.create_or_reset_repository(url, "sess-1")
-                self.assertEqual(repo.status, "queued")
+                self.assertEqual(repo.status, "preparing")
                 self.assertEqual(repo.indexing_mode, "full")
                 rag.index_repository(repo.id)
 
@@ -411,7 +442,7 @@ class IncrementalIndexingAndCachingTests(unittest.TestCase):
 
                 rag.embedder.embedded_batch_texts.clear()
                 repo_inc = rag.create_or_reset_repository(url, "sess-1")
-                self.assertEqual(repo_inc.status, "queued")
+                self.assertEqual(repo_inc.status, "preparing")
                 self.assertEqual(repo_inc.indexing_mode, "incremental")
                 rag.index_repository(repo_inc.id)
 
@@ -674,7 +705,7 @@ class IncrementalIndexingAndCachingTests(unittest.TestCase):
             finally:
                 rag.close()
 
-    def test_stale_redis_job_from_dead_process_is_recovered_on_restart(self):
+    def test_expired_redis_job_is_recovered_on_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             origin = work / "origin_repo"
@@ -682,24 +713,28 @@ class IncrementalIndexingAndCachingTests(unittest.TestCase):
             url = "https://github.com/example/restart-repo"
             shared_redis = _FakeRedisClient()
 
-            # Simulate an interrupted job left behind in Redis by a previous process
+            # Simulate an abandoned owner before worker startup.
             rag_old = _build_test_rag_system(
                 work_dir=work,
                 url_to_local={url: origin},
                 redis_client=shared_redis,
             )
-            rag_old._process_instance_id = "dead-proc-0"
-            repo_key = "github:example/restart-repo@main"
-            rag_old.cache.set_indexing_job(
-                repo_key,
-                {
-                    "job_id": "stale-job-1",
-                    "repository_key": repo_key,
-                    "status": "indexing",
-                    "process_instance_id": "dead-proc-0",
-                },
-            )
+            old_repo = rag_old.create_or_reset_repository(url, "sess-old")
+            identity = {
+                "repository_key": old_repo.repository_key,
+                "source_revision": old_repo.source_revision,
+                "index_config_signature": rag_old._index_config_signature(),
+                "reindex_requested": False,
+            }
+            _, abandoned = rag_old.cache.create_or_join_indexing_job(identity, {
+                "job_id": "stale-job-1", "owner_token": "dead-owner",
+                "repository_key": old_repo.repository_key,
+                "source_revision": old_repo.source_revision,
+                "index_config_signature": identity["index_config_signature"],
+                "status": "queued", "session_hashes": [],
+            }, ownership_ttl_seconds=1)
             rag_old.close()
+            time.sleep(1.05)
 
             rag_new = _build_test_rag_system(
                 work_dir=work,
@@ -708,9 +743,11 @@ class IncrementalIndexingAndCachingTests(unittest.TestCase):
             )
             try:
                 repo = rag_new.create_or_reset_repository(url, "sess-new")
-                self.assertEqual(repo.status, "queued")
-                self.assertNotEqual(repo.job_id, "stale-job-1")
-                rag_new.index_repository(repo.id)
+                self.assertEqual(repo.status, "preparing")
+                job = rag_new.submit_indexing_job(repo.id)
+                self.assertNotEqual(job["job_id"], "stale-job-1")
+                active = next(iter(rag_new._active_jobs.values()))
+                active["future"].result(timeout=10)
                 self.assertEqual(
                     rag_new.get_repository_for_session(repo.id, "sess-new")["status"],
                     "indexed",
