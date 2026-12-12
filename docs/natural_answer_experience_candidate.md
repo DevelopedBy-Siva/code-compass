@@ -21,7 +21,7 @@ These criteria were set before candidate end-to-end scores were reviewed. The 40
 - Performance: compare matched generated-answer cases only under the same model, repository revisions, service route, and cache conditions. Report latency and token deltas; flag a greater than 20% increase in median total latency or input tokens for investigation. Separate deployed and local observations.
 - Compatibility: backend tests pass; frontend production build succeeds; streaming citation validation and source-line navigation remain intact; response keys used by existing history remain present.
 
-The independent eight-case reserve is a one-time final check after code, prompts, configuration, and these criteria are frozen. It must not drive a follow-up change in this candidate.
+The independent ten-case reserve is a one-time final check after code, prompts, configuration, and these criteria are frozen. Its questions were reviewed for source accuracy and have not been run against a candidate; do not use them or their results to tune this candidate.
 
 ## Confirmed causes and implementation scope
 
@@ -73,7 +73,7 @@ End-to-end answer evaluation and the pinned 120-question retrieval comparison ar
 |---|---|
 | Development answer cases | Pending; no live/local equivalent service path |
 | Original exposed held-out cases | Pending |
-| Independent eight-case reserve | Not run; preserved untouched for the one-time post-finalization evaluation |
+| Independent ten-case reserve | Source-audited; not run against a candidate; reserved for one post-finalization evaluation |
 | Correctness, fact coverage, groundedness, semantic citation alignment, presentation | No candidate measurements; no improvement claimed |
 | Retrieval Hit@1/5/8 and MRR@8 | Pending. Reference baseline: 63.33%, 90.00%, 95.00%, 0.7457 |
 | TTFT, retrieval/total latency, token consumption, incremental cost | Not measurable without the evaluation services |
@@ -109,7 +109,7 @@ After freezing the candidate and confirming the original expected source snapsho
 2. Expected facts were frozen against exact repository revisions and supporting source paths in the 40-case set; the answer rubric was frozen before candidate scoring.
 3. The prior baseline is 20/32 fully correct development answers and 5/7 fully correct answerable original held-out answers, with 73/92 and 16/19 expected facts covered. Candidate scores are still pending, so no quality gain is claimed.
 4. Manual correctness uses the existing 0–2 rubric; completeness counts correctly explained facts; groundedness and citation support are compared with the exact context and source lines. Automated retrieval, citation-path, and keyword proxies remain separate.
-5. The original held-out cases have been exposed. A separately frozen eight-case reserve remains unrun and is intended for one post-finalization check only.
+5. The original held-out cases have been exposed. A separately frozen ten-case reserve remains unrun against any candidate and is intended for one post-finalization check only.
 6. Baseline traces showed failures at several stages: irrelevant overview retrieval, wrong subsystem/source selection, narrow context for long code, prompt-forced structure, and citation fallback that confused retrieved sources with cited evidence.
 7. This candidate removes those structural causes and has passing local deterministic/backend/frontend checks, but answer correctness, completeness, presentation, citations, retrieval regression, latency, tokens, and cost remain unmeasured.
 8. Limits include the small evaluation set, prior held-out exposure, mixed live/local provenance in the baseline, and the unavailable local Qdrant/Bedrock evaluation configuration.

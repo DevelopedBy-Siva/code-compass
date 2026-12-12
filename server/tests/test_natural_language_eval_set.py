@@ -16,6 +16,9 @@ EVAL_PATH = SERVER_ROOT / "evals" / "natural_language_answer_quality.json"
 INDEPENDENT_HOLDOUT_PATH = (
     SERVER_ROOT / "evals" / "natural_language_answer_quality_independent_holdout_v2.json"
 )
+FRESH_HOLDOUT_PATH = (
+    SERVER_ROOT / "evals" / "natural_language_answer_quality_independent_holdout_v3.json"
+)
 
 
 class NaturalLanguageEvalSetTests(unittest.TestCase):
@@ -110,7 +113,7 @@ class NaturalLanguageEvalSetTests(unittest.TestCase):
         )
         self.assertEqual(validate_eval_set(legacy["repositories"]), [])
 
-    def test_independent_holdout_is_frozen_and_separate_from_original_split(self):
+    def test_v2_holdout_is_marked_exposed_and_separate_from_original_split(self):
         holdout = json.loads(INDEPENDENT_HOLDOUT_PATH.read_text(encoding="utf-8"))
         cases = [case for repo in holdout["repositories"] for case in repo["cases"]]
         original_ids = {
@@ -119,14 +122,42 @@ class NaturalLanguageEvalSetTests(unittest.TestCase):
             for case in repo["cases"]
         }
 
-        self.assertEqual(holdout["status"], "frozen_not_evaluated")
+        self.assertEqual(holdout["status"], "exposed_evaluated")
+        self.assertEqual(holdout["exposure"]["status"], "exposed")
+        self.assertEqual(holdout["case_count"], 10)
+        self.assertEqual(len(cases), 10)
+        self.assertEqual(
+            {repo["id"]: len(repo["cases"]) for repo in holdout["repositories"]},
+            {"httpx": 3, "itsdangerous": 2, "fastapi": 2, "django": 3},
+        )
+        self.assertFalse(original_ids & {case["id"] for case in cases})
+        self.assertEqual(validate_eval_set(holdout["repositories"]), [])
+
+    def test_fresh_v3_holdout_is_separate_from_original_and_exposed_v2(self):
+        holdout = json.loads(FRESH_HOLDOUT_PATH.read_text(encoding="utf-8"))
+        cases = [case for repo in holdout["repositories"] for case in repo["cases"]]
+        original_ids = {
+            case["id"]
+            for repo in self.evaluation["repositories"]
+            for case in repo["cases"]
+        }
+        v2 = json.loads(INDEPENDENT_HOLDOUT_PATH.read_text(encoding="utf-8"))
+        v2_ids = {
+            case["id"]
+            for repo in v2["repositories"]
+            for case in repo["cases"]
+        }
+
+        self.assertEqual(holdout["status"], "baseline_answers_captured_no_judge_scores")
+        self.assertEqual(holdout["exposure"]["status"], "answers_captured")
         self.assertEqual(holdout["case_count"], 8)
         self.assertEqual(len(cases), 8)
         self.assertEqual(
             {repo["id"]: len(repo["cases"]) for repo in holdout["repositories"]},
-            {"httpx": 2, "itsdangerous": 2, "fastapi": 2, "django": 2},
+            {"httpx": 4, "itsdangerous": 4},
         )
         self.assertFalse(original_ids & {case["id"] for case in cases})
+        self.assertFalse(v2_ids & {case["id"] for case in cases})
         self.assertEqual(validate_eval_set(holdout["repositories"]), [])
 
     def test_answer_signals_report_unnecessary_clarification_and_citation_path(self):

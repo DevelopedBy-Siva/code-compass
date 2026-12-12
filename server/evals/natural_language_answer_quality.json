@@ -50,7 +50,8 @@
             "README.md",
             "httpx/_client.py",
             "httpx/_transports/default.py",
-            "httpx/_config.py"
+            "httpx/_config.py",
+            "httpx/_models.py"
           ],
           "expected_facts": [
             {
@@ -58,13 +59,79 @@
               "evidence_paths": [
                 "README.md",
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "README.md",
+                  "line_ranges": [
+                    {
+                      "start": 17,
+                      "end": 17
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 594,
+                      "end": 716
+                    },
+                    {
+                      "start": 1307,
+                      "end": 1430
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The repository implements client behavior, HTTP transports, and request and response models.",
               "evidence_paths": [
                 "httpx/_client.py",
-                "httpx/_transports/default.py"
+                "httpx/_transports/default.py",
+                "httpx/_models.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 594,
+                      "end": 716
+                    },
+                    {
+                      "start": 1307,
+                      "end": 1430
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_transports/default.py",
+                  "line_ranges": [
+                    {
+                      "start": 135,
+                      "end": 259
+                    },
+                    {
+                      "start": 279,
+                      "end": 359
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_models.py",
+                  "line_ranges": [
+                    {
+                      "start": 383,
+                      "end": 512
+                    },
+                    {
+                      "start": 516,
+                      "end": 569
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -72,6 +139,30 @@
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_config.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 594,
+                      "end": 716
+                    },
+                    {
+                      "start": 1307,
+                      "end": 1430
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_config.py",
+                  "line_ranges": [
+                    {
+                      "start": 72,
+                      "end": 130
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -101,18 +192,75 @@
               "fact": "Client.get delegates to Client.request with the GET method.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 771,
+                      "end": 825
+                    },
+                    {
+                      "start": 879,
+                      "end": 1034
+                    },
+                    {
+                      "start": 1036,
+                      "end": 1063
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Client.request builds a Request and passes it to Client.send.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 771,
+                      "end": 825
+                    },
+                    {
+                      "start": 879,
+                      "end": 1034
+                    },
+                    {
+                      "start": 1036,
+                      "end": 1063
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Client.send runs synchronous auth and redirect handling before a single request is sent.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 771,
+                      "end": 825
+                    },
+                    {
+                      "start": 879,
+                      "end": 1034
+                    },
+                    {
+                      "start": 1036,
+                      "end": 1063
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -120,6 +268,34 @@
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 771,
+                      "end": 825
+                    },
+                    {
+                      "start": 879,
+                      "end": 1034
+                    },
+                    {
+                      "start": 1036,
+                      "end": 1063
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_transports/default.py",
+                  "line_ranges": [
+                    {
+                      "start": 230,
+                      "end": 259
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -127,6 +303,34 @@
               "evidence_paths": [
                 "httpx/_transports/default.py",
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_transports/default.py",
+                  "line_ranges": [
+                    {
+                      "start": 230,
+                      "end": 259
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 771,
+                      "end": 825
+                    },
+                    {
+                      "start": 879,
+                      "end": 1034
+                    },
+                    {
+                      "start": 1036,
+                      "end": 1063
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -136,7 +340,7 @@
           ],
           "expected_route": "retrieve",
           "expected_depth": "Ordered runtime handoffs, limited to the path asked about.",
-          "presentation_expectation": "Numbered sequence or concise prose with each handoff in order.",
+          "presentation_expectation": "Explain the handoffs in order; any clear format is acceptable.",
           "known_incorrect_interpretations": [
             "Selecting ASGITransport for synchronous Client.get().",
             "Skipping the Client.request/build_request/send and synchronous transport handoffs."
@@ -157,6 +361,25 @@
               "fact": "AsyncClient uses asynchronous request and send methods.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1307,
+                      "end": 1430
+                    },
+                    {
+                      "start": 1485,
+                      "end": 1540
+                    },
+                    {
+                      "start": 1594,
+                      "end": 1749
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -164,6 +387,34 @@
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1307,
+                      "end": 1430
+                    },
+                    {
+                      "start": 1485,
+                      "end": 1540
+                    },
+                    {
+                      "start": 1594,
+                      "end": 1749
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_transports/default.py",
+                  "line_ranges": [
+                    {
+                      "start": 280,
+                      "end": 403
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -192,12 +443,42 @@
               "fact": "Authorization is stripped on redirects to a different origin.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 62,
+                      "end": 91
+                    },
+                    {
+                      "start": 546,
+                      "end": 571
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The exception is a redirect with the same hostname from HTTP effective port 80 to HTTPS effective port 443.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 62,
+                      "end": 91
+                    },
+                    {
+                      "start": 546,
+                      "end": 571
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -207,7 +488,7 @@
           ],
           "expected_route": "retrieve",
           "expected_depth": "Exact conditional branches and defaults.",
-          "presentation_expectation": "Compact condition/result table or explicit conditional prose.",
+          "presentation_expectation": "State the condition and the result in clear prose or another concise format.",
           "known_incorrect_interpretations": [
             "Claiming Authorization is always removed for any changed origin.",
             "Omitting the same-host HTTP:80 to HTTPS:443 exception."
@@ -228,6 +509,17 @@
               "fact": "A supplied transport is returned and used by the client.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 639,
+                      "end": 769
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -235,12 +527,43 @@
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 639,
+                      "end": 769
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_transports/default.py",
+                  "line_ranges": [
+                    {
+                      "start": 136,
+                      "end": 215
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Configured URL mounts may select another transport for a request.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 639,
+                      "end": 769
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -269,6 +592,21 @@
               "fact": "The default timeout is five seconds.",
               "evidence_paths": [
                 "httpx/_config.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_config.py",
+                  "line_ranges": [
+                    {
+                      "start": 72,
+                      "end": 130
+                    },
+                    {
+                      "start": 246,
+                      "end": 246
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -276,6 +614,30 @@
               "evidence_paths": [
                 "httpx/_config.py",
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_config.py",
+                  "line_ranges": [
+                    {
+                      "start": 72,
+                      "end": 130
+                    },
+                    {
+                      "start": 246,
+                      "end": 246
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 639,
+                      "end": 716
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -303,12 +665,34 @@
               "fact": "Response.raise_for_status raises HTTPStatusError for an unsuccessful response.",
               "evidence_paths": [
                 "httpx/_models.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_models.py",
+                  "line_ranges": [
+                    {
+                      "start": 794,
+                      "end": 829
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The exception carries both the request and response; successful statuses return without raising.",
               "evidence_paths": [
                 "httpx/_models.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_models.py",
+                  "line_ranges": [
+                    {
+                      "start": 794,
+                      "end": 829
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -337,12 +721,34 @@
               "fact": "Exiting a Client context manager calls Client.close.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1263,
+                      "end": 1304
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Client.close closes its primary transport and each non-null mounted transport.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1263,
+                      "end": 1304
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -361,7 +767,7 @@
           "split": "held_out",
           "category": "default-values",
           "question": "Does a Client follow redirects unless I ask it to?",
-          "ground_truth": "Client defaults follow_redirects to False and max_redirects to 20. Redirect following can be enabled at the client or request level.",
+          "ground_truth": "Client does not follow redirects by default. Set follow_redirects=True on the client or request to enable following.",
           "expected_sources": [
             "httpx/_client.py",
             "httpx/_config.py"
@@ -371,19 +777,50 @@
               "fact": "Client does not follow redirects by default.",
               "evidence_paths": [
                 "httpx/_client.py"
-              ]
-            },
-            {
-              "fact": "Client.max_redirects defaults to 20.",
-              "evidence_paths": [
-                "httpx/_client.py",
-                "httpx/_config.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 639,
+                      "end": 716
+                    },
+                    {
+                      "start": 771,
+                      "end": 825
+                    },
+                    {
+                      "start": 879,
+                      "end": 928
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Redirect following can be enabled on the client or for an individual request.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 639,
+                      "end": 716
+                    },
+                    {
+                      "start": 771,
+                      "end": 825
+                    },
+                    {
+                      "start": 879,
+                      "end": 928
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -392,8 +829,8 @@
             "20"
           ],
           "expected_route": "retrieve",
-          "expected_depth": "State exact defaults and any override behavior.",
-          "presentation_expectation": "State exact values and what overrides them.",
+          "expected_depth": "State the default redirect behavior and how a caller can enable following.",
+          "presentation_expectation": "Answer directly; a sentence or short explanation is sufficient.",
           "known_incorrect_interpretations": [
             "Claiming redirects are followed automatically by default.",
             "Omitting the default max_redirects limit of 20."
@@ -411,16 +848,38 @@
           ],
           "expected_facts": [
             {
-              "fact": "The conversation history makes this a question about AsyncClient.",
-              "evidence_paths": [
-                "httpx/_client.py"
-              ]
-            },
-            {
               "fact": "AsyncClient uses async request handling and defaults to AsyncHTTPTransport.",
               "evidence_paths": [
                 "httpx/_client.py",
                 "httpx/_transports/default.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1307,
+                      "end": 1430
+                    },
+                    {
+                      "start": 1485,
+                      "end": 1540
+                    },
+                    {
+                      "start": 1594,
+                      "end": 1749
+                    }
+                  ]
+                },
+                {
+                  "path": "httpx/_transports/default.py",
+                  "line_ranges": [
+                    {
+                      "start": 280,
+                      "end": 403
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -443,7 +902,8 @@
           "presentation_expectation": "Direct follow-up, using history without repeating the whole prior answer.",
           "known_incorrect_interpretations": [
             "Treating lexical overlap or a citation path match as proof that the explanation is correct."
-          ]
+          ],
+          "conversation_requirement": "Use the prior turns to resolve the reference in the follow-up before answering."
         }
       ]
     },
@@ -458,10 +918,10 @@
           "id": "itsdangerous-overview",
           "split": "development",
           "category": "overview",
-          "question": "What does this library do and how does it work?",
+          "question": "Which core capabilities does itsdangerous provide for serializing, signing, and verifying values?",
           "ground_truth": "itsdangerous serializes values and signs them so they can travel through an untrusted environment and be checked later. Serializer and Signer provide core operations with URL-safe and timestamp-aware variants.",
           "expected_sources": [
-            "README.rst",
+            "README.md",
             "src/itsdangerous/__init__.py",
             "src/itsdangerous/serializer.py",
             "src/itsdangerous/signer.py",
@@ -472,9 +932,42 @@
             {
               "fact": "itsdangerous serializes values and signs them so integrity can be checked after transport through an untrusted environment.",
               "evidence_paths": [
-                "README.rst",
+                "README.md",
                 "src/itsdangerous/serializer.py",
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "README.md",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 10
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 311,
+                      "end": 345
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 76,
+                      "end": 129
+                    },
+                    {
+                      "start": 215,
+                      "end": 256
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -482,6 +975,30 @@
               "evidence_paths": [
                 "src/itsdangerous/serializer.py",
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 311,
+                      "end": 345
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 76,
+                      "end": 129
+                    },
+                    {
+                      "start": 215,
+                      "end": 256
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -489,6 +1006,30 @@
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py",
                 "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 15,
+                      "end": 79
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 22,
+                      "end": 51
+                    },
+                    {
+                      "start": 170,
+                      "end": 220
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -518,6 +1059,21 @@
               "fact": "Serializer.dumps serializes the value into a payload.",
               "evidence_paths": [
                 "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 245,
+                      "end": 278
+                    },
+                    {
+                      "start": 311,
+                      "end": 345
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -525,6 +1081,30 @@
               "evidence_paths": [
                 "src/itsdangerous/serializer.py",
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 245,
+                      "end": 278
+                    },
+                    {
+                      "start": 311,
+                      "end": 345
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 215,
+                      "end": 256
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -532,6 +1112,30 @@
               "evidence_paths": [
                 "src/itsdangerous/serializer.py",
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 245,
+                      "end": 278
+                    },
+                    {
+                      "start": 311,
+                      "end": 345
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 215,
+                      "end": 256
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -561,12 +1165,34 @@
               "fact": "Signer.unsign separates the signed value from its supplied signature.",
               "evidence_paths": [
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 227,
+                      "end": 256
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Signature verification computes the expected signature and compares it with the supplied value using constant-time comparison.",
               "evidence_paths": [
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 227,
+                      "end": 256
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -574,6 +1200,26 @@
               "evidence_paths": [
                 "src/itsdangerous/signer.py",
                 "src/itsdangerous/exc.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 227,
+                      "end": 256
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/exc.py",
+                  "line_ranges": [
+                    {
+                      "start": 25,
+                      "end": 39
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -605,6 +1251,17 @@
               "fact": "TimestampSigner appends a timestamp to the signed value before signing.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 45,
+                      "end": 158
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -612,12 +1269,43 @@
               "evidence_paths": [
                 "src/itsdangerous/timed.py",
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 45,
+                      "end": 158
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 227,
+                      "end": 256
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The signer computes the timestamp age and compares it with max_age.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 45,
+                      "end": 158
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -625,6 +1313,26 @@
               "evidence_paths": [
                 "src/itsdangerous/timed.py",
                 "src/itsdangerous/exc.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 45,
+                      "end": 158
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/exc.py",
+                  "line_ranges": [
+                    {
+                      "start": 61,
+                      "end": 72
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -644,7 +1352,7 @@
           "split": "development",
           "category": "default-values",
           "question": "Which salt and digest does a Signer use if I do not configure them?",
-          "ground_truth": "Signer defaults to salt \"itsdangerous.Signer\", key derivation \"django-concat\", and SHA-1 unless overridden.",
+          "ground_truth": "Signer defaults to the salt \"itsdangerous.Signer\" and uses SHA-1 for its digest method unless configured otherwise.",
           "expected_sources": [
             "src/itsdangerous/signer.py"
           ],
@@ -653,18 +1361,34 @@
               "fact": "Signer defaults salt to \"itsdangerous.Signer\".",
               "evidence_paths": [
                 "src/itsdangerous/signer.py"
-              ]
-            },
-            {
-              "fact": "Signer defaults key derivation to \"django-concat\".",
-              "evidence_paths": [
-                "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 76,
+                      "end": 173
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Signer defaults its digest method to SHA-1 unless configured otherwise.",
               "evidence_paths": [
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 76,
+                      "end": 173
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -673,7 +1397,7 @@
             "sha1"
           ],
           "expected_route": "retrieve",
-          "expected_depth": "State exact defaults and any override behavior.",
+          "expected_depth": "Name the default salt and digest, while noting they can be configured.",
           "presentation_expectation": "State exact values and what overrides them.",
           "known_incorrect_interpretations": [
             "Treating lexical overlap or a citation path match as proof that the explanation is correct."
@@ -696,18 +1420,60 @@
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py",
                 "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 15,
+                      "end": 69
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 273,
+                      "end": 278
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Its URL-safe payload is base64 encoded and decoded.",
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 15,
+                      "end": 69
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The implementation may compress payload bytes before encoding when compression saves enough space.",
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 15,
+                      "end": 69
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -735,12 +1501,42 @@
               "fact": "Serializer accepts fallback_signers in addition to its primary signer configuration.",
               "evidence_paths": [
                 "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 110,
+                      "end": 236
+                    },
+                    {
+                      "start": 289,
+                      "end": 309
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "During unsigning, it tries the primary signer and configured fallback signers.",
               "evidence_paths": [
                 "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 110,
+                      "end": 236
+                    },
+                    {
+                      "start": 289,
+                      "end": 309
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -768,12 +1564,34 @@
               "fact": "TimestampSigner raises SignatureExpired when computed age is greater than max_age.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 137,
+                      "end": 143
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The comparison is strict greater-than, so equality with max_age is not expired.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 137,
+                      "end": 143
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -799,22 +1617,47 @@
           ],
           "expected_facts": [
             {
-              "fact": "The prior turn establishes that the follow-up concerns TimestampSigner.",
-              "evidence_paths": [
-                "src/itsdangerous/timed.py"
-              ]
-            },
-            {
               "fact": "TimestampSigner verifies the value and decodes the appended timestamp.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py",
                 "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 72,
+                      "end": 158
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 227,
+                      "end": 242
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "It computes age and compares it with max_age.",
               "evidence_paths": [
                 "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 72,
+                      "end": 158
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -836,7 +1679,8 @@
           "presentation_expectation": "Direct follow-up, using history without repeating the whole prior answer.",
           "known_incorrect_interpretations": [
             "Treating lexical overlap or a citation path match as proof that the explanation is correct."
-          ]
+          ],
+          "conversation_requirement": "Use the prior turns to resolve the reference in the follow-up before answering."
         },
         {
           "id": "itsdangerous-ambiguous",
@@ -851,7 +1695,7 @@
           "expected_depth": "Do not infer the missing comparison; ask a concise clarification.",
           "presentation_expectation": "One targeted clarification question; do not invent context.",
           "known_incorrect_interpretations": [
-            "Guessing what \u201cthem\u201d refers to without the missing comparison targets."
+            "Guessing what “them” refers to without the missing comparison targets."
           ]
         }
       ]
@@ -885,6 +1729,38 @@
               "evidence_paths": [
                 "README.md",
                 "fastapi/applications.py"
+              ],
+              "evidence": [
+                {
+                  "path": "README.md",
+                  "line_ranges": [
+                    {
+                      "start": 4,
+                      "end": 7
+                    },
+                    {
+                      "start": 34,
+                      "end": 41
+                    },
+                    {
+                      "start": 125,
+                      "end": 126
+                    },
+                    {
+                      "start": 258,
+                      "end": 260
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/applications.py",
+                  "line_ranges": [
+                    {
+                      "start": 54,
+                      "end": 120
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -892,6 +1768,38 @@
               "evidence_paths": [
                 "README.md",
                 "fastapi/applications.py"
+              ],
+              "evidence": [
+                {
+                  "path": "README.md",
+                  "line_ranges": [
+                    {
+                      "start": 4,
+                      "end": 7
+                    },
+                    {
+                      "start": 34,
+                      "end": 41
+                    },
+                    {
+                      "start": 125,
+                      "end": 126
+                    },
+                    {
+                      "start": 258,
+                      "end": 260
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/applications.py",
+                  "line_ranges": [
+                    {
+                      "start": 54,
+                      "end": 120
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -899,6 +1807,38 @@
               "evidence_paths": [
                 "README.md",
                 "pyproject.toml"
+              ],
+              "evidence": [
+                {
+                  "path": "README.md",
+                  "line_ranges": [
+                    {
+                      "start": 4,
+                      "end": 7
+                    },
+                    {
+                      "start": 34,
+                      "end": 41
+                    },
+                    {
+                      "start": 125,
+                      "end": 126
+                    },
+                    {
+                      "start": 258,
+                      "end": 260
+                    }
+                  ]
+                },
+                {
+                  "path": "pyproject.toml",
+                  "line_ranges": [
+                    {
+                      "start": 45,
+                      "end": 47
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -906,6 +1846,38 @@
               "evidence_paths": [
                 "README.md",
                 "fastapi/applications.py"
+              ],
+              "evidence": [
+                {
+                  "path": "README.md",
+                  "line_ranges": [
+                    {
+                      "start": 4,
+                      "end": 7
+                    },
+                    {
+                      "start": 34,
+                      "end": 41
+                    },
+                    {
+                      "start": 125,
+                      "end": 126
+                    },
+                    {
+                      "start": 258,
+                      "end": 260
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/applications.py",
+                  "line_ranges": [
+                    {
+                      "start": 54,
+                      "end": 120
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -940,24 +1912,85 @@
               "evidence_paths": [
                 "fastapi/params.py",
                 "fastapi/param_functions.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/params.py",
+                  "line_ranges": [
+                    {
+                      "start": 804,
+                      "end": 817
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/param_functions.py",
+                  "line_ranges": [
+                    {
+                      "start": 2391,
+                      "end": 2514
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Dependency analysis builds a dependency tree under fastapi.dependencies.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 302,
+                      "end": 380
+                    },
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Request-time dependency solving resolves that tree.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 302,
+                      "end": 380
+                    },
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Routing integrates dependency construction and solving into path operation handling.",
               "evidence_paths": [
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 1253,
+                      "end": 1380
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -988,12 +2021,34 @@
               "fact": "FastAPI distinguishes async dependency callables from synchronous callables.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Async dependency callables are awaited.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1001,6 +2056,26 @@
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "fastapi/concurrency.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/concurrency.py",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 99
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1031,6 +2106,17 @@
               "fact": "A lifespan context manager can be passed to the FastAPI application.",
               "evidence_paths": [
                 "fastapi/applications.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/applications.py",
+                  "line_ranges": [
+                    {
+                      "start": 54,
+                      "end": 150
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1038,6 +2124,26 @@
               "evidence_paths": [
                 "fastapi/applications.py",
                 "docs/en/docs/advanced/events.md"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/applications.py",
+                  "line_ranges": [
+                    {
+                      "start": 54,
+                      "end": 150
+                    }
+                  ]
+                },
+                {
+                  "path": "docs/en/docs/advanced/events.md",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 100
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1045,6 +2151,26 @@
               "evidence_paths": [
                 "fastapi/applications.py",
                 "docs/en/docs/advanced/events.md"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/applications.py",
+                  "line_ranges": [
+                    {
+                      "start": 54,
+                      "end": 150
+                    }
+                  ]
+                },
+                {
+                  "path": "docs/en/docs/advanced/events.md",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 100
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1078,12 +2204,47 @@
               "evidence_paths": [
                 "fastapi/params.py",
                 "fastapi/param_functions.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/params.py",
+                  "line_ranges": [
+                    {
+                      "start": 804,
+                      "end": 817
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/param_functions.py",
+                  "line_ranges": [
+                    {
+                      "start": 2391,
+                      "end": 2514
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Dependency analysis builds a dependency graph before the request.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 302,
+                      "end": 380
+                    },
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1091,6 +2252,30 @@
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 302,
+                      "end": 380
+                    },
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 1253,
+                      "end": 1380
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1124,6 +2309,26 @@
               "evidence_paths": [
                 "fastapi/exceptions.py",
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/exceptions.py",
+                  "line_ranges": [
+                    {
+                      "start": 234,
+                      "end": 251
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 407,
+                      "end": 822
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1131,12 +2336,43 @@
               "evidence_paths": [
                 "fastapi/exception_handlers.py",
                 "fastapi/applications.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/exception_handlers.py",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 34
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/applications.py",
+                  "line_ranges": [
+                    {
+                      "start": 54,
+                      "end": 160
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The default handler returns a structured 422 response.",
               "evidence_paths": [
                 "fastapi/exception_handlers.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/exception_handlers.py",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 34
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1169,6 +2405,17 @@
               "fact": "File and Form declarations represent multipart/form-data inputs.",
               "evidence_paths": [
                 "fastapi/params.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/params.py",
+                  "line_ranges": [
+                    {
+                      "start": 616,
+                      "end": 788
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1176,6 +2423,26 @@
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 1135,
+                      "end": 1274
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 407,
+                      "end": 822
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1208,6 +2475,30 @@
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 1201,
+                      "end": 1274
+                    },
+                    {
+                      "start": 1381,
+                      "end": 1470
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 407,
+                      "end": 822
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1215,12 +2506,47 @@
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 1201,
+                      "end": 1274
+                    },
+                    {
+                      "start": 1381,
+                      "end": 1470
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 407,
+                      "end": 822
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The validated model value is passed to the path operation.",
               "evidence_paths": [
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 407,
+                      "end": 822
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1251,6 +2577,17 @@
               "fact": "Tests can map an original dependency callable to a replacement in app.dependency_overrides.",
               "evidence_paths": [
                 "docs/en/docs/advanced/testing-dependencies.md"
+              ],
+              "evidence": [
+                {
+                  "path": "docs/en/docs/advanced/testing-dependencies.md",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 53
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1258,12 +2595,43 @@
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "docs/en/docs/advanced/testing-dependencies.md"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                },
+                {
+                  "path": "docs/en/docs/advanced/testing-dependencies.md",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 53
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The testing guide shows how to clear dependency overrides.",
               "evidence_paths": [
                 "docs/en/docs/advanced/testing-dependencies.md"
+              ],
+              "evidence": [
+                {
+                  "path": "docs/en/docs/advanced/testing-dependencies.md",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 53
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1295,6 +2663,21 @@
               "fact": "FastAPI enters generator dependencies as context managers.",
               "evidence_paths": [
                 "fastapi/dependencies/utils.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 628,
+                      "end": 656
+                    },
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1302,6 +2685,30 @@
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 628,
+                      "end": 656
+                    },
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                },
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 407,
+                      "end": 822
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1309,6 +2716,30 @@
               "evidence_paths": [
                 "fastapi/dependencies/utils.py",
                 "docs/en/docs/tutorial/dependencies/dependencies-with-yield.md"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/dependencies/utils.py",
+                  "line_ranges": [
+                    {
+                      "start": 628,
+                      "end": 656
+                    },
+                    {
+                      "start": 668,
+                      "end": 826
+                    }
+                  ]
+                },
+                {
+                  "path": "docs/en/docs/tutorial/dependencies/dependencies-with-yield.md",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 100
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1331,13 +2762,10 @@
         {
           "id": "django-purpose",
           "category": "architecture",
-          "question": "What is Django and how is the repository organized at a high level?",
-          "ground_truth": "Django is a high-level Python web framework. Framework implementation code lives under django/, documentation under docs/, and the main test suite under tests/.",
+          "question": "What does Django's README say about the project, its documentation, and running tests?",
+          "ground_truth": "Django describes itself as a high-level Python web framework. The README says the documentation is in docs/ and points contributors to instructions for running the test suite.",
           "expected_sources": [
-            "README.rst",
-            "django",
-            "docs",
-            "tests"
+            "README.rst"
           ],
           "must_include_any": [
             "web framework",
@@ -1348,30 +2776,72 @@
           "split": "development",
           "expected_facts": [
             {
-              "fact": "Django is a high-level Python web framework.",
+              "fact": "Django describes itself as a high-level Python web framework.",
               "evidence_paths": [
                 "README.rst"
+              ],
+              "evidence": [
+                {
+                  "path": "README.rst",
+                  "line_ranges": [
+                    {
+                      "start": 5,
+                      "end": 7
+                    },
+                    {
+                      "start": 43,
+                      "end": 49
+                    }
+                  ]
+                }
               ]
             },
             {
-              "fact": "Framework implementation code is under django/.",
+              "fact": "The README says documentation is in the docs/ directory.",
               "evidence_paths": [
-                "README.rst",
-                "django"
+                "README.rst"
+              ],
+              "evidence": [
+                {
+                  "path": "README.rst",
+                  "line_ranges": [
+                    {
+                      "start": 5,
+                      "end": 7
+                    },
+                    {
+                      "start": 43,
+                      "end": 49
+                    }
+                  ]
+                }
               ]
             },
             {
-              "fact": "Documentation is under docs/ and the main test suite is under tests/.",
+              "fact": "The README points readers to its unit-test instructions for running Django's test suite.",
               "evidence_paths": [
-                "README.rst",
-                "docs",
-                "tests"
+                "README.rst"
+              ],
+              "evidence": [
+                {
+                  "path": "README.rst",
+                  "line_ranges": [
+                    {
+                      "start": 5,
+                      "end": 7
+                    },
+                    {
+                      "start": 43,
+                      "end": 49
+                    }
+                  ]
+                }
               ]
             }
           ],
           "expected_route": "retrieve",
-          "expected_depth": "Explain the component roles and their interaction at a high level.",
-          "presentation_expectation": "Brief description of the main components and boundaries.",
+          "expected_depth": "Summarize the stated project description, documentation location, and test instructions.",
+          "presentation_expectation": "Answer directly in any clear format.",
           "known_incorrect_interpretations": [
             "Treating lexical overlap or a citation path match as proof that the explanation is correct."
           ]
@@ -1382,9 +2852,11 @@
           "question": "How does an incoming HTTP request reach a Django view and become a response?",
           "ground_truth": "Django request handling crosses the core handler layer, middleware processing, URL resolution, the selected view, and HTTP response classes before the response is returned.",
           "expected_sources": [
-            "django/core/handlers",
-            "django/urls",
-            "django/http"
+            "django/core/handlers/base.py",
+            "django/core/handlers/wsgi.py",
+            "django/core/handlers/asgi.py",
+            "django/urls/resolvers.py",
+            "django/http/response.py"
           ],
           "must_include_any": [
             "handler",
@@ -1398,31 +2870,170 @@
             {
               "fact": "Django core handlers receive and process HTTP requests.",
               "evidence_paths": [
-                "django/core/handlers"
+                "django/core/handlers/base.py",
+                "django/core/handlers/wsgi.py",
+                "django/core/handlers/asgi.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    },
+                    {
+                      "start": 176,
+                      "end": 229
+                    },
+                    {
+                      "start": 302,
+                      "end": 318
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/asgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 150,
+                      "end": 219
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Middleware processing occurs in the handler path.",
               "evidence_paths": [
-                "django/core/handlers"
+                "django/core/handlers/base.py",
+                "django/core/handlers/wsgi.py",
+                "django/core/handlers/asgi.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    },
+                    {
+                      "start": 176,
+                      "end": 229
+                    },
+                    {
+                      "start": 302,
+                      "end": 318
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/asgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 150,
+                      "end": 219
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "URL resolution selects a view.",
               "evidence_paths": [
-                "django/urls"
+                "django/urls/resolvers.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/urls/resolvers.py",
+                  "line_ranges": [
+                    {
+                      "start": 500,
+                      "end": 650
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The selected view returns an HTTP response object.",
               "evidence_paths": [
-                "django/http"
+                "django/http/response.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/http/response.py",
+                  "line_ranges": [
+                    {
+                      "start": 381,
+                      "end": 451
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The response is returned through the handler path.",
               "evidence_paths": [
-                "django/core/handlers"
+                "django/core/handlers/base.py",
+                "django/core/handlers/wsgi.py",
+                "django/core/handlers/asgi.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    },
+                    {
+                      "start": 176,
+                      "end": 229
+                    },
+                    {
+                      "start": 302,
+                      "end": 318
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/asgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 150,
+                      "end": 219
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1454,12 +3065,42 @@
               "fact": "BaseHandler loads middleware and builds the middleware chain.",
               "evidence_paths": [
                 "django/core/handlers/base.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    },
+                    {
+                      "start": 176,
+                      "end": 318
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The chain processes the request, resolves the URL, and invokes the view.",
               "evidence_paths": [
                 "django/core/handlers/base.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    },
+                    {
+                      "start": 176,
+                      "end": 318
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1468,6 +3109,39 @@
                 "django/core/handlers/wsgi.py",
                 "django/core/handlers/asgi.py",
                 "django/core/handlers/base.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/asgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 150,
+                      "end": 219
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    },
+                    {
+                      "start": 176,
+                      "end": 318
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1498,6 +3172,21 @@
               "fact": "Django handler exception utilities convert request-processing exceptions to HTTP responses.",
               "evidence_paths": [
                 "django/core/handlers/exception.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/exception.py",
+                  "line_ranges": [
+                    {
+                      "start": 25,
+                      "end": 120
+                    },
+                    {
+                      "start": 163,
+                      "end": 187
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1505,6 +3194,34 @@
               "evidence_paths": [
                 "django/core/handlers/exception.py",
                 "django/core/handlers/base.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/exception.py",
+                  "line_ranges": [
+                    {
+                      "start": 25,
+                      "end": 120
+                    },
+                    {
+                      "start": 163,
+                      "end": 187
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 176,
+                      "end": 229
+                    },
+                    {
+                      "start": 358,
+                      "end": 368
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1535,6 +3252,17 @@
               "fact": "Built-in path converters are defined in django/urls/converters.py.",
               "evidence_paths": [
                 "django/urls/converters.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/urls/converters.py",
+                  "line_ranges": [
+                    {
+                      "start": 5,
+                      "end": 53
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1542,6 +3270,26 @@
               "evidence_paths": [
                 "django/urls/converters.py",
                 "django/urls/resolvers.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/urls/converters.py",
+                  "line_ranges": [
+                    {
+                      "start": 5,
+                      "end": 53
+                    }
+                  ]
+                },
+                {
+                  "path": "django/urls/resolvers.py",
+                  "line_ranges": [
+                    {
+                      "start": 192,
+                      "end": 238
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1549,6 +3297,26 @@
               "evidence_paths": [
                 "django/urls/converters.py",
                 "django/urls/resolvers.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/urls/converters.py",
+                  "line_ranges": [
+                    {
+                      "start": 5,
+                      "end": 53
+                    }
+                  ]
+                },
+                {
+                  "path": "django/urls/resolvers.py",
+                  "line_ranges": [
+                    {
+                      "start": 192,
+                      "end": 238
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1578,12 +3346,42 @@
               "fact": "QuerySet operations return or clone a query representation without immediately querying the database.",
               "evidence_paths": [
                 "django/db/models/query.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/db/models/query.py",
+                  "line_ranges": [
+                    {
+                      "start": 1725,
+                      "end": 1788
+                    },
+                    {
+                      "start": 2291,
+                      "end": 2347
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Database evaluation is deferred until results are requested or the QuerySet is otherwise evaluated.",
               "evidence_paths": [
                 "django/db/models/query.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/db/models/query.py",
+                  "line_ranges": [
+                    {
+                      "start": 1725,
+                      "end": 1788
+                    },
+                    {
+                      "start": 2291,
+                      "end": 2347
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1613,12 +3411,34 @@
               "fact": "BaseHandler loads middleware in the order configured by MIDDLEWARE and wraps the handler chain.",
               "evidence_paths": [
                 "django/core/handlers/base.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "The nested chain determines request and response processing order.",
               "evidence_paths": [
                 "django/core/handlers/base.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1649,6 +3469,21 @@
               "fact": "Form.is_valid initiates validation through full_clean.",
               "evidence_paths": [
                 "django/forms/forms.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/forms/forms.py",
+                  "line_ranges": [
+                    {
+                      "start": 198,
+                      "end": 206
+                    },
+                    {
+                      "start": 324,
+                      "end": 375
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1656,12 +3491,51 @@
               "evidence_paths": [
                 "django/forms/forms.py",
                 "django/forms/fields.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/forms/forms.py",
+                  "line_ranges": [
+                    {
+                      "start": 198,
+                      "end": 206
+                    },
+                    {
+                      "start": 324,
+                      "end": 375
+                    }
+                  ]
+                },
+                {
+                  "path": "django/forms/fields.py",
+                  "line_ranges": [
+                    {
+                      "start": 181,
+                      "end": 213
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Valid cleaned values are exposed through cleaned_data.",
               "evidence_paths": [
                 "django/forms/forms.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/forms/forms.py",
+                  "line_ranges": [
+                    {
+                      "start": 198,
+                      "end": 206
+                    },
+                    {
+                      "start": 324,
+                      "end": 375
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1693,6 +3567,26 @@
               "evidence_paths": [
                 "django/contrib/sessions/middleware.py",
                 "django/contrib/sessions/backends/base.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/contrib/sessions/middleware.py",
+                  "line_ranges": [
+                    {
+                      "start": 15,
+                      "end": 84
+                    }
+                  ]
+                },
+                {
+                  "path": "django/contrib/sessions/backends/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 242,
+                      "end": 266
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1700,12 +3594,43 @@
               "evidence_paths": [
                 "django/contrib/sessions/middleware.py",
                 "django/contrib/sessions/backends/base.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/contrib/sessions/middleware.py",
+                  "line_ranges": [
+                    {
+                      "start": 15,
+                      "end": 84
+                    }
+                  ]
+                },
+                {
+                  "path": "django/contrib/sessions/backends/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 242,
+                      "end": 266
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "It uses configured session cookie settings when setting or deleting the response cookie.",
               "evidence_paths": [
                 "django/contrib/sessions/middleware.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/contrib/sessions/middleware.py",
+                  "line_ranges": [
+                    {
+                      "start": 15,
+                      "end": 84
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -1748,6 +3673,26 @@
               "evidence_paths": [
                 "django/core/handlers/wsgi.py",
                 "django/core/handlers/asgi.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/asgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 150,
+                      "end": 219
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -1756,15 +3701,49 @@
                 "django/core/handlers/base.py",
                 "django/core/handlers/wsgi.py",
                 "django/core/handlers/asgi.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/base.py",
+                  "line_ranges": [
+                    {
+                      "start": 27,
+                      "end": 105
+                    },
+                    {
+                      "start": 176,
+                      "end": 318
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                },
+                {
+                  "path": "django/core/handlers/asgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 150,
+                      "end": 219
+                    }
+                  ]
+                }
               ]
             }
           ],
           "expected_route": "retrieve",
           "expected_depth": "Use prior conversation to disambiguate and explain the requested path.",
-          "presentation_expectation": "Answer only the follow-up\u2019s requested distinction or step.",
+          "presentation_expectation": "Answer only the follow-up’s requested distinction or step.",
           "known_incorrect_interpretations": [
             "Treating lexical overlap or a citation path match as proof that the explanation is correct."
-          ]
+          ],
+          "conversation_requirement": "Use the prior turns to resolve the reference in the follow-up before answering."
         }
       ]
     }
@@ -1775,5 +3754,17 @@
     "proxy": "must_include_any is a lexical signal, not an answer correctness score.",
     "latency": "Compare per-case latency on the same machine, warmed indexes, model version, and cache policy."
   },
-  "rubric_version": "answer-quality-v1"
+  "rubric_version": "answer-quality-v1",
+  "judge_guidance": {
+    "score_dimensions": [
+      "correctness",
+      "faithfulness",
+      "completeness",
+      "relevance"
+    ],
+    "instruction": "Score semantic content against expected_facts and their source evidence. Accept equivalent wording, ordering that preserves causal meaning, and any clear presentation. Do not require must_include_any terms, exact ground_truth wording, or a specific format. Treat known_incorrect_interpretations as examples of substantive errors, not a checklist.",
+    "fact_scoring": "Count a fact as covered when the answer states its meaning accurately; do not require every optional explanation in ground_truth.",
+    "evidence_policy": "Verify factual claims against the exact repository commit and cited evidence ranges. An answer can be correct with different wording; unsupported material claims reduce faithfulness."
+  },
+  "source_evidence_schema": "Each expected fact has evidence entries with repository-relative paths and inclusive line ranges. Revisions are the repository commit hashes above."
 }

@@ -1,0 +1,502 @@
+{
+  "schema_version": 1,
+  "title": "Code Compass independent natural-language answer-quality holdout v3",
+  "rubric_version": "answer-quality-v1",
+  "frozen_on": "2026-12-12",
+  "status": "baseline_answers_captured_no_judge_scores",
+  "case_count": 8,
+  "purpose": "Fresh held-out evaluation authored after v2 exposure; source-verified against exact pinned commits and existing deployed index snapshots.",
+  "source_verification": "Evidence paths and inclusive line ranges were checked against local Git checkouts at the exact revisions recorded below.",
+  "repositories": [
+    {
+      "id": "httpx",
+      "github_url": "https://github.com/encode/httpx/tree/26d48e0634e6ee9cdc0533996db289ce4b430177",
+      "commit": "26d48e0634e6ee9cdc0533996db289ce4b430177",
+      "cases": [
+        {
+          "id": "httpx-send-stream-control-v3",
+          "split": "held_out",
+          "category": "conditional-behavior",
+          "question": "When does Client.send() read the response body, and what happens if that read raises?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Client.send() calls response.read() only when stream is false.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 879,
+                      "end": 927
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "If response.read() raises any BaseException, Client.send() closes the response and re-raises the exception.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 915,
+                      "end": 927
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "ground_truth": "Client.send() calls response.read() only when stream is false. If response.read() raises any BaseException, Client.send() closes the response and re-raises the exception.",
+          "expected_depth": "Explain the implementation behavior and its conditions directly.",
+          "presentation_expectation": "Accept concise prose or another clear format; cite supporting implementation lines.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "httpx-client-context-lifecycle-v3",
+          "split": "held_out",
+          "category": "resource-lifecycle",
+          "question": "How does entering and leaving a Client context manager affect its state and mounted transports?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Entering is allowed only while the client is UNOPENED; attempting to enter an already OPENED or CLOSED client raises RuntimeError.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1275,
+                      "end": 1291
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "On entry, the main transport and each non-null mounted transport are entered.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1283,
+                      "end": 1291
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "On exit, the client becomes CLOSED and its main and non-null mounted transports receive __exit__ with the supplied exception details.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1293,
+                      "end": 1305
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "ground_truth": "Entering is allowed only while the client is UNOPENED; attempting to enter an already OPENED or CLOSED client raises RuntimeError. On entry, the main transport and each non-null mounted transport are entered. On exit, the client becomes CLOSED and its main and non-null mounted transports receive __exit__ with the supplied exception details.",
+          "expected_depth": "Explain the implementation behavior and its conditions directly.",
+          "presentation_expectation": "Accept concise prose or another clear format; cite supporting implementation lines.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "httpx-send-request-setup-v3",
+          "split": "held_out",
+          "category": "execution-flow",
+          "question": "Before Client.send() delegates a request, which request settings does it resolve and what happens when the client is already closed?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "A closed client raises RuntimeError before sending.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 898,
+                      "end": 903
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "Client.send() marks the client OPENED, resolves the default redirect setting, sets the request timeout, and builds request authentication before sending through auth and redirect handling.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 904,
+                      "end": 918
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "ground_truth": "A closed client raises RuntimeError before sending. Client.send() marks the client OPENED, resolves the default redirect setting, sets the request timeout, and builds request authentication before sending through auth and redirect handling.",
+          "expected_depth": "Explain the implementation behavior and its conditions directly.",
+          "presentation_expectation": "Accept concise prose or another clear format; cite supporting implementation lines.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "httpx-context-closed-followup-v3",
+          "split": "held_out",
+          "category": "conversational-follow-up",
+          "question": "You said the client context manager closes its transports. Does calling Client.close() repeatedly also close mounted transports?",
+          "turns": [
+            {
+              "role": "assistant",
+              "content": "A Client context manager marks the client closed and exits its main and mounted transports."
+            }
+          ],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Client.close() acts only when the state is not CLOSED, then marks the client CLOSED and closes the main transport.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1263,
+                      "end": 1273
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "It also closes each mounted transport whose value is not None.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1263,
+                      "end": 1273
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "ground_truth": "Client.close() acts only when the state is not CLOSED, then marks the client CLOSED and closes the main transport. It also closes each mounted transport whose value is not None.",
+          "expected_depth": "Explain the implementation behavior and its conditions directly.",
+          "presentation_expectation": "Accept concise prose or another clear format; cite supporting implementation lines.",
+          "known_incorrect_interpretations": []
+        }
+      ]
+    },
+    {
+      "id": "itsdangerous",
+      "github_url": "https://github.com/pallets/itsdangerous/tree/096c8d42545d3b68ea21a4f890fb2b2d8979c0bd",
+      "commit": "096c8d42545d3b68ea21a4f890fb2b2d8979c0bd",
+      "cases": [
+        {
+          "id": "itsdangerous-fallback-signer-order-v3",
+          "split": "held_out",
+          "category": "implementation-details",
+          "question": "In what order does Serializer.iter_unsigners() produce signers when fallback_signers and multiple secret keys are configured?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "src/itsdangerous/serializer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "It yields the configured signer first.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 289,
+                      "end": 310
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "It then processes each fallback: a dict supplies kwargs for the configured signer, a tuple supplies a signer and kwargs, and a bare fallback uses the configured signer kwargs.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 296,
+                      "end": 307
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "For each fallback it yields one signer per secret key in self.secret_keys.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 307,
+                      "end": 310
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "ground_truth": "It yields the configured signer first. It then processes each fallback: a dict supplies kwargs for the configured signer, a tuple supplies a signer and kwargs, and a bare fallback uses the configured signer kwargs. For each fallback it yields one signer per secret key in self.secret_keys.",
+          "expected_depth": "Explain the implementation behavior and its conditions directly.",
+          "presentation_expectation": "Accept concise prose or another clear format; cite supporting implementation lines.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "itsdangerous-timed-expiry-fallback-v3",
+          "split": "held_out",
+          "category": "conditional-behavior",
+          "question": "When TimedSerializer tries fallback signers, what does it do if a signer validates the signature but the timestamp is expired?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "src/itsdangerous/timed.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "TimedSerializer.loads() tries signers yielded by iter_unsigners() and returns the loaded payload (and timestamp when requested) after a successful unsign.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 185,
+                      "end": 215
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "SignatureExpired is re-raised immediately and does not cause the next fallback signer to be tried.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 207,
+                      "end": 215
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "Other BadSignature failures are saved and the loop continues to another signer.",
+              "evidence_paths": [
+                "src/itsdangerous/timed.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/timed.py",
+                  "line_ranges": [
+                    {
+                      "start": 207,
+                      "end": 220
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "ground_truth": "TimedSerializer.loads() tries signers yielded by iter_unsigners() and returns the loaded payload (and timestamp when requested) after a successful unsign. SignatureExpired is re-raised immediately and does not cause the next fallback signer to be tried. Other BadSignature failures are saved and the loop continues to another signer.",
+          "expected_depth": "Explain the implementation behavior and its conditions directly.",
+          "presentation_expectation": "Accept concise prose or another clear format; cite supporting implementation lines.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "itsdangerous-unsafe-load-result-v3",
+          "split": "held_out",
+          "category": "api-usage",
+          "question": "What does Serializer.loads_unsafe() return for a valid signature and for an invalid signature whose payload can still be decoded?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "src/itsdangerous/serializer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "loads_unsafe() returns a pair (signature_valid, payload), and is intended for debugging because bypassing signature verification can be dangerous.",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 351,
+                      "end": 373
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "For a valid signature it returns (True, the loaded value); for an invalid signature with decodable payload it returns (False, the decoded payload).",
+              "evidence_paths": [
+                "src/itsdangerous/serializer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/serializer.py",
+                  "line_ranges": [
+                    {
+                      "start": 369,
+                      "end": 397
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "ground_truth": "loads_unsafe() returns a pair (signature_valid, payload), and is intended for debugging because bypassing signature verification can be dangerous. For a valid signature it returns (True, the loaded value); for an invalid signature with decodable payload it returns (False, the decoded payload).",
+          "expected_depth": "Explain the implementation behavior and its conditions directly.",
+          "presentation_expectation": "Accept concise prose or another clear format; cite supporting implementation lines.",
+          "known_incorrect_interpretations": []
+        },
+        {
+          "id": "itsdangerous-signer-verify-multiple-keys-v3",
+          "split": "held_out",
+          "category": "conditional-behavior",
+          "question": "Does Signer.verify_signature() accept a signature made with any configured secret key, or only the newest key?",
+          "turns": [],
+          "expected_route": "retrieve",
+          "expected_sources": [
+            "src/itsdangerous/signer.py"
+          ],
+          "expected_facts": [
+            {
+              "fact": "Signer.verify_signature() iterates over self.secret_keys in reverse order and derives a key for each.",
+              "evidence_paths": [
+                "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 226,
+                      "end": 242
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "fact": "It returns true as soon as any derived key verifies the signature; if none do, it returns false.",
+              "evidence_paths": [
+                "src/itsdangerous/signer.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/signer.py",
+                  "line_ranges": [
+                    {
+                      "start": 226,
+                      "end": 242
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "ground_truth": "Signer.verify_signature() iterates over self.secret_keys in reverse order and derives a key for each. It returns true as soon as any derived key verifies the signature; if none do, it returns false.",
+          "expected_depth": "Explain the implementation behavior and its conditions directly.",
+          "presentation_expectation": "Accept concise prose or another clear format; cite supporting implementation lines.",
+          "known_incorrect_interpretations": []
+        }
+      ]
+    }
+  ],
+  "judge_guidance": {
+    "semantic_equivalence": "Accept accurate paraphrases and clear presentation; do not demand exact wording or format.",
+    "correctness": "Compare claims with source-verified essential facts.",
+    "faithfulness": "Judge only against actual generation context; if the exact context is unavailable, do not score faithfulness or substitute reconstructed snippets.",
+    "completeness": "Score each essential fact as 0, 0.5, or 1 and report the mean.",
+    "relevance": "Assess directness against the question and supplied conversation history.",
+    "ambiguity": "Score clarification behavior separately when expected_route is clarify."
+  },
+  "exposure": {
+    "status": "answers_captured",
+    "note": "This fresh held-out set was generated once against the deployed baseline task definition code-compass-prod-api:10. Do not use these cases for tuning; judge scoring was blocked because the deployed API omits the actual generation context."
+  }
+}

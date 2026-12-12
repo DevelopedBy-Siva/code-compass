@@ -2,11 +2,11 @@
   "schema_version": 1,
   "title": "Code Compass independent natural-language answer-quality holdout v2",
   "rubric_version": "answer-quality-v1",
-  "frozen_on": "2026-12-11",
-  "status": "frozen_not_evaluated",
-  "case_count": 8,
-  "purpose": "Fresh independent holdout to replace the exposed held-out portion of the original 40-case baseline for future candidate evaluation. Do not use these questions to tune a candidate.",
-  "source_verification": "Expected facts checked against source excerpts from the exact pinned commits, including live evaluation generation context where available and pinned raw source for HTTPX, itsdangerous, and FastAPI. Django facts were checked against the pinned evaluation source context.",
+  "frozen_on": "2026-12-12",
+  "status": "exposed_evaluated",
+  "case_count": 10,
+  "purpose": "Independent held-out evaluation questions source-verified against exact repository commits. Includes single-turn and history-dependent cases.",
+  "source_verification": "All evidence paths and inclusive line ranges were checked against the repository commits recorded in repositories[].commit.",
   "repositories": [
     {
       "id": "httpx",
@@ -28,12 +28,34 @@
               "fact": "Client.stream builds and sends a request with streaming enabled, then yields the response.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 828,
+                      "end": 877
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Its finally block closes the response when control leaves the context, including early exit and exceptions.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 828,
+                      "end": 877
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -57,18 +79,87 @@
               "fact": "Client.build_request merges the client base URL with a relative request URL.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 288,
+                      "end": 338
+                    },
+                    {
+                      "start": 340,
+                      "end": 389
+                    },
+                    {
+                      "start": 391,
+                      "end": 443
+                    },
+                    {
+                      "start": 584,
+                      "end": 591
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "It merges client and per-request headers, cookies, and query parameters.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 288,
+                      "end": 338
+                    },
+                    {
+                      "start": 340,
+                      "end": 389
+                    },
+                    {
+                      "start": 391,
+                      "end": 443
+                    },
+                    {
+                      "start": 584,
+                      "end": 591
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "When timeout is omitted, it carries the client timeout into the request extensions.",
               "evidence_paths": [
                 "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 288,
+                      "end": 338
+                    },
+                    {
+                      "start": 340,
+                      "end": 389
+                    },
+                    {
+                      "start": 391,
+                      "end": 443
+                    },
+                    {
+                      "start": 584,
+                      "end": 591
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -76,6 +167,52 @@
           "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
           "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
           "known_incorrect_interpretations": []
+        },
+        {
+          "id": "httpx-async-stream-context-followup-v3",
+          "split": "held_out",
+          "category": "multi-turn",
+          "question": "And what does the async stream context do on exit?",
+          "turns": [
+            {
+              "role": "user",
+              "content": "What does the synchronous Client.stream() context manager guarantee if response processing raises?"
+            },
+            {
+              "role": "assistant",
+              "content": "It closes the response when execution leaves the context, including when an exception occurs."
+            }
+          ],
+          "ground_truth": "The follow-up asks about AsyncClient.stream(). It yields the response and awaits response.aclose() in a finally block when the context exits.",
+          "expected_facts": [
+            {
+              "fact": "The async stream context awaits response.aclose() in a finally block when the context exits.",
+              "evidence_paths": [
+                "httpx/_client.py"
+              ],
+              "evidence": [
+                {
+                  "path": "httpx/_client.py",
+                  "line_ranges": [
+                    {
+                      "start": 1543,
+                      "end": 1592
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "expected_route": "retrieve",
+          "expected_depth": "Resolve the follow-up from history and state the async cleanup behavior.",
+          "presentation_expectation": "Answer directly in any clear format.",
+          "known_incorrect_interpretations": [
+            "Describing synchronous cleanup only or omitting cleanup on exceptional exit."
+          ],
+          "conversation_requirement": "Resolve “async stream” from the prior turn as AsyncClient.stream()."
         }
       ]
     },
@@ -99,18 +236,51 @@
               "fact": "The URL-safe serializer uses zlib compression only when it saves at least two bytes compared with the uncompressed payload.",
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 23,
+                      "end": 69
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "It base64-encodes the payload and prefixes compressed payloads with a dot.",
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 23,
+                      "end": 69
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Loading checks for the dot marker, removes it, base64-decodes, then zlib-decompresses.",
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 23,
+                      "end": 69
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -137,6 +307,26 @@
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py",
                 "src/itsdangerous/_json.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 69
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/_json.py",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 18
+                    }
+                  ]
+                }
               ]
             },
             {
@@ -144,6 +334,26 @@
               "evidence_paths": [
                 "src/itsdangerous/url_safe.py",
                 "src/itsdangerous/encoding.py"
+              ],
+              "evidence": [
+                {
+                  "path": "src/itsdangerous/url_safe.py",
+                  "line_ranges": [
+                    {
+                      "start": 1,
+                      "end": 69
+                    }
+                  ]
+                },
+                {
+                  "path": "src/itsdangerous/encoding.py",
+                  "line_ranges": [
+                    {
+                      "start": 20,
+                      "end": 38
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -157,7 +367,7 @@
     {
       "id": "fastapi",
       "github_url": "https://github.com/fastapi/fastapi/tree/0124309edd2a59c8413716739e267c4f4e6e2d14",
-      "commit": "0124309edd2a59c8413716739e267c4f4e2d14",
+      "commit": "0124309edd2a59c8413716739e267c4f4e6e2d14",
       "cases": [
         {
           "id": "fastapi-response-model-validation-v2",
@@ -174,18 +384,51 @@
               "fact": "FastAPI validates the endpoint result using the response field before serialization.",
               "evidence_paths": [
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 330,
+                      "end": 370
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Validation errors are raised as ResponseValidationError with the result body and endpoint context.",
               "evidence_paths": [
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 330,
+                      "end": 370
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "A valid response value is serialized with the configured include, exclude, alias, and unset/default options.",
               "evidence_paths": [
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 330,
+                      "end": 370
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -209,18 +452,51 @@
               "fact": "The request handler determines whether the path operation is coroutine-callable.",
               "evidence_paths": [
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 373,
+                      "end": 386
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Coroutine path operations are awaited directly.",
               "evidence_paths": [
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 373,
+                      "end": 386
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "Synchronous path operations are dispatched through run_in_threadpool.",
               "evidence_paths": [
                 "fastapi/routing.py"
+              ],
+              "evidence": [
+                {
+                  "path": "fastapi/routing.py",
+                  "line_ranges": [
+                    {
+                      "start": 373,
+                      "end": 386
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -240,7 +516,7 @@
           "id": "django-wsgi-handler-bridge-v2",
           "split": "held_out",
           "category": "execution-flow",
-          "question": "How does Django\u2019s WSGIHandler turn a WSGI call into a Django response?",
+          "question": "How does Django’s WSGIHandler turn a WSGI call into a Django response?",
           "turns": [],
           "expected_route": "retrieve",
           "expected_sources": [
@@ -251,18 +527,51 @@
               "fact": "WSGIHandler constructs a WSGIRequest from the environ and calls the shared get_response path.",
               "evidence_paths": [
                 "django/core/handlers/wsgi.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "It builds the status and response headers and calls start_response.",
               "evidence_paths": [
                 "django/core/handlers/wsgi.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "When applicable, it returns a WSGI file wrapper for the response body.",
               "evidence_paths": [
                 "django/core/handlers/wsgi.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/core/handlers/wsgi.py",
+                  "line_ranges": [
+                    {
+                      "start": 113,
+                      "end": 145
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -286,12 +595,34 @@
               "fact": "The synchronous call path delegates to the asynchronous implementation when async mode is active.",
               "evidence_paths": [
                 "django/middleware/__init__.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/middleware/__init__.py",
+                  "line_ranges": [
+                    {
+                      "start": 35,
+                      "end": 64
+                    }
+                  ]
+                }
               ]
             },
             {
               "fact": "In synchronous mode, it calls process_request when present, then get_response unless a response was returned early, then process_response when present.",
               "evidence_paths": [
                 "django/middleware/__init__.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/middleware/__init__.py",
+                  "line_ranges": [
+                    {
+                      "start": 35,
+                      "end": 64
+                    }
+                  ]
+                }
               ]
             }
           ],
@@ -299,8 +630,86 @@
           "expected_depth": "Explain the requested implementation behavior and its relevant conditions, without an unrelated subsystem overview.",
           "presentation_expectation": "Answer directly, describe only the necessary execution steps, and cite the implementation lines that support them.",
           "known_incorrect_interpretations": []
+        },
+        {
+          "id": "django-queryset-iteration-followup-v3",
+          "split": "held_out",
+          "category": "multi-turn",
+          "question": "So what happens when I iterate it?",
+          "turns": [
+            {
+              "role": "user",
+              "content": "Why can a Django QuerySet be chained without immediately querying the database?"
+            },
+            {
+              "role": "assistant",
+              "content": "QuerySet operations create or clone a query representation; evaluation is deferred until results are requested."
+            }
+          ],
+          "ground_truth": "Iteration evaluates the QuerySet: QuerySet.__iter__ calls _fetch_all(), which fills the result cache before returning an iterator over it.",
+          "expected_facts": [
+            {
+              "fact": "QuerySet.__iter__ calls _fetch_all() before returning an iterator over the result cache.",
+              "evidence_paths": [
+                "django/db/models/query.py"
+              ],
+              "evidence": [
+                {
+                  "path": "django/db/models/query.py",
+                  "line_ranges": [
+                    {
+                      "start": 467,
+                      "end": 490
+                    },
+                    {
+                      "start": 2329,
+                      "end": 2333
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "expected_sources": [
+            "django/db/models/query.py"
+          ],
+          "expected_route": "retrieve",
+          "expected_depth": "Resolve the pronoun from history and explain the evaluation behavior.",
+          "presentation_expectation": "Answer directly in any clear format.",
+          "known_incorrect_interpretations": [
+            "Claiming iteration remains unevaluated or answering about a different object."
+          ],
+          "conversation_requirement": "Resolve “it” from the prior turns as the QuerySet."
         }
       ]
     }
-  ]
+  ],
+  "splits": {
+    "held_out": 10
+  },
+  "judge_guidance": {
+    "score_dimensions": [
+      "correctness",
+      "faithfulness",
+      "completeness",
+      "relevance"
+    ],
+    "instruction": "Score semantic content against expected_facts and their source evidence. Accept equivalent wording, ordering that preserves causal meaning, and any clear presentation. Do not require must_include_any terms, exact ground_truth wording, or a specific format. Treat known_incorrect_interpretations as examples of substantive errors, not a checklist.",
+    "fact_scoring": "Count a fact as covered when the answer states its meaning accurately; do not require every optional explanation in ground_truth.",
+    "evidence_policy": "Verify factual claims against the exact repository commit and cited evidence ranges. An answer can be correct with different wording; unsupported material claims reduce faithfulness."
+  },
+  "exposure": {
+    "status": "exposed",
+    "note": "This reserve was used in prior candidate evaluation artifacts under task definition code-compass-prod-api:9 and local eval runs. It is no longer considered blind.",
+    "evaluated_case_ids": [
+      "httpx-stream-context-cleanup-v2",
+      "httpx-client-build-merge-v2",
+      "itsdangerous-url-compression-v2",
+      "itsdangerous-url-default-serializer-v2",
+      "fastapi-response-model-validation-v2",
+      "fastapi-sync-endpoint-execution-v2",
+      "django-wsgi-handler-bridge-v2",
+      "django-middlewaremixin-async-dispatch-v2"
+    ]
+  }
 }

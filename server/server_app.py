@@ -335,6 +335,25 @@ def require_proxy_secret(
         )
 
 
+def require_evaluation_capture(
+    x_evaluation_token: Optional[str] = Header(None, alias="X-Evaluation-Token"),
+) -> bool:
+    """Enable sensitive per-request capture only with an explicit server-side token."""
+    if not x_evaluation_token:
+        return False
+    enabled = os.getenv("EVALUATION_CAPTURE_ENABLED", "").strip().lower() in {
+        "1", "true", "yes", "on"
+    }
+    configured_token = os.getenv("EVALUATION_CAPTURE_TOKEN", "").strip()
+    if (
+        not enabled
+        or not configured_token
+        or not hmac.compare_digest(x_evaluation_token.strip(), configured_token)
+    ):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return True
+
+
 @app.get("/")
 async def root():
     return {"status": "online", "message": "Code Compass API is running"}
@@ -535,6 +554,7 @@ async def get_cache_metrics(
 async def query_repository(
     body: QueryRequest,
     session_id: str = Depends(require_session_id),
+    evaluation_capture: bool = Depends(require_evaluation_capture),
     x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
@@ -566,6 +586,7 @@ async def query_repository(
                 top_k=body.top_k,
                 history=body.history,
                 request_id=req_id,
+                evaluation_capture=evaluation_capture,
             )
         query_logger.info(
             "%s",
@@ -611,6 +632,7 @@ async def query_repository_stream(
     request: Request,
     body: QueryRequest,
     session_id: str = Depends(require_session_id),
+    evaluation_capture: bool = Depends(require_evaluation_capture),
     x_idempotency_key: Optional[str] = Header(None, alias="X-Idempotency-Key"),
     rag_system: CodebaseRAGSystem = Depends(get_rag_system),
 ):
@@ -704,6 +726,7 @@ async def query_repository_stream(
                 history=body.history,
                 cancel_event=cancel_event,
                 request_id=req_id,
+                evaluation_capture=evaluation_capture,
             ):
                 event_type = event.get("type", "status")
                 if not _enqueue_blocking((event_type, event)):

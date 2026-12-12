@@ -19,6 +19,8 @@ from evals.metrics import (
     summarize_answer_quality,
     summarize_diagnostics,
 )
+from evals.answer_quality_judge import DEFAULT_MODEL as DEFAULT_LLM_JUDGE_MODEL
+from evals.answer_quality_judge import judge_answer, summarize_judgements
 from evals.run_eval import (
     EVAL_REPO_IDS,
     EVAL_SESSION_KEY,
@@ -36,6 +38,7 @@ from src.rag_system import BEDROCK_QWEN_MODEL_ID, CodebaseRAGSystem
 
 
 ENABLE_FAITHFULNESS = os.getenv("CODEBASE_RAG_ENABLE_FAITHFULNESS", "0") == "1"
+ENABLE_LLM_JUDGE = os.getenv("CODEBASE_RAG_ENABLE_LLM_JUDGE", "0") == "1"
 EVAL_SPLIT = os.getenv("CODEBASE_RAG_EVAL_SPLIT", "").strip().lower()
 OUTPUT_PATH = os.getenv("CODEBASE_RAG_RAG_EVAL_OUTPUT")
 
@@ -83,6 +86,18 @@ def evaluate_case(rag_system, repo_id: int, case: dict) -> dict:
         if ENABLE_FAITHFULNESS
         else None
     )
+    llm_judge = (
+        judge_answer(
+            case,
+            {
+                "actual_generation_context": trace.get("generation_context", ""),
+                "answer": result.get("answer", ""),
+                "citations": result.get("citations", []),
+            },
+        )
+        if ENABLE_LLM_JUDGE
+        else None
+    )
     answer_signals = answer_quality_signals(
         case,
         {**result, "final_retrieval_hit": final_metrics["hit_at_8"]},
@@ -110,6 +125,7 @@ def evaluate_case(rag_system, repo_id: int, case: dict) -> dict:
             **answer_signals,
             "latency_ms": round(latency_ms, 1),
         },
+        "llm_judge": llm_judge,
         "diagnostics": {
             "stage_scores": stage_diagnostics(expected_sources, debug),
             "retrieval_trace": debug,
@@ -204,6 +220,8 @@ def run() -> dict:
             "query_count": len(records),
             "top_k": TOP_K,
             "faithfulness_enabled": ENABLE_FAITHFULNESS,
+            "llm_judge_enabled": ENABLE_LLM_JUDGE,
+            "llm_judge_model": DEFAULT_LLM_JUDGE_MODEL if ENABLE_LLM_JUDGE else None,
             "vector_collection": rag_system.vector_store.collection_name,
             "qdrant_upsert_batch_size": rag_system.vector_store.upsert_batch_size,
             "embedding_model": embedding_model,
@@ -229,6 +247,32 @@ def run() -> dict:
         },
         "cases": records,
     }
+    if ENABLE_LLM_JUDGE:
+        judged = [record["llm_judge"] for record in records if record["llm_judge"]]
+        report["llm_judge_summary"] = {
+            "overall": summarize_judgements(judged),
+            "per_repository": {
+                repo: summarize_judgements(
+                    [record["llm_judge"] for record in records
+                     if record["repo"] == repo and record["llm_judge"]]
+                )
+                for repo in sorted({record["repo"] for record in records})
+            },
+            "per_category": {
+                category: summarize_judgements(
+                    [record["llm_judge"] for record in records
+                     if record["category"] == category and record["llm_judge"]]
+                )
+                for category in sorted({record["category"] for record in records})
+            },
+            "per_split": {
+                split: summarize_judgements(
+                    [record["llm_judge"] for record in records
+                     if record["split"] == split and record["llm_judge"]]
+                )
+                for split in sorted({record["split"] for record in records})
+            },
+        }
     if OUTPUT_PATH:
         target = Path(OUTPUT_PATH)
         target.parent.mkdir(parents=True, exist_ok=True)

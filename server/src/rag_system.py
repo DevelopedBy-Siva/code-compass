@@ -2489,6 +2489,89 @@ class CodebaseRAGSystem:
             # Answer generation already succeeded; do not fail the response on final write.
             pass
 
+    @staticmethod
+    def _evaluation_source_record(source: dict) -> dict:
+        """Return JSON-safe source identity, span, and text for authorized eval capture."""
+        fields = (
+            "id",
+            "file_path",
+            "language",
+            "symbol_name",
+            "symbol_type",
+            "signature",
+            "line_start",
+            "line_end",
+            "content",
+            "helper_of",
+            "helper_depth",
+            "semantic_score",
+            "bm25_score",
+            "rrf_score",
+            "path_score",
+            "rerank_score",
+            "final_score",
+        )
+        return {key: source.get(key) for key in fields if key in source}
+
+    def _new_evaluation_capture(
+        self,
+        *,
+        repo: Repository,
+        question: str,
+        history: list,
+    ) -> dict:
+        settings = getattr(self, "settings", None)
+        return {
+            "schema_version": 1,
+            "request": {
+                "original_question": question,
+                "rewritten_question": None,
+                "conversation_history": list(history),
+                "route": None,
+            },
+            "repository": {
+                "owner": repo.owner,
+                "name": repo.name,
+                "repository_key": repo.repository_key,
+                "branch": repo.branch,
+                "source_revision": repo.source_revision,
+                "cache_generation": repo.cache_generation,
+                "chunk_count": repo.chunk_count,
+                "indexed_at": repo.indexed_at.isoformat() if repo.indexed_at else None,
+            },
+            "retrieval": {
+                "candidates": [],
+                "selected_source_chunks": [],
+                "helper_expansion": [],
+            },
+            "generation": {
+                "source_context_blocks": [],
+                "source_spans": [],
+                "generation_context": "",
+                "bedrock_calls": [],
+            },
+            "model_configuration": {
+                "provider": "amazon-bedrock",
+                "model_id": getattr(self, "llm_model", None),
+                "region": (
+                    getattr(settings, "bedrock_region", None)
+                    or getattr(settings, "aws_region", None)
+                ),
+            },
+            "result": None,
+        }
+
+    @staticmethod
+    def _finish_evaluation_capture(
+        capture: dict,
+        answer: str,
+        citations: list,
+    ) -> None:
+        capture["result"] = {
+            "answer": answer,
+            "citations": citations,
+        }
+
     def answer_question(
         self,
         repo_id: int,
@@ -2499,6 +2582,7 @@ class CodebaseRAGSystem:
         debug_retrieval: bool = False,
         retrieval_only: bool = False,
         request_id: Optional[str] = None,
+        evaluation_capture: bool = False,
     ) -> dict:
         prepared = self._prepare_question_execution(
             repo_id=repo_id,
@@ -2508,9 +2592,22 @@ class CodebaseRAGSystem:
             history=history,
             debug_retrieval=debug_retrieval,
             retrieval_only=retrieval_only,
+            evaluation_capture=evaluation_capture,
         )
         if prepared["kind"] == "immediate":
-            return prepared["response"]
+            response = prepared["response"]
+            capture = prepared.get("evaluation_capture")
+            if capture is not None:
+                self._finish_evaluation_capture(
+                    capture,
+                    response.get("answer", ""),
+                    response.get("citations", []),
+                )
+                response["evaluation_capture"] = capture
+            return response
+
+        if prepared.get("evaluation_capture") is not None:
+            prepared["trace"]["evaluation_capture"] = prepared["evaluation_capture"]
 
         answer = self._generate_answer(
             prepared["repo"],
@@ -2531,6 +2628,14 @@ class CodebaseRAGSystem:
         if debug_retrieval:
             answer["retrieval_debug"] = prepared["retrieval_debug"]
             answer["conversation_trace"] = dict(prepared["trace"])
+        capture = prepared.get("evaluation_capture")
+        if capture is not None:
+            self._finish_evaluation_capture(
+                capture,
+                answer.get("answer", ""),
+                answer.get("citations", []),
+            )
+            answer["evaluation_capture"] = capture
         return answer
 
     def answer_question_stream(
@@ -2542,6 +2647,7 @@ class CodebaseRAGSystem:
         history=None,
         cancel_event=None,
         request_id: Optional[str] = None,
+        evaluation_capture: bool = False,
     ):
         """Yield SSE-ready RAG events using genuine Bedrock ConverseStream tokens."""
         request_started_at = time.perf_counter()
@@ -2579,6 +2685,7 @@ class CodebaseRAGSystem:
             history=history,
             debug_retrieval=False,
             retrieval_only=False,
+            evaluation_capture=evaluation_capture,
             on_status=lambda stage, message: status_events.append(
                 {"type": "status", "stage": stage, "message": message}
             ),
@@ -2616,6 +2723,14 @@ class CodebaseRAGSystem:
 
         if prepared["kind"] == "immediate":
             immediate = prepared["response"]
+            capture = prepared.get("evaluation_capture")
+            if capture is not None:
+                self._finish_evaluation_capture(
+                    capture,
+                    immediate.get("answer", ""),
+                    immediate.get("citations", []),
+                )
+                immediate["evaluation_capture"] = capture
             if "sources" in immediate:
                 yield {
                     "type": "sources",
@@ -2644,11 +2759,21 @@ class CodebaseRAGSystem:
         normalized_history = prepared["normalized_history"]
         rewritten_query = prepared["rewritten_query"]
         trace = prepared["trace"]
+        capture = prepared.get("evaluation_capture")
+        if capture is not None:
+            trace["evaluation_capture"] = capture
         standalone_question = rewritten_query or prepared["question"]
         answer_mode = self._answer_mode(standalone_question)
 
         if not final_sources:
             empty_payload = self._build_empty_sources_response(repo, answer_mode)
+            if capture is not None:
+                self._finish_evaluation_capture(
+                    capture,
+                    empty_payload.get("answer", ""),
+                    empty_payload.get("citations", []),
+                )
+                empty_payload["evaluation_capture"] = capture
             yield {
                 "type": "sources",
                 "sources": [],
@@ -2858,6 +2983,13 @@ class CodebaseRAGSystem:
             sources=final_sources,
             slim_sources=prompt_bundle["slim_sources"],
         )
+        if capture is not None:
+            self._finish_evaluation_capture(
+                capture,
+                payload.get("answer", ""),
+                payload.get("citations", []),
+            )
+            payload["evaluation_capture"] = capture
         self._record_completed_turn(
             session_key=session_key,
             repo=repo,
@@ -2910,8 +3042,10 @@ class CodebaseRAGSystem:
         history=None,
         debug_retrieval: bool = False,
         retrieval_only: bool = False,
+        evaluation_capture: bool = False,
         on_status=None,
     ) -> dict:
+        collect_retrieval_debug = debug_retrieval or evaluation_capture
         redis_used, _ = self._sync_session_from_redis(session_key, touch=True)
         with self.repo_lock:
             self._cleanup_expired_sessions()
@@ -2961,13 +3095,28 @@ class CodebaseRAGSystem:
             normalized_history = self._normalize_history(effective_history)[
                 -(max_turns * 2) :
             ]
+        eval_capture = (
+            self._new_evaluation_capture(
+                repo=repo,
+                question=question,
+                history=normalized_history,
+            )
+            if evaluation_capture
+            else None
+        )
         with profile_span("query.conversation_planning"):
             conversation_plan = self._plan_conversation(
                 question,
                 normalized_history,
                 allow_llm=not retrieval_only,
                 repository=repo,
+                evaluation_capture=eval_capture,
             )
+        if eval_capture is not None:
+            eval_capture["request"].update({
+                "rewritten_question": conversation_plan.rewritten_query,
+                "route": conversation_plan.route,
+            })
         profile_observe("query.conversation_route", conversation_plan.route)
         trace = {
             "original_query": question,
@@ -2988,7 +3137,7 @@ class CodebaseRAGSystem:
             answer = self._casual_response(repo, question)
             if debug_retrieval:
                 answer["conversation_trace"] = dict(trace)
-            return {"kind": "immediate", "response": answer}
+            return {"kind": "immediate", "response": answer, "evaluation_capture": eval_capture}
 
         if conversation_plan.route == "clarify":
             answer = self._clarification_response(
@@ -2997,7 +3146,7 @@ class CodebaseRAGSystem:
             )
             if debug_retrieval:
                 answer["conversation_trace"] = dict(trace)
-            return {"kind": "immediate", "response": answer}
+            return {"kind": "immediate", "response": answer, "evaluation_capture": eval_capture}
 
         if not repo_ready:
             raise ValueError("Repository is not ready for questions yet")
@@ -3058,12 +3207,12 @@ class CodebaseRAGSystem:
                     else getattr(self.hybrid_search, "reranker_model_name", "unknown"),
                     "reranker_model_revision": self._reranker_model_revision(),
                 },
-                debug_retrieval=debug_retrieval,
+                debug_retrieval=collect_retrieval_debug,
                 index_schema_version=INDEX_SCHEMA_VERSION,
             )
             candidate_cached = cache.get_retrieval_result(retrieval_cache_key)
             if self._is_usable_cached_retrieval(
-                candidate_cached, debug_retrieval=debug_retrieval
+                candidate_cached, debug_retrieval=collect_retrieval_debug
             ) and (
                 not self._should_expand_answer_helpers(rewritten_query)
                 or "helper_expansion" in candidate_cached
@@ -3235,7 +3384,7 @@ class CodebaseRAGSystem:
                 profile_observe("retrieval.candidates_selected", len(selected_sources))
 
                 debug_rows = []
-                if debug_retrieval:
+                if collect_retrieval_debug:
                     all_candidates = {}
                     for stage_items in (
                         semantic_hits,
@@ -3257,6 +3406,10 @@ class CodebaseRAGSystem:
                         debug_rows.append(
                             {
                                 "id": chunk_id,
+                                "line_start": item.get("line_start"),
+                                "line_end": item.get("line_end"),
+                                "signature": item.get("signature"),
+                                "content": item.get("content"),
                                 "file_path": item.get("file_path"),
                                 "symbol_name": item.get("symbol_name"),
                                 "helper_of": item.get("helper_of"),
@@ -3348,7 +3501,7 @@ class CodebaseRAGSystem:
                     "final_sources": final_sources,
                     "helper_expansion": helper_expansion_trace,
                 }
-                if debug_retrieval:
+                if collect_retrieval_debug:
                     cache_payload["retrieval_debug"] = retrieval_debug
                 cache.set_retrieval_result(retrieval_cache_key, cache_payload)
 
@@ -3357,10 +3510,31 @@ class CodebaseRAGSystem:
                 "sources": final_sources,
                 "repo": self._serialize_repo(repo),
             }
+            if eval_capture is not None:
+                eval_capture["retrieval"].update({
+                    "candidates": retrieval_debug,
+                    "selected_source_chunks": [
+                        self._evaluation_source_record(item) for item in final_sources
+                    ],
+                    "helper_expansion": helper_expansion_trace,
+                })
             if debug_retrieval:
                 answer["retrieval_debug"] = retrieval_debug
                 answer["conversation_trace"] = dict(trace)
-            return {"kind": "immediate", "response": answer}
+            return {
+                "kind": "immediate",
+                "response": answer,
+                "evaluation_capture": eval_capture,
+            }
+
+        if eval_capture is not None:
+            eval_capture["retrieval"].update({
+                "candidates": retrieval_debug,
+                "selected_source_chunks": [
+                    self._evaluation_source_record(item) for item in final_sources
+                ],
+                "helper_expansion": helper_expansion_trace,
+            })
 
         return {
             "kind": "ready",
@@ -3371,6 +3545,7 @@ class CodebaseRAGSystem:
             "rewritten_query": rewritten_query,
             "trace": trace,
             "retrieval_debug": retrieval_debug,
+            "evaluation_capture": eval_capture,
         }
 
     def end_session(self, session_key: str):
@@ -3433,6 +3608,29 @@ class CodebaseRAGSystem:
         if trace is not None:
             trace["generation_context"] = generation_context.joined_context
             trace["generation_context_stats"] = generation_context.diagnostics()
+            capture = trace.get("evaluation_capture")
+            if capture is not None:
+                capture["generation"].update({
+                    "source_context_blocks": list(context_blocks),
+                    "generation_context": generation_context.joined_context,
+                    "source_spans": [
+                        {
+                            **self._evaluation_source_record(source),
+                            "context_text": selected.text,
+                            "context_line_ranges": [
+                                [int(start), int(end)]
+                                for start, end in selected.line_ranges
+                            ],
+                            "context_complete": selected.complete,
+                            "context_reasons": list(selected.reasons),
+                        }
+                        for source, selected in zip(
+                            sources,
+                            generation_context.selected_sources,
+                        )
+                    ],
+                    "context_diagnostics": generation_context.diagnostics(),
+                })
         slim_sources = []
 
         for source in sources:
@@ -3695,21 +3893,55 @@ Answer this question using the evidence above:
                 system_prompt,
                 user_prompt,
             )
+        system_message = [{"text": system_prompt.strip()}]
+        messages = [{
+            "role": "user",
+            "content": [{"text": user_prompt.strip()}],
+        }]
+        inference_config = {"temperature": 0.1, "maxTokens": 2200}
+        call_capture = None
+        started_at = time.perf_counter()
+        capture = trace.get("evaluation_capture") if trace is not None else None
+        if capture is not None:
+            settings = getattr(self, "settings", None)
+            call_capture = {
+                "stage": "answer_generation",
+                "operation": "converse",
+                "model_id": self.llm_model,
+                "region": (
+                    getattr(settings, "bedrock_region", None)
+                    or getattr(settings, "aws_region", None)
+                ),
+                "system": system_message,
+                "messages": messages,
+                "inference_config": inference_config,
+                "status": "submitted",
+            }
+            capture["generation"]["bedrock_calls"].append(call_capture)
         with profile_span("generation.bedrock"):
-            response = self.llm_client.converse(
-                modelId=self.llm_model,
-                system=[{"text": system_prompt.strip()}],
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [{"text": user_prompt.strip()}],
-                    }
-                ],
-                inferenceConfig={
-                    "temperature": 0.1,
-                    "maxTokens": 2200,
-                },
-            )
+            try:
+                response = self.llm_client.converse(
+                    modelId=self.llm_model,
+                    system=system_message,
+                    messages=messages,
+                    inferenceConfig=inference_config,
+                )
+            except Exception as exc:
+                if call_capture is not None:
+                    call_capture.update({
+                        "status": "failed",
+                        "latency_ms": round((time.perf_counter() - started_at) * 1000, 2),
+                        "error_type": type(exc).__name__,
+                    })
+                raise
+        if call_capture is not None:
+            call_capture.update({
+                "status": "completed",
+                "latency_ms": round((time.perf_counter() - started_at) * 1000, 2),
+                "usage": response.get("usage", {}),
+                "stop_reason": response.get("stopReason"),
+                "request_id": response.get("ResponseMetadata", {}).get("RequestId"),
+            })
         usage = response.get("usage", {})
         profile_increment(
             "generation.bedrock_input_tokens",
@@ -3742,25 +3974,52 @@ Answer this question using the evidence above:
                 system_prompt,
                 user_prompt,
             )
-        response = self.llm_client.converse_stream(
-            modelId=self.llm_model,
-            system=[{"text": system_prompt.strip()}],
-            messages=[
-                {
-                    "role": "user",
-                    "content": [{"text": user_prompt.strip()}],
-                }
-            ],
-            inferenceConfig={
-                "temperature": 0.1,
-                "maxTokens": 2200,
-            },
-        )
+        system_message = [{"text": system_prompt.strip()}]
+        messages = [{
+            "role": "user",
+            "content": [{"text": user_prompt.strip()}],
+        }]
+        inference_config = {"temperature": 0.1, "maxTokens": 2200}
+        capture = trace.get("evaluation_capture") if trace is not None else None
+        call_capture = None
+        started_at = time.perf_counter()
+        if capture is not None:
+            settings = getattr(self, "settings", None)
+            call_capture = {
+                "stage": "answer_generation",
+                "operation": "converse_stream",
+                "model_id": self.llm_model,
+                "region": (
+                    getattr(settings, "bedrock_region", None)
+                    or getattr(settings, "aws_region", None)
+                ),
+                "system": system_message,
+                "messages": messages,
+                "inference_config": inference_config,
+                "status": "submitted",
+            }
+            capture["generation"]["bedrock_calls"].append(call_capture)
+        try:
+            response = self.llm_client.converse_stream(
+                modelId=self.llm_model,
+                system=system_message,
+                messages=messages,
+                inferenceConfig=inference_config,
+            )
+        except Exception as exc:
+            if call_capture is not None:
+                call_capture.update({
+                    "status": "failed",
+                    "latency_ms": round((time.perf_counter() - started_at) * 1000, 2),
+                    "error_type": type(exc).__name__,
+                })
+            raise
         stream = response.get("stream")
         if stream is None:
             raise RuntimeError("Bedrock ConverseStream did not return an event stream.")
 
         hidden_filter = _HiddenTagStreamFilter()
+        completed = False
         try:
             for event in stream:
                 if cancel_event is not None and cancel_event.is_set():
@@ -3794,17 +4053,28 @@ Answer this question using the evidence above:
                             yield {"type": "delta", "text": visible}
                 elif "messageStop" in event:
                     stop_reason = event["messageStop"].get("stopReason", "")
+                    if call_capture is not None:
+                        call_capture["stop_reason"] = stop_reason
                     if stop_reason:
                         yield {"type": "meta", "stop_reason": stop_reason}
                 elif "metadata" in event:
                     usage = event["metadata"].get("usage") or {}
+                    if call_capture is not None and usage:
+                        call_capture["usage"] = usage
                     if usage:
                         yield {"type": "meta", "usage": usage}
 
             trailing = hidden_filter.flush()
             if trailing:
                 yield {"type": "delta", "text": trailing}
+            completed = True
         finally:
+            if call_capture is not None:
+                call_capture.update({
+                    "status": "completed" if completed else "incomplete",
+                    "latency_ms": round((time.perf_counter() - started_at) * 1000, 2),
+                    "request_id": response.get("ResponseMetadata", {}).get("RequestId"),
+                })
             close_fn = getattr(stream, "close", None)
             if callable(close_fn):
                 try:
@@ -4313,6 +4583,7 @@ Answer this question using the evidence above:
         history: List[dict],
         allow_llm: bool = True,
         repository: Optional[Repository] = None,
+        evaluation_capture: Optional[dict] = None,
     ) -> ConversationPlan:
         normalized = " ".join((question or "").strip().split())
         if repository is not None:
@@ -4389,6 +4660,27 @@ Follow-up question:
             rewrite_user_prompt,
         )
 
+        rewrite_call = None
+        rewrite_started_at = time.perf_counter()
+        if evaluation_capture is not None:
+            settings = getattr(self, "settings", None)
+            rewrite_call = {
+                "stage": "conversation_rewrite",
+                "operation": "converse",
+                "model_id": self.llm_model,
+                "region": (
+                    getattr(settings, "bedrock_region", None)
+                    or getattr(settings, "aws_region", None)
+                ),
+                "system": [{"text": rewrite_system_prompt.strip()}],
+                "messages": [{
+                    "role": "user",
+                    "content": [{"text": rewrite_user_prompt.strip()}],
+                }],
+                "inference_config": {"temperature": 0.0, "maxTokens": 350},
+                "status": "submitted",
+            }
+            evaluation_capture["generation"]["bedrock_calls"].append(rewrite_call)
         try:
             profile_increment("query.rewrite.invocations")
             with profile_span("query.rewrite"):
@@ -4403,6 +4695,14 @@ Follow-up question:
                     ],
                     inferenceConfig={"temperature": 0.0, "maxTokens": 350},
                 )
+            if rewrite_call is not None:
+                rewrite_call.update({
+                    "status": "completed",
+                    "latency_ms": round((time.perf_counter() - rewrite_started_at) * 1000, 2),
+                    "usage": response.get("usage", {}),
+                    "stop_reason": response.get("stopReason"),
+                    "request_id": response.get("ResponseMetadata", {}).get("RequestId"),
+                })
             rewrite_usage = response.get("usage", {})
             profile_increment(
                 "query.rewrite_input_tokens",
@@ -4454,6 +4754,12 @@ Follow-up question:
                     rewrite_prompt=rewrite_prompt,
                 )
         except Exception as exc:
+            if rewrite_call is not None:
+                rewrite_call.update({
+                    "status": "failed",
+                    "latency_ms": round((time.perf_counter() - rewrite_started_at) * 1000, 2),
+                    "error_type": type(exc).__name__,
+                })
             error_logger.exception(
                 "%s",
                 fields(

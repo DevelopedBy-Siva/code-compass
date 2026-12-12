@@ -54,7 +54,7 @@ The runner verifies the evaluation-set hash, commit pins, expected source paths,
 
 ## Answer quality and general performance
 
-Answer-quality indicators are separate from retrieval metrics. The optional `server/evals/run_rag_eval.py` reports citation presence, expected-source retrieval, a keyword groundedness proxy, latency, and optional model-judged faithfulness. The judge shares the generation model family, so it is a regression signal rather than an independent evaluation.
+Answer-quality indicators are separate from retrieval metrics. The optional `server/evals/run_rag_eval.py` reports citation presence, expected-source retrieval, a keyword groundedness proxy, latency, optional legacy faithfulness, and an independent GPT-5.6 Terra structured judge on Amazon Bedrock. The judge runs only after generation and requires the exact generation context; it is disabled by default.
 
 Use `server/evals/run_performance_benchmark.py` for warm/cold retrieval, embedding, reranking, indexing, mock generation, and in-process concurrency measurements. Cold/indexing and mixed workloads require `--allow-indexing`; real Bedrock generation additionally requires the explicit `--allow-paid-bedrock` flag. The generic runner uses configured repository URLs, so it is not a replacement for the pinned Phase 2C quality comparison. Its thread-based concurrency is not an HTTP or production load test.
 
@@ -62,9 +62,9 @@ All reported aggregate values are computed from query-level rankings or request-
 
 ## Natural-language reliability set
 
-[`server/evals/natural_language_answer_quality.json`](../server/evals/natural_language_answer_quality.json) contains 40 cases across pinned HTTPX 0.28.1, itsdangerous 2.2.0, FastAPI, and Django sources. It separates 32 development cases from 8 held-out cases and records expected facts and source paths. The FastAPI and Django revisions match the existing Phase 2C corpus pins; HTTPX uses the 0.28.1 release commit; itsdangerous uses the 2.2.0 release tag.
+[`server/evals/natural_language_answer_quality.json`](../server/evals/natural_language_answer_quality.json) contains 40 cases across pinned HTTPX 0.28.1, itsdangerous 2.2.0, FastAPI, and Django sources. It separates 32 development cases from 8 exposed held-out cases and records expected facts and line-level evidence. The FastAPI and Django revisions match the existing Phase 2C corpus pins; HTTPX uses the 0.28.1 release commit; itsdangerous uses the 2.2.0 release tag. V2 is also exposed. Use [`natural_language_answer_quality_independent_holdout_v3.json`](../server/evals/natural_language_answer_quality_independent_holdout_v3.json) as the fresh eight-case held-out set.
 
-Run each split separately against the existing isolated evaluation indexes. The runner records query planning, dense/BM25/path/fused/reranked/final source ranks, the exact generation context and prompt, citations, snippets, and latency. Full contexts and prompts may contain repository source; keep result files local. The optional faithfulness judge is disabled by default to avoid an extra model call per answer.
+Run each split separately against the existing isolated evaluation indexes. The runner records query planning, dense/BM25/path/fused/reranked/final source ranks, the exact generation context and prompt, citations, snippets, and latency. Full contexts and prompts may contain repository source; keep result files local. Both judge options are disabled by default.
 
 ```bash
 conda activate cc
@@ -81,8 +81,31 @@ CODEBASE_RAG_RAG_EVAL_OUTPUT=/private/tmp/code-compass-answer-quality-held-out.j
 python server/evals/run_rag_eval.py
 ```
 
+Set `CODEBASE_RAG_ENABLE_LLM_JUDGE=1` to score each answer with GPT-5.6 Terra through Bedrock. The judge receives question/history, expected facts with evidence, exact generation context, answer, and citations; canonical `ground_truth` prose is not sent. Use `CODEBASE_RAG_JUDGE_MODEL` and `CODEBASE_RAG_JUDGE_REGION` to select the inference profile and region. Full four-metric judging requires exact context. For saved deployed responses without it, `judge_answer(..., score_faithfulness=False)` scores correctness, completeness, and relevance while setting faithfulness to null. Never substitute returned source snippets. The current account lacks an active foundation-model agreement for GPT-5.6 Terra, so the follow-up run is blocked pending model access.
+
+The `cc` environment uses boto3 1.44.23 for Bedrock Converse `outputConfig` JSON Schema support. The evaluator checks for that SDK capability before sending a request. No project dependency or deployed application dependency was changed.
+
 `must_include_any`, route correctness, and citation-to-expected-path matching are diagnostic proxies. Review `expected_facts` and `human_review` against the cited source context to score correctness, completeness, groundedness, and claim-level citation accuracy. Do not treat retrieval Hit@K, lexical indicators, or the proxy groundedness score as answer accuracy. Compare before/after latency only with the same pinned revisions, cache state, model versions, and hardware.
 
-The 2026-12-11 answer-quality baseline, manual scores, annotation defect and correction, available performance data, and known answer failures are documented in [Natural Language Answer Quality Baseline](natural_language_answer_quality_baseline.md). All eight original held-out questions have been exposed. An unrun eight-case reserve is frozen in `server/evals/natural_language_answer_quality_independent_holdout_v2.json`; do not tune a candidate against it.
+The [Natural Language Answer Quality Baseline](natural_language_answer_quality_baseline.md) documents the 2026-12-11 manual baseline and the 2026-12-12 deployed capture. The dataset source audit and current splits are summarized in [Answer-quality dataset source audit](answer_quality_dataset_review.md). All original and v2 held-out questions have been exposed. The eight-case v3 set was generated once against the current deployment and must not be used for tuning.
 
 The candidate answer-experience changes, frozen acceptance criteria, validation status, and Terraform/GitHub deployment blocker are recorded in [Natural Answer Experience Candidate](natural_answer_experience_candidate.md). Its quality and retrieval evaluations remain pending until an authorized evaluation environment with the existing pinned snapshots is available.
+
+## Protected live evaluation capture
+
+The query API can return exact per-request instrumentation for evaluation. Capture is disabled unless both `EVALUATION_CAPTURE_ENABLED=true` and a separate `EVALUATION_CAPTURE_TOKEN` are configured on the application task. The endpoint still requires the existing `X-Proxy-Secret` and `X-Session-Id`; authorized server-side evaluation callers opt in by sending `X-Evaluation-Token` with the configured token. A supplied but invalid token receives `403`. Ordinary requests do not receive capture data. Do not expose the evaluation token to browser clients or include it in logs.
+
+The JSON response from `POST /api/query` includes `evaluation_capture` when authorized. For `POST /api/query/stream`, read it from the terminal `done` event. The payload includes the normalized history and rewrite, repository source revision and index generation, candidate and selected chunk identities/spans/text, final trimmed context and source line spans, exact Bedrock system/user messages and inference configuration, response usage/latency, generated answer, and final citations. Conversation rewrite calls are recorded when one is actually made. Captures can include conversation content and repository source; store them as restricted evaluation artifacts.
+
+Example for a protected server-side caller (supply these variables from its secret store):
+
+```sh
+curl -sS "$CODE_COMPASS_URL/api/query" \
+  -H "Content-Type: application/json" \
+  -H "X-Session-Id: $CODE_COMPASS_SESSION_ID" \
+  -H "X-Proxy-Secret: $PROXY_SHARED_SECRET" \
+  -H "X-Evaluation-Token: $EVALUATION_CAPTURE_TOKEN" \
+  -d '{"repo_id":1,"question":"How does authentication work?"}'
+```
+
+The new code must be built and deployed through the normal release process before the current deployed application supports this capture. This change does not enable capture or alter infrastructure by itself.

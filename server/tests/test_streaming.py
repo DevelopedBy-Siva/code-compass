@@ -48,15 +48,19 @@ class _FakeBedrockClient:
         self.stream_calls = 0
         self.converse_calls = 0
         self.streams = []
+        self.converse_kwargs = []
+        self.converse_stream_kwargs = []
 
     def converse_stream(self, **kwargs):
         self.stream_calls += 1
+        self.converse_stream_kwargs.append(kwargs)
         stream = self.stream_factory(kwargs)
         self.streams.append(stream)
         return {"stream": stream}
 
     def converse(self, **kwargs):
         self.converse_calls += 1
+        self.converse_kwargs.append(kwargs)
         return {
             "stopReason": "end_turn",
             "usage": {"inputTokens": 20, "outputTokens": 8},
@@ -189,6 +193,131 @@ def _parse_sse_events(body: str):
 
 
 class StreamingTests(unittest.TestCase):
+    def test_evaluation_capture_matches_non_streaming_bedrock_request_without_changing_answer(self):
+        question = "How does handle_login work?"
+        history = [{"role": "user", "content": "Where is authentication handled?"}]
+        plain_client = _FakeBedrockClient(lambda _: _ClosableFakeStream([]))
+        capture_client = _FakeBedrockClient(lambda _: _ClosableFakeStream([]))
+        plain_rag = _build_stub_rag(plain_client)
+        capture_rag = _build_stub_rag(capture_client)
+
+        plain = plain_rag.answer_question(
+            1, "session-stream-1", question, history=history
+        )
+        captured = capture_rag.answer_question(
+            1,
+            "session-stream-1",
+            question,
+            history=history,
+            evaluation_capture=True,
+        )
+
+        self.assertEqual(captured["answer"], plain["answer"])
+        self.assertGreaterEqual(len(plain_client.converse_kwargs), 1)
+        self.assertEqual(len(plain_client.converse_kwargs), len(capture_client.converse_kwargs))
+        actual_request = capture_client.converse_kwargs[-1]
+        self.assertEqual(plain_client.converse_kwargs[-1], actual_request)
+        call_record = captured["evaluation_capture"]["generation"]["bedrock_calls"][-1]
+        self.assertEqual(call_record["system"], actual_request["system"])
+        self.assertEqual(call_record["messages"], actual_request["messages"])
+        self.assertEqual(call_record["inference_config"], actual_request["inferenceConfig"])
+        capture = captured["evaluation_capture"]
+        self.assertEqual(
+            capture["generation"]["generation_context"],
+            "\n\n".join(capture["generation"]["source_context_blocks"]),
+        )
+        user_message = actual_request["messages"][0]["content"][0]["text"]
+        self.assertIn(capture["generation"]["generation_context"], user_message)
+        self.assertEqual(
+            capture["request"]["conversation_history"],
+            [{"role": "user", "content": "Where is authentication handled?"}],
+        )
+        selected = capture["retrieval"]["selected_source_chunks"]
+        self.assertEqual(selected[0]["id"], "chunk-1")
+        self.assertEqual((selected[0]["line_start"], selected[0]["line_end"]), (10, 28))
+        span = capture["generation"]["source_spans"][0]
+        self.assertEqual(span["id"], "chunk-1")
+        self.assertEqual((span["line_start"], span["line_end"]), (10, 28))
+        self.assertEqual(span["context_line_ranges"], [[10, 11]])
+        self.assertNotIn("evaluation_capture", plain)
+
+    def test_evaluation_capture_matches_streaming_bedrock_request(self):
+        events_payload = [
+            {"contentBlockDelta": {"delta": {"text": "The login handler verifies the token [1]."}}},
+            {"messageStop": {"stopReason": "end_turn"}},
+            {"metadata": {"usage": {"inputTokens": 31, "outputTokens": 9}}},
+        ]
+        client = _FakeBedrockClient(lambda _: _ClosableFakeStream(events_payload))
+        rag = _build_stub_rag(client)
+        emitted = list(rag.answer_question_stream(
+            1,
+            "session-stream-1",
+            "How does handle_login work?",
+            evaluation_capture=True,
+        ))
+        done = emitted[-1]
+        self.assertEqual(done["type"], "done")
+        capture = done["evaluation_capture"]
+        call_record = capture["generation"]["bedrock_calls"][-1]
+        actual_request = client.converse_stream_kwargs[0]
+        self.assertEqual(call_record["system"], actual_request["system"])
+        self.assertEqual(call_record["messages"], actual_request["messages"])
+        self.assertEqual(call_record["inference_config"], actual_request["inferenceConfig"])
+        self.assertEqual(call_record["usage"], {"inputTokens": 31, "outputTokens": 9})
+        self.assertEqual(capture["result"]["answer"], done["answer"])
+        self.assertEqual(capture["result"]["citations"], done["citations"])
+
+    def test_evaluation_capture_requires_token_and_is_opt_in_on_api(self):
+        client = _FakeBedrockClient(lambda _: _ClosableFakeStream([]))
+        rag = _build_stub_rag(client)
+        server_app._RATE_LIMITER._hits.clear()
+        server_app.app.state.rag_system = rag
+        server_app.app.state.ready = True
+        server_app.app.state.proxy_shared_secret = "proxy-secret-value"
+        payload = {"repo_id": 1, "question": "How does handle_login work?", "top_k": 5}
+
+        async def _exercise():
+            transport = httpx.ASGITransport(app=server_app.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+                headers = {
+                    "X-Session-Id": "session-stream-1",
+                    "X-Proxy-Secret": "proxy-secret-value",
+                }
+                ordinary = await http.post("/api/query", json=payload, headers=headers)
+                self.assertEqual(ordinary.status_code, 200)
+                self.assertNotIn("evaluation_capture", ordinary.json())
+                disabled = await http.post(
+                    "/api/query", json=payload,
+                    headers={**headers, "X-Evaluation-Token": "eval-secret"},
+                )
+                self.assertEqual(disabled.status_code, 403)
+                os.environ["EVALUATION_CAPTURE_ENABLED"] = "true"
+                denied = await http.post(
+                    "/api/query", json=payload,
+                    headers={**headers, "X-Evaluation-Token": "wrong"},
+                )
+                self.assertEqual(denied.status_code, 403)
+                enabled = await http.post(
+                    "/api/query", json=payload,
+                    headers={**headers, "X-Evaluation-Token": "eval-secret"},
+                )
+                self.assertEqual(enabled.status_code, 200)
+                self.assertIn("evaluation_capture", enabled.json())
+
+        try:
+            with patch.dict(os.environ, {
+                "RATE_LIMIT_QUERY_PER_MINUTE": "20",
+                "RATE_LIMIT_GLOBAL_QUERY_PER_MINUTE": "30",
+                "EVALUATION_CAPTURE_ENABLED": "false",
+                "EVALUATION_CAPTURE_TOKEN": "eval-secret",
+            }, clear=False):
+                asyncio.run(_exercise())
+        finally:
+            server_app.app.state.rag_system = None
+            server_app.app.state.ready = False
+            server_app.app.state.proxy_shared_secret = None
+            server_app._RATE_LIMITER._hits.clear()
+
     def test_hidden_tag_filter_strips_split_reasoning_across_chunks(self):
         filt = _HiddenTagStreamFilter()
         chunks = ["<th", "ink>secret chain of thought</thi", "nk>Visible ", "<REASONING>hidden</reasoning>", "answer."]
