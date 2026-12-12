@@ -55,6 +55,7 @@ function App() {
   const [messagesByRepo, setMessagesByRepo] = useState({});
   const [question, setQuestion] = useState("");
   const [indexing, setIndexing] = useState(false);
+  const [submittingIndex, setSubmittingIndex] = useState(false);
   const [loadingRepos, setLoadingRepos] = useState(true);
   const [asking, setAsking] = useState(false);
   const [formError, setFormError] = useState("");
@@ -131,6 +132,7 @@ function App() {
       });
     } catch {
       if (activeSessionIdRef.current !== requestSessionId) return;
+      setIndexing(false);
       setFormError("Unable to load repositories right now.");
     } finally {
       if (activeSessionIdRef.current === requestSessionId) {
@@ -153,6 +155,10 @@ function App() {
   }, [loadRepoConversation, messagesByRepo, selectedRepo, selectedRepoId]);
 
   useEffect(() => {
+    if (submittingIndex) {
+      return undefined;
+    }
+
     if (stage === "landing" && !indexing && !selectedRepoId) {
       return undefined;
     }
@@ -182,7 +188,7 @@ function App() {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [indexing, refreshRepos, selectedRepo, selectedRepoId, stage]);
+  }, [indexing, refreshRepos, selectedRepo, selectedRepoId, stage, submittingIndex]);
 
   const startIndexing = async (overrideUrl) => {
     const value = (typeof overrideUrl === "string" ? overrideUrl : repoUrl).trim();
@@ -191,6 +197,7 @@ function App() {
       return;
     }
 
+    setSubmittingIndex(true);
     setIndexing(true);
     setFormError("");
     setSessionExpiredNotice("");
@@ -225,6 +232,8 @@ function App() {
     } catch (error) {
       setIndexing(false);
       setFormError(error?.response?.data?.detail || "Failed to start");
+    } finally {
+      setSubmittingIndex(false);
     }
   };
 
@@ -654,15 +663,6 @@ function App() {
     }
   };
 
-  const openAddRepository = () => {
-    abortActiveStream();
-    setRepoUrl("");
-    setReindex(false);
-    setFormError("");
-    setSelectedRepoId(null);
-    setStage("landing");
-  };
-
   const switchRepository = (nextRepoId) => {
     abortActiveStream();
     setFormError("");
@@ -711,6 +711,7 @@ function App() {
     setFormError("");
     setSessionExpiredNotice("");
     setLastRepoUrl("");
+    setSubmittingIndex(false);
     setIndexing(false);
     setStage("landing");
     const nextSessionId = resetSessionId();
@@ -748,7 +749,6 @@ function App() {
       formError={formError}
       messages={messages}
       newChat={newChat}
-      openAddRepository={openAddRepository}
       question={question}
       reconnectRepository={() => startIndexing(selectedRepo?.github_url || getLastRepoUrl())}
       repos={repos}
@@ -810,7 +810,9 @@ function LandingScreen({
                 }}
               />
               <button
-                className="flex h-16 min-w-[88px] items-center justify-center rounded-[24px] bg-white px-4 text-sm font-semibold text-black transition hover:bg-zinc-200 disabled:cursor-wait disabled:bg-zinc-500"
+                type="button"
+                aria-label={indexing ? "Loading repository" : "Load repository"}
+                className="flex h-16 min-w-[88px] items-center justify-center rounded-[24px] bg-white px-4 text-sm font-semibold text-black transition hover:bg-zinc-200 disabled:cursor-wait disabled:bg-zinc-200"
                 onClick={startIndexing}
                 disabled={indexing}
               >
@@ -895,7 +897,6 @@ function WorkspaceScreen({
   formError,
   messages,
   newChat,
-  openAddRepository,
   question,
   reconnectRepository,
   repos,
@@ -960,14 +961,6 @@ function WorkspaceScreen({
                 aria-label="New chat"
               >
                 New Chat
-              </button>
-              <button
-                className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.06] px-3.5 py-2 text-sm font-medium text-zinc-200 transition hover:bg-white/15"
-                onClick={openAddRepository}
-                type="button"
-                aria-label="Add repository"
-              >
-                Add repo
               </button>
               <button
                 className="inline-flex items-center gap-2 rounded-full bg-white px-4 py-2 text-sm font-medium text-black transition hover:bg-zinc-200"
@@ -1320,7 +1313,12 @@ function normalizeSyntaxLanguage(language) {
 }
 
 function SpinnerOnly() {
-  return <span className="h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent" />;
+  return (
+    <span
+      aria-hidden="true"
+      className="inline-block h-5 w-5 animate-spin rounded-full border-2 border-current border-t-transparent"
+    />
+  );
 }
 
 function formatRepoError(errorMessage) {
