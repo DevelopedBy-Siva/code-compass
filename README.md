@@ -4,9 +4,9 @@
 
 Understanding an unfamiliar repository often means searching through many files to trace how a feature works. Code Compass turns a public GitHub repository into an interactive code explorer. Ask questions in natural language, receive streamed answers with source citations, and follow the relevant code without losing the context of your conversation.
 
-Code Compass uses retrieval-augmented generation (RAG) to find relevant source code before generating an answer. The system was built and evaluated end to end, from code parsing and retrieval to GPU inference, distributed indexing and deployment on AWS.
+Code Compass uses retrieval-augmented generation (RAG) to find relevant source code before generating an answer. Its pipeline combines source parsing, hybrid retrieval, graph-assisted search, remote model inference, and cloud deployment.
 
-[Demo](#demo) · [Architecture](#architecture) · [Results](#performance-and-evaluation) · [Getting started](#getting-started) · [Documentation](#documentation)
+[Walkthrough](#application-walkthrough) · [Architecture](#architecture) · [Results](#performance-and-retrieval-evaluation) · [Getting started](#getting-started) · [Documentation](#documentation)
 
 ## Application Walkthrough
 
@@ -24,9 +24,12 @@ Users can ask questions such as:
 
 Answers stream in real time and include source citations, file paths, line ranges, and relevant code snippets. Follow-up questions retain conversation context, allowing users to explore related implementation details.
 
-![Repository exploration with source citations](docs/assets/grounded-answer.webp)
+<p align="center">
+  <img src="./docs/assets/app1.webp" width="45%" />
+  <img src="./docs/assets/app2.webp" width="45%" />
+</p>
 
-The recorded demonstration showcases the application running on AWS during its deployment and evaluation phase.
+The recorded demonstration shows the application running on AWS.
 
 ## Architecture
 
@@ -41,13 +44,13 @@ The backend separates application processing from model inference. This allows t
 | FastAPI, ECS Fargate | Indexing, retrieval, conversation handling and response streaming |
 | Redis on EC2 | Temporary sessions, conversations, retrieval caches and indexing job coordination |
 | Qdrant Cloud | Persistent vectors and repository snapshots tied to exact Git commits |
-| Amazon S3 | Prebuilt lexical indexes for faster loading on new application tasks |
+| Amazon S3 | Optional, checksummed index bundles containing chunks and retrieval indexes for faster task hydration |
 | Amazon SageMaker | Qwen3-Embedding-0.6B and Qwen3-Reranker-0.6B |
 | Amazon Bedrock | Qwen3-Coder-30B-A3B answer generation |
 
 Terraform defines the AWS infrastructure. GitHub Actions validates the code and builds Docker images, with explicit publishing to Amazon ECR. CloudWatch collects logs and metrics. Vercel and Qdrant Cloud are managed separately from the AWS stack.
 
-The last validated deployment used one ECS task (2 vCPU, 8 GiB) and one SageMaker A10G GPU. Experiments tested up to three ECS tasks and two GPU replicas. The optional ECS autoscaling policy was disabled after testing.
+The current Terraform configuration runs one ECS task (2 vCPU, 8 GiB) and enables SageMaker autoscaling from one to two GPU replicas. ECS autoscaling is disabled. Separate load tests exercised up to three ECS tasks and two GPU replicas; those test capacities are not the current ECS configuration.
 
 ## How it works
 
@@ -57,7 +60,7 @@ A repository URL is resolved to an exact Git commit before the code is downloade
 
 If a compatible snapshot already exists, the application reuses it. When the repository changes, incremental indexing detects changed files and reuses embeddings for unchanged chunks. New or modified chunks are embedded, and deleted code is excluded from the new snapshot.
 
-Concurrent requests for the same revision share an indexing job through an atomic Redis operation. Each job has an owner token and an expiration time. A new Qdrant snapshot becomes ready only after its contents and source revision are verified; previous snapshots remain intact. Checksummed S3 artifacts allow new tasks to load lexical indexes without reconstructing them from Qdrant.
+Concurrent requests for the same revision share an indexing job through an atomic Redis operation. Each job has an owner token and an expiration time. A new Qdrant generation becomes ready only after its contents and source revision are verified. Optional, checksummed S3 bundles contain the chunks, BM25 index, path index, and code graph so new tasks can hydrate a local snapshot without rebuilding those structures from Qdrant.
 
 ![View the indexing pipeline](docs/assets/indexing.webp)
 
@@ -65,13 +68,13 @@ Concurrent requests for the same revision share an indexing job through an atomi
 
 ### Answering a question
 
-![Retrieval pipeline: a cache hit reuses retrieved context; a miss combines dense, lexical and path search before reranking and streaming generation.](docs/assets/retrieval.webp)
+![Retrieval pipeline from conversation-aware query planning through cached evidence or hybrid search, optional graph expansion, reranking, and answer generation.](docs/assets/retrieval.webp)
 
-Code Compass combines three search methods: dense vector search for semantic similarity, BM25 for exact terms and identifiers, and path-aware scoring for relevant files. Reciprocal rank fusion (RRF) combines their results. Structural questions can expand the strongest source candidates through a bounded, revision-scoped code graph before the Qwen3 cross-encoder reranks the combined pool. The application selects source context within a token budget and sends it to Bedrock for streaming generation. Graph links guide retrieval; source chunks remain the evidence for answers and citations.
+On a retrieval-cache miss, Code Compass runs dense vector search and BM25 search, combines those results with reciprocal rank fusion (RRF), and then adds path matches as a smaller ranking bonus. For structural questions, bounded expansion through the revision-scoped code graph adds related candidates before the Qwen3 cross-encoder reranks them. The application selects source chunks within a token budget and sends the context to Bedrock for synchronous or streamed generation. Graph links guide retrieval; source chunks remain the evidence for answers and citations.
 
-Redis caches retrieved evidence for repeated questions, avoiding repeated search and reranking while still generating a new answer. Each API task maintains a bounded local index cache. When an index is not in memory, the task loads it from S3 or reconstructs it from Qdrant. Final citations are checked against the retrieved source evidence; cancelled or incomplete responses are not saved as completed conversation turns.
+Conversation-aware planning can rewrite follow-up questions or route clarification and casual requests without repository retrieval. Redis caches selected evidence for repeated questions, skipping search and reranking while still generating a new answer. Each API task maintains a bounded local snapshot cache; on a miss, it hydrates from S3 when available or reconstructs the snapshot from Qdrant. Final citations are checked against retrieved source evidence, and cancelled or incomplete streams are not saved as completed turns. A protected, opt-in evaluation capture can provide authorized callers with the selected chunks, exact generation context, Bedrock request, and completed response.
 
-## Performance and evaluation
+## Performance and retrieval evaluation
 
 The experiments measure retrieval quality, model inference, application latency and scaling separately. Results below describe their tested workloads rather than production capacity guarantees.
 
@@ -90,9 +93,9 @@ Retrieval relevance was evaluated on 120 questions across fixed commits of Docum
 | Hit@8 | 89.17% |
 | MRR@8 | 0.7022 |
 
-Hit@K measures whether a relevant source path appears among the first K results. MRR@8 rewards relevant results appearing earlier. Hit@K was unchanged by the optimization; MRR@8 changed from 0.7024 to 0.7022. These metrics evaluate retrieved sources, not the accuracy of generated answers.
+Hit@K measures whether a relevant source path appears among the first K results. MRR@8 rewards relevant results appearing earlier. Hit@K was unchanged by the optimization; MRR@8 changed from 0.7024 to 0.7022.
 
-[Evaluation methodology](docs/evaluation.md) · [Performance report](docs/performance.md)
+[Retrieval evaluation methodology](docs/evaluation.md) · [Performance report](docs/performance.md)
 
 ### Scaling the application and GPU services
 
@@ -191,9 +194,9 @@ docs/              Architecture, benchmarks and deployment guides
 
 ## Future work
 
-- **Deeper code understanding:** Extend graph relationship resolution beyond the initial Python call/reference/inheritance and indexed import links, then measure effects on cross-file answer quality.
-- **Cloud efficiency and scaling:** Scale resources based on active requests and model usage, manage generation limits, and reduce idle infrastructure costs.
-- **Repository updates and recovery:** Automatically index new commits, manage old snapshots and recover interrupted jobs reliably.
+- **Deeper code understanding:** Extend graph relationship resolution beyond the current Python call/reference/inheritance relationships and indexed import links.
+- **Cloud efficiency:** Tune scaling policies, account for model request limits, and reduce idle infrastructure costs.
+- **Repository updates:** Automatically index new commits and improve recovery from interrupted jobs.
 - **Secure access:** Support authenticated users and private repositories.
 
 ## Documentation
