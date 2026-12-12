@@ -16,6 +16,7 @@ inference_image_uri       = ""
 # Stage C (ECS Application): keep false until secrets, SageMaker, and CPU image are ready.
 enable_ecs_service = false
 cpu_image_uri      = ""
+evaluation_capture_enabled = false
 
 # Dedicated Redis EC2 + staged migration:
 # Stage 1: enable_redis_ec2 = true, use_external_redis = false (provisions EC2 + secret while keeping sidecar)

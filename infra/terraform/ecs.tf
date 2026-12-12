@@ -82,11 +82,19 @@ locals {
     { name = "MAX_CONCURRENT_HYDRATIONS", value = "2" },
   ]
 
+  api_environment_evaluation_capture = var.evaluation_capture_enabled ? [
+    { name = "EVALUATION_CAPTURE_ENABLED", value = "true" },
+  ] : []
+
   api_secrets_base = [
     { name = "QDRANT_API_KEY", valueFrom = aws_secretsmanager_secret.qdrant_api_key.arn },
     { name = "PROXY_SHARED_SECRET", valueFrom = aws_secretsmanager_secret.proxy_shared_secret.arn },
     { name = "METRICS_API_TOKEN", valueFrom = aws_secretsmanager_secret.metrics_api_token.arn },
   ]
+
+  api_secrets_evaluation_capture = var.evaluation_capture_enabled ? [
+    { name = "EVALUATION_CAPTURE_TOKEN", valueFrom = aws_secretsmanager_secret.evaluation_capture_token.arn },
+  ] : []
 
   api_container = merge(
     {
@@ -104,10 +112,12 @@ locals {
         local.api_environment_base,
         var.use_external_redis ? [] : [{ name = "REDIS_URL", value = "redis://127.0.0.1:6379/0" }],
         local.api_environment_tail,
+        local.api_environment_evaluation_capture,
       )
       secrets = concat(
         local.api_secrets_base,
         var.use_external_redis ? [{ name = "REDIS_URL", valueFrom = aws_secretsmanager_secret.redis_url.arn }] : [],
+        local.api_secrets_evaluation_capture,
       )
       healthCheck = {
         command     = ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)\""]

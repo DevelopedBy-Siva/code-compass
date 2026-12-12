@@ -18,6 +18,12 @@ resource "aws_secretsmanager_secret" "metrics_api_token" {
   recovery_window_in_days = 0
 }
 
+resource "aws_secretsmanager_secret" "evaluation_capture_token" {
+  name                    = "code-compass/${var.environment}/evaluation-capture-token"
+  description             = "Server-side token authorizing protected evaluation capture on Code Compass ECS API"
+  recovery_window_in_days = 0
+}
+
 resource "aws_secretsmanager_secret" "redis_url" {
   name                    = "code-compass/${var.environment}/redis-url"
   description             = "Authenticated Redis URL (redis://:<password>@<private-ip>:6379/0) shared by dedicated Redis EC2 and ECS (populate out-of-band)"

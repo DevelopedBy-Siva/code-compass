@@ -234,6 +234,12 @@ variable "cpu_image_uri" {
   }
 }
 
+variable "evaluation_capture_enabled" {
+  description = "Enable protected per-query evaluation capture on the ECS API task."
+  type        = bool
+  default     = false
+}
+
 variable "redis_image_uri" {
   description = "Pinned Redis sidecar container image URI (retained for Stage 1 migration and rollback)."
   type        = string

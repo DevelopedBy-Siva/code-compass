@@ -30,12 +30,12 @@ resource "aws_iam_role_policy" "ecs_execution_secrets" {
     Statement = [{
       Effect = "Allow"
       Action = ["secretsmanager:GetSecretValue"]
-      Resource = [
+      Resource = concat([
         aws_secretsmanager_secret.qdrant_api_key.arn,
         aws_secretsmanager_secret.proxy_shared_secret.arn,
         aws_secretsmanager_secret.metrics_api_token.arn,
         aws_secretsmanager_secret.redis_url.arn,
-      ]
+      ], var.evaluation_capture_enabled ? [aws_secretsmanager_secret.evaluation_capture_token.arn] : [])
     }]
   })
 }
