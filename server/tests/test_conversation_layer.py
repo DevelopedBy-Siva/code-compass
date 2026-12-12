@@ -755,6 +755,172 @@ class AnswerExperienceTests(unittest.TestCase):
         self.assertEqual(ranked[0]["id"], "impl")
         self.assertEqual(ranked[-1]["id"], "test")
 
+    def test_paragraph_citation_grouping_removes_redundant_same_source_markers(self):
+        sources = [
+            {"file_path": "httpx/_client.py", "symbol_name": "Client.send", "line_start": 10, "line_end": 40},
+            {"file_path": "httpx/_transports/default.py", "symbol_name": "HTTPTransport.handle_request", "line_start": 50, "line_end": 80},
+        ]
+
+        answer_before_period, citations = CodebaseRAGSystem._attach_citations(
+            "Client.send() starts the request [1]. "
+            "It resolves timeouts and auth [1]. "
+            "Then _send_single_request() selects a transport [1][1].",
+            sources,
+        )
+        self.assertEqual(
+            answer_before_period,
+            "Client.send() starts the request. "
+            "It resolves timeouts and auth. "
+            "Then _send_single_request() selects a transport [1].",
+        )
+        self.assertEqual([c["source"] for c in citations], [1])
+        self.assertEqual(citations[0]["location"], "httpx/_client.py:10-40")
+
+        answer_after_period, citations_after = CodebaseRAGSystem._attach_citations(
+            "Client.send() starts the request. [1] It validates client state. [1]",
+            sources,
+        )
+        self.assertEqual(
+            answer_after_period,
+            "Client.send() starts the request. It validates client state. [1]",
+        )
+        self.assertEqual([c["source"] for c in citations_after], [1])
+
+    def test_different_sources_remain_distinguished_and_claim_mapping_stays_accurate(self):
+        sources = [
+            {"file_path": "httpx/_client.py", "symbol_name": "Client.send", "line_start": 10, "line_end": 40},
+            {"file_path": "httpx/_transports/base.py", "symbol_name": "BaseTransport.handle_request", "line_start": 14, "line_end": 30},
+        ]
+
+        text = (
+            "Client.send() initiates the synchronous request [1]. "
+            "It sets the timeout before dispatching [1]. "
+            "BaseTransport defines the handle_request interface [2]. "
+            "Client.send() closes the response on read failure [1]."
+        )
+        cleaned, citations = CodebaseRAGSystem._attach_citations(text, sources)
+
+        self.assertEqual(
+            cleaned,
+            "Client.send() initiates the synchronous request. "
+            "It sets the timeout before dispatching [1]. "
+            "BaseTransport defines the handle_request interface [2]. "
+            "Client.send() closes the response on read failure [1].",
+        )
+        self.assertEqual([c["source"] for c in citations], [1, 2])
+        self.assertEqual(citations[0]["file_path"], "httpx/_client.py")
+        self.assertEqual(citations[1]["file_path"], "httpx/_transports/base.py")
+
+    def test_list_items_compact_consecutive_same_source_and_preserve_mixed_sources(self):
+        sources = [
+            {"file_path": "httpx/_client.py", "symbol_name": "Client.send", "line_start": 10, "line_end": 40},
+            {"file_path": "httpx/_transports/default.py", "symbol_name": "HTTPTransport.handle_request", "line_start": 50, "line_end": 80},
+        ]
+
+        same_source_list = (
+            "- Checks whether the client is closed [1].\n"
+            "- Resolves follow_redirects [1].\n"
+            "- Calls _send_handling_auth() [1]."
+        )
+        cleaned_same, citations_same = CodebaseRAGSystem._attach_citations(same_source_list, sources)
+        self.assertEqual(
+            cleaned_same,
+            "- Checks whether the client is closed.\n"
+            "- Resolves follow_redirects.\n"
+            "- Calls _send_handling_auth() [1].",
+        )
+        self.assertEqual([c["source"] for c in citations_same], [1])
+
+        mixed_list = (
+            "1. Client.send() starts the request [1].\n"
+            "2. HTTPTransport.handle_request() dispatches via the pool [2]."
+        )
+        cleaned_mixed, citations_mixed = CodebaseRAGSystem._attach_citations(mixed_list, sources)
+        self.assertEqual(cleaned_mixed, mixed_list)
+        self.assertEqual([c["source"] for c in citations_mixed], [1, 2])
+
+    def test_citation_compaction_preserves_code_and_rejects_unsupported_numbers(self):
+        sources = [
+            {"file_path": "src/a.py", "symbol_name": "alpha", "line_start": 1, "line_end": 5},
+            {"file_path": "src/b.py", "symbol_name": "beta", "line_start": 6, "line_end": 12},
+        ]
+        text = (
+            "Use `arr[1]` when indexing [2]. It returns early [2]. Invalid claim [9].\n\n"
+            "```python\nvalue = items[1]\nother = items[2]\n```"
+        )
+        cleaned, citations = CodebaseRAGSystem._attach_citations(text, sources)
+        self.assertIn("`arr[1]`", cleaned)
+        self.assertNotIn("[9]", cleaned)
+        self.assertIn("Use `arr[1]` when indexing. It returns early [2]. Invalid claim.", cleaned)
+        self.assertIn("value = items[1]\nother = items[2]", cleaned)
+        # Note: code block contains [1] and [2], while prose cites [2]. Verify [9] rejected and ordering deterministic.
+        self.assertEqual([c["source"] for c in citations], sorted(c["source"] for c in citations))
+        self.assertNotIn(9, [c["source"] for c in citations])
+
+    def test_source_evidence_and_prompt_readability_instructions_remain_intact(self):
+        system = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        system.llm_model = "test-model"
+        system.indexing_progress = {}
+        system.llm_client = _FakeBedrock([
+            "Client.send() delegates through auth and redirect handling [2]. "
+            "It reaches _send_single_request() [2]. "
+            "Finally, HTTPTransport.handle_request() sends the request [1]."
+        ])
+        trace = {}
+        sources = [
+            {
+                "id": "transport",
+                "file_path": "httpx/_transports/default.py",
+                "language": "python",
+                "symbol_name": "HTTPTransport.handle_request",
+                "symbol_type": "function_definition",
+                "line_start": 100,
+                "line_end": 115,
+                "signature": "def handle_request(self, request):",
+                "content": "def handle_request(self, request):\n    return self._pool.handle_request(request)",
+                "semantic_score": 0.9,
+                "bm25_score": 0.8,
+                "rrf_score": 0.03,
+                "rerank_score": 0.9,
+            },
+            {
+                "id": "client-send",
+                "file_path": "httpx/_client.py",
+                "language": "python",
+                "symbol_name": "Client.send",
+                "symbol_type": "function_definition",
+                "line_start": 879,
+                "line_end": 920,
+                "signature": "def send(self, request):",
+                "content": "def send(self, request):\n    return self._send_handling_auth(request)",
+                "semantic_score": 0.85,
+                "bm25_score": 0.9,
+                "rrf_score": 0.03,
+                "rerank_score": 0.85,
+            },
+        ]
+
+        result = system._generate_answer(
+            _repository(),
+            "How does Client.send() reach HTTPTransport.handle_request()?",
+            sources,
+            trace=trace,
+        )
+
+        self.assertEqual(
+            result["answer"],
+            "Client.send() delegates through auth and redirect handling. "
+            "It reaches _send_single_request() [2]. "
+            "Finally, HTTPTransport.handle_request() sends the request [1].",
+        )
+        # Source evidence remains populated with deterministic citation ordering ([1], [2]).
+        self.assertEqual([c["source"] for c in result["citations"]], [1, 2])
+        self.assertEqual(result["citations"][0]["file_path"], "httpx/_transports/default.py")
+        self.assertEqual(result["citations"][1]["file_path"], "httpx/_client.py")
+        self.assertTrue(result["implementation_snippets"])
+        self.assertTrue(result["related_files"])
+        self.assertIn("Do NOT repeat the same citation marker on every sentence", trace["final_prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

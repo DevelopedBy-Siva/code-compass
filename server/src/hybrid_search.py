@@ -464,9 +464,11 @@ class HybridSearchEngine:
         results = []
         with profile_span("retrieval.bm25_candidate_materialization"):
             for rank, idx in enumerate(top_indices, start=1):
+                if float(scores[idx]) <= 0.0:
+                    continue
                 chunk = dict(source_chunks[idx])
                 chunk["bm25_score"] = float(scores[idx])
-                chunk["bm25_rank"] = rank
+                chunk["bm25_rank"] = len(results) + 1
                 results.append(chunk)
         return results
 

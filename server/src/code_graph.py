@@ -97,6 +97,24 @@ class CodeGraphProvider:
                     for target_path, target_id in file_nodes.items():
                         if target_path.endswith(module + ".py") or target_path.endswith(module + "/__init__.py"):
                             edges.add(GraphEdge(node.id, target_id, "IMPORTS"))
+        class_bases: dict[str, list[str]] = {}
+        for chunk in chunks:
+            if chunk.get("language") != "python":
+                continue
+            kind = str(chunk.get("symbol_type") or "")
+            base_kind = kind[:-9] if kind.endswith("_overview") else kind
+            if base_kind not in _CLASS_TYPES or not chunk.get("symbol_name"):
+                continue
+            bases = _extract_python_bases(
+                str(chunk.get("content") or ""),
+                str(chunk.get("signature") or ""),
+            )
+            if bases:
+                qualified_cls = str(chunk["symbol_name"])
+                class_bases.setdefault(qualified_cls, bases)
+                short_cls = qualified_cls.rsplit(".", 1)[-1]
+                class_bases.setdefault(short_cls, bases)
+
         for chunk_id, node_id in by_chunk.items():
             chunk = chunk_by_id[chunk_id]
             node = nodes[node_id]
@@ -125,8 +143,9 @@ class CodeGraphProvider:
                         break
             for item in ast.walk(tree):
                 if isinstance(item, ast.Call):
-                    name = _ast_name(item.func)
-                    target_id = _unique_target(name, by_name, nodes)
+                    target_id = _resolve_call_target(
+                        item, node, parent, by_name, nodes, class_bases
+                    )
                     if target_id and target_id != node_id:
                         edges.add(GraphEdge(node_id, target_id, "CALLS"))
                 elif isinstance(item, ast.ImportFrom):
@@ -158,12 +177,22 @@ class CodeGraph:
         self.edges = edges
         self.by_chunk = by_chunk
         self._outgoing: dict[str, list[GraphEdge]] = defaultdict(list)
+        self._incoming: dict[str, list[GraphEdge]] = defaultdict(list)
         for edge in edges:
             self._outgoing[edge.source].append(edge)
+            self._incoming[edge.target].append(edge)
+        for edge_list in self._incoming.values():
+            edge_list.sort(key=lambda e: (e.relationship, e.source))
 
     def expand(self, anchor_chunk_ids: Iterable[str], *, max_depth: int = 1,
                max_neighbors_per_anchor: int = 8, max_candidates: int = 24,
-               relationships: set[str] | None = None) -> list[tuple[GraphNode, GraphEdge, int, str]]:
+               relationships: set[str] | None = None,
+               direction: str = "outgoing",
+               follow_up_relationships: set[str] | None = None) -> list[tuple[GraphNode, GraphEdge, int, str]]:
+        if direction not in {"outgoing", "incoming", "both"}:
+            raise ValueError(f"Unsupported graph traversal direction: {direction!r}")
+        if max_depth <= 0 or max_neighbors_per_anchor <= 0 or max_candidates <= 0:
+            return []
         allowed = relationships if relationships is not None else {
             "CALLS", "INHERITS", "CONTAINS", "REFERENCES", "IMPORTS"
         }
@@ -180,16 +209,30 @@ class CodeGraph:
                 current, distance = queue.popleft()
                 if distance >= max_depth:
                     continue
-                for edge in self._outgoing.get(current, ()):
-                    if edge.relationship not in allowed or edge.target in seen_nodes:
+                step_allowed = (
+                    allowed
+                    if distance == 0 or follow_up_relationships is None
+                    else (allowed & follow_up_relationships)
+                )
+                if not step_allowed:
+                    continue
+                candidate_edges: list[tuple[GraphEdge, str]] = []
+                if direction in {"outgoing", "both"}:
+                    for edge in self._outgoing.get(current, ()):
+                        candidate_edges.append((edge, edge.target))
+                if direction in {"incoming", "both"}:
+                    for edge in self._incoming.get(current, ()):
+                        candidate_edges.append((edge, edge.source))
+                for edge, neighbor_id in candidate_edges:
+                    if edge.relationship not in step_allowed or neighbor_id in seen_nodes:
                         continue
-                    seen_nodes.add(edge.target)
-                    target = self.nodes[edge.target]
+                    seen_nodes.add(neighbor_id)
+                    target = self.nodes[neighbor_id]
                     if target.chunk_id not in seen_chunks:
                         output.append((target, edge, distance + 1, self.nodes[start].qualified_name))
                         seen_chunks.add(target.chunk_id)
                         per_anchor += 1
-                    queue.append((edge.target, distance + 1))
+                    queue.append((neighbor_id, distance + 1))
                     if per_anchor >= max_neighbors_per_anchor or len(output) >= max_candidates:
                         break
         return output
@@ -260,6 +303,127 @@ def _ast_name(node: ast.AST) -> str:
     return ""
 
 
+def _extract_python_bases(content: str, signature: str) -> list[str]:
+    """Extract base class names from a Python class definition or overview signature."""
+    for candidate in (content, f"{signature.rstrip()}\n    pass" if signature.strip().startswith("class ") else ""):
+        if not candidate:
+            continue
+        try:
+            tree = ast.parse(textwrap.dedent(candidate))
+        except (SyntaxError, ValueError):
+            continue
+        for item in ast.walk(tree):
+            if isinstance(item, ast.ClassDef):
+                bases = [_ast_name(base) for base in item.bases]
+                return [base for base in bases if base]
+    return []
+
+
+def _unique_scoped_target(
+    scoped_name: str,
+    caller_file: str,
+    by_name: dict[str, list[str]],
+    nodes: dict[str, GraphNode],
+) -> tuple[str | None, bool]:
+    """Resolve a class-qualified method name conservatively.
+
+    Returns (target_id, was_ambiguous).
+    """
+    candidates = tuple(dict.fromkeys(by_name.get(scoped_name, ())))
+    if not candidates:
+        return None, False
+    if len(candidates) == 1:
+        return candidates[0], False
+    same_file = [cid for cid in candidates if nodes[cid].file_path == caller_file]
+    if len(same_file) == 1:
+        return same_file[0], False
+    return None, True
+
+
+def _resolve_class_member(
+    owner_class: str,
+    member: str,
+    caller_file: str,
+    by_name: dict[str, list[str]],
+    nodes: dict[str, GraphNode],
+    class_bases: dict[str, list[str]],
+    *,
+    include_owner: bool = True,
+) -> str | None:
+    """Resolve a direct method on owner_class or its unambiguous base classes."""
+    queue: deque[str] = deque()
+    seen: set[str] = set()
+    if include_owner:
+        queue.append(owner_class)
+    else:
+        for base in class_bases.get(owner_class) or class_bases.get(owner_class.rsplit(".", 1)[-1], ()):
+            queue.append(base)
+    while queue:
+        cls_name = queue.popleft()
+        if cls_name in seen:
+            continue
+        seen.add(cls_name)
+        target_id, ambiguous = _unique_scoped_target(
+            f"{cls_name}.{member}", caller_file, by_name, nodes
+        )
+        if ambiguous:
+            return None
+        if target_id:
+            return target_id
+        for base in class_bases.get(cls_name) or class_bases.get(cls_name.rsplit(".", 1)[-1], ()):
+            if base not in seen:
+                queue.append(base)
+    return None
+
+
+def _resolve_call_target(
+    call: ast.Call,
+    caller: GraphNode,
+    parent: str,
+    by_name: dict[str, list[str]],
+    nodes: dict[str, GraphNode],
+    class_bases: dict[str, list[str]],
+) -> str | None:
+    """Resolve static Python call targets conservatively, handling self/cls/super."""
+    owner_class = parent or (
+        caller.qualified_name.rsplit(".", 1)[0] if "." in caller.qualified_name else ""
+    )
+    if (
+        owner_class
+        and isinstance(call.func, ast.Attribute)
+        and isinstance(call.func.value, ast.Call)
+        and isinstance(call.func.value.func, ast.Name)
+        and call.func.value.func.id == "super"
+    ):
+        return _resolve_class_member(
+            owner_class,
+            call.func.attr,
+            caller.file_path,
+            by_name,
+            nodes,
+            class_bases,
+            include_owner=False,
+        )
+
+    name = _ast_name(call.func)
+    if not name:
+        return None
+    if owner_class and (name.startswith("self.") or name.startswith("cls.")):
+        member = name.split(".", 1)[1]
+        if not member or "." in member:
+            return None
+        return _resolve_class_member(
+            owner_class,
+            member,
+            caller.file_path,
+            by_name,
+            nodes,
+            class_bases,
+            include_owner=True,
+        )
+    return _unique_target(name, by_name, nodes)
+
+
 def _unique_target(name: str, by_name: dict[str, list[str]], nodes: dict[str, GraphNode]) -> str | None:
     if not name:
         return None
@@ -308,7 +472,8 @@ def select_rerank_pool(candidates: list[dict], base_limit: int, graph_limit: int
         chunk_id = str(item.get("id") or "")
         if not chunk_id:
             continue
-        if "graph" in (item.get("retrieval_sources") or []):
+        sources = item.get("retrieval_sources") or []
+        if sources == ["graph"]:
             graph_only.append(item)
             continue
         if len(base) < max(0, int(base_limit)):
