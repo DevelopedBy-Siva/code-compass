@@ -98,6 +98,7 @@ class GenerationContextBuilder:
         sources: List[dict],
         question: str,
         answer_mode: str,
+        structural_context: Optional[str] = None,
     ) -> GenerationContext:
         if not sources:
             return GenerationContext([], "", [], 0, 0)
@@ -117,9 +118,12 @@ class GenerationContextBuilder:
             self._render_source_block(source, selected)
             for source, selected in zip(sources, selected_sources)
         ]
+        joined_blocks = list(blocks)
+        if structural_context and structural_context.strip():
+            joined_blocks.insert(0, structural_context.strip())
         return GenerationContext(
             blocks=blocks,
-            joined_context="\n\n".join(blocks),
+            joined_context="\n\n".join(joined_blocks),
             selected_sources=selected_sources,
             total_budget=total_budget,
             used_chars=sum(selected.used_chars for selected in selected_sources),

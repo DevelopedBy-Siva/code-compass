@@ -29,10 +29,73 @@ export function MarkdownAnswer({ value, citations = [], repo }) {
   const lines = String(value || "").replace(/\r\n/g, "\n").split("\n");
   const elements = [];
   let paragraph = [];
-  let listItems = [];
-  let listType = null;
+  let listStack = [];
   let codeLines = [];
   let inCodeBlock = false;
+  let codeTargetItem = null;
+
+  const parseListLine = (rawLine) => {
+    const match = rawLine.match(/^(\s*)([-*]|\d+\.)\s+(.*)$/);
+    if (!match) return null;
+    const indent = match[1].replace(/\t/g, "  ").length;
+    const isOrdered = /\d+\./.test(match[2]);
+    return {
+      indent,
+      type: isOrdered ? "ordered" : "unordered",
+      start: isOrdered ? Math.max(1, Number(match[2].slice(0, -1))) : 1,
+      text: match[3],
+    };
+  };
+
+  const peekNextNonEmpty = (startIndex) => {
+    for (let idx = startIndex; idx < lines.length; idx += 1) {
+      if (lines[idx].trim()) return idx;
+    }
+    return -1;
+  };
+
+  const renderCodeBlockNode = (linesToRender, keyPrefix, nested = false) => (
+    <pre
+      key={keyPrefix}
+      className={`${
+        nested ? "mt-2 " : ""
+      }overflow-x-auto rounded-2xl border border-white/10 bg-black/30 p-4 text-xs leading-6 text-zinc-100`}
+    >
+      <code>{linesToRender.join("\n")}</code>
+    </pre>
+  );
+
+  const renderListNode = (node, keyPrefix, nested = false) => {
+    const ListTag = node.type === "ordered" ? "ol" : "ul";
+    return (
+      <ListTag
+        key={keyPrefix}
+        start={node.type === "ordered" && node.start > 1 ? node.start : undefined}
+        className={`${node.type === "ordered" ? "list-decimal" : "list-disc"} ${
+          nested ? "mt-2 space-y-1.5" : "space-y-2"
+        } pl-5 text-sm leading-7 text-zinc-100`}
+      >
+        {node.items.map((item, index) => (
+          <li key={`${keyPrefix}-li-${index}`}>
+            {render(item.text)}
+            {(item.children || []).map((child, childIdx) =>
+              child.kind === "code"
+                ? renderCodeBlockNode(
+                    child.lines,
+                    `${keyPrefix}-li-${index}-code-${childIdx}`,
+                    true,
+                  )
+                : renderListNode(
+                    child.node,
+                    `${keyPrefix}-li-${index}-sub-${childIdx}`,
+                    true,
+                  ),
+            )}
+          </li>
+        ))}
+      </ListTag>
+    );
+  };
 
   const flushParagraph = () => {
     if (!paragraph.length) return;
@@ -45,51 +108,52 @@ export function MarkdownAnswer({ value, citations = [], repo }) {
   };
 
   const flushList = () => {
-    if (!listItems.length) return;
-    const ListTag = listType === "ordered" ? "ol" : "ul";
-    elements.push(
-      <ListTag
-        key={`list-${elements.length}`}
-        className={`${listType === "ordered" ? "list-decimal" : "list-disc"} space-y-2 pl-5 text-sm leading-7 text-zinc-100`}
-      >
-        {listItems.map((item, index) => (
-          <li key={`li-${index}`}>{render(item)}</li>
-        ))}
-      </ListTag>,
-    );
-    listItems = [];
-    listType = null;
+    if (!listStack.length) return;
+    const rootList = listStack[0];
+    if (rootList.items.length) {
+      elements.push(renderListNode(rootList, `list-${elements.length}`));
+    }
+    listStack = [];
   };
 
   const flushCodeBlock = () => {
-    if (!codeLines.length) return;
-    elements.push(
-      <pre
-        key={`code-${elements.length}`}
-        className="overflow-x-auto rounded-2xl border border-white/10 bg-black/30 p-4 text-xs leading-6 text-zinc-100"
-      >
-        <code>{codeLines.join("\n")}</code>
-      </pre>,
-    );
+    if (!codeLines.length) {
+      codeTargetItem = null;
+      return;
+    }
+    if (codeTargetItem) {
+      codeTargetItem.children.push({ kind: "code", lines: [...codeLines] });
+    } else {
+      elements.push(renderCodeBlockNode(codeLines, `code-${elements.length}`));
+    }
     codeLines = [];
+    codeTargetItem = null;
   };
 
-  lines.forEach((line) => {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const trimmed = line.trim();
     if (trimmed.startsWith("```")) {
       flushParagraph();
-      flushList();
       if (inCodeBlock) {
         flushCodeBlock();
         inCodeBlock = false;
       } else {
+        const indentedInList = listStack.length > 0 && /^\s{2,}/.test(line);
+        if (indentedInList) {
+          const activeList = listStack[listStack.length - 1];
+          codeTargetItem = activeList.items[activeList.items.length - 1] || null;
+        } else {
+          flushList();
+          codeTargetItem = null;
+        }
         inCodeBlock = true;
       }
-      return;
+      continue;
     }
     if (inCodeBlock) {
       codeLines.push(line);
-      return;
+      continue;
     }
 
     const headingMatch = trimmed.match(/^(#{1,3})\s+(.*)$/);
@@ -109,25 +173,92 @@ export function MarkdownAnswer({ value, citations = [], repo }) {
           {render(text)}
         </div>,
       );
-      return;
+      continue;
     }
 
-    const listMatch = trimmed.match(/^([-*]|\d+\.)\s+(.*)$/);
-    if (listMatch) {
+    const listInfo = parseListLine(line);
+    if (listInfo) {
       flushParagraph();
-      const nextListType = /\d+\./.test(listMatch[1]) ? "ordered" : "unordered";
-      if (listType && listType !== nextListType) flushList();
-      listType = nextListType;
-      listItems.push(listMatch[2]);
-      return;
+      if (!listStack.length) {
+        listStack.push({
+          type: listInfo.type,
+          indent: listInfo.indent,
+          start: listInfo.start,
+          items: [{ text: listInfo.text, children: [] }],
+        });
+        continue;
+      }
+
+      const currentTop = listStack[listStack.length - 1];
+      if (listInfo.indent > currentTop.indent && currentTop.items.length > 0) {
+        const nestedList = {
+          type: listInfo.type,
+          indent: listInfo.indent,
+          start: listInfo.start,
+          items: [{ text: listInfo.text, children: [] }],
+        };
+        currentTop.items[currentTop.items.length - 1].children.push({
+          kind: "list",
+          node: nestedList,
+        });
+        listStack.push(nestedList);
+        continue;
+      }
+
+      while (
+        listStack.length > 1 &&
+        listInfo.indent < listStack[listStack.length - 1].indent
+      ) {
+        listStack.pop();
+      }
+      const activeList = listStack[listStack.length - 1];
+      if (activeList.type === listInfo.type) {
+        activeList.items.push({ text: listInfo.text, children: [] });
+      } else {
+        flushList();
+        listStack.push({
+          type: listInfo.type,
+          indent: listInfo.indent,
+          start: listInfo.start,
+          items: [{ text: listInfo.text, children: [] }],
+        });
+      }
+      continue;
     }
+
     if (!trimmed) {
       flushParagraph();
-      flushList();
-      return;
+      if (listStack.length) {
+        const nextIdx = peekNextNonEmpty(i + 1);
+        const nextList = nextIdx !== -1 ? parseListLine(lines[nextIdx]) : null;
+        const nextIndentedFence =
+          nextIdx !== -1 && /^\s{2,}```/.test(lines[nextIdx]);
+        const continuesList =
+          nextIndentedFence ||
+          (nextList &&
+            (nextList.indent > listStack[listStack.length - 1].indent ||
+              listStack.some(
+                (frame) => nextList.type === frame.type && nextList.indent >= frame.indent,
+              )));
+        if (!continuesList) {
+          flushList();
+        }
+      }
+      continue;
     }
+
+    if (listStack.length && /^\s{2,}/.test(line)) {
+      const activeList = listStack[listStack.length - 1];
+      if (activeList.items.length) {
+        const lastItem = activeList.items[activeList.items.length - 1];
+        lastItem.text = `${lastItem.text} ${trimmed}`;
+        continue;
+      }
+    }
+
+    flushList();
     paragraph.push(trimmed);
-  });
+  }
 
   flushParagraph();
   flushList();

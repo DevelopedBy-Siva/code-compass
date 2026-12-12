@@ -592,6 +592,222 @@ class AsyncClient(BaseClient):
                 self.assertTrue(len(fallback_res["sources"]) > 0)
                 self.assertIn("Client.send", [s["symbol_name"] for s in fallback_res["sources"]])
 
+    def test_path_reconstruction_preserves_directed_order_from_scrambled_sources(self):
+        chunks = [
+            {
+                "id": "a", "file_path": "flow.py", "language": "python",
+                "symbol_name": "a", "symbol_type": "function_definition",
+                "line_start": 1, "line_end": 2, "metadata_json": {},
+                "content": "def a():\n    b()\n",
+            },
+            {
+                "id": "b", "file_path": "flow.py", "language": "python",
+                "symbol_name": "b", "symbol_type": "function_definition",
+                "line_start": 4, "line_end": 5, "metadata_json": {},
+                "content": "def b():\n    c()\n",
+            },
+            {
+                "id": "c", "file_path": "flow.py", "language": "python",
+                "symbol_name": "c", "symbol_type": "function_definition",
+                "line_start": 7, "line_end": 8, "metadata_json": {},
+                "content": "def c():\n    pass\n",
+            },
+        ]
+        graph = CodeGraphProvider().build("repo", "rev", chunks)
+        # Verify graph edges a --CALLS--> b --CALLS--> c
+        call_edges = {
+            (graph.nodes[e.source].qualified_name, graph.nodes[e.target].qualified_name)
+            for e in graph.edges if e.relationship == "CALLS"
+        }
+        self.assertEqual({("a", "b"), ("b", "c")}, call_edges)
+
+        # Even if reranking places c first and b last, reconstructed path is a -> b -> c (not a -> c -> b).
+        scrambled_sources = [
+            {"id": "c", "symbol_name": "c", "file_path": "flow.py", "line_start": 7, "line_end": 8, "language": "python", "signature": "def c():", "content": "def c():\n    pass"},
+            {"id": "a", "symbol_name": "a", "file_path": "flow.py", "line_start": 1, "line_end": 2, "language": "python", "signature": "def a():", "content": "def a():\n    b()"},
+            {"id": "b", "symbol_name": "b", "file_path": "flow.py", "line_start": 4, "line_end": 5, "language": "python", "signature": "def b():", "content": "def b():\n    c()"},
+        ]
+        text, reconstructed = graph.format_execution_context(scrambled_sources)
+        self.assertEqual(
+            [[step["symbol"] for step in path] for path in reconstructed["paths"]],
+            [["a", "b", "c"]],
+        )
+        self.assertIn("a [Source 2] --CALLS--> b [Source 3]", text)
+        self.assertIn("b [Source 3] --CALLS--> c [Source 1]", text)
+        self.assertIn("a [Source 2] → b [Source 3] → c [Source 1]", text)
+
+        # Reverse discovery (incoming from c) still reconstructs directed a -> b -> c, never c -> b -> a.
+        incoming_nodes = graph.expand(["c"], max_depth=2, direction="incoming", relationships={"CALLS"})
+        discovered_ids = ["c"] + [n.chunk_id for n, *_ in incoming_nodes]
+        reverse_res = graph.reconstruct_paths(discovered_ids)
+        self.assertEqual(
+            [[step["symbol"] for step in path] for path in reverse_res["paths"]],
+            [["a", "b", "c"]],
+        )
+
+    def test_path_reconstruction_handles_branching_cycles_depth_and_ambiguity(self):
+        # Branching diamond: root -> left -> sink and root -> right -> sink
+        branch_chunks = [
+            {"id": "root", "file_path": "d.py", "language": "python", "symbol_name": "root", "symbol_type": "function_definition", "line_start": 1, "line_end": 3, "metadata_json": {}, "content": "def root():\n    left()\n    right()\n"},
+            {"id": "left", "file_path": "d.py", "language": "python", "symbol_name": "left", "symbol_type": "function_definition", "line_start": 5, "line_end": 6, "metadata_json": {}, "content": "def left():\n    sink()\n"},
+            {"id": "right", "file_path": "d.py", "language": "python", "symbol_name": "right", "symbol_type": "function_definition", "line_start": 8, "line_end": 9, "metadata_json": {}, "content": "def right():\n    sink()\n"},
+            {"id": "sink", "file_path": "d.py", "language": "python", "symbol_name": "sink", "symbol_type": "function_definition", "line_start": 11, "line_end": 12, "metadata_json": {}, "content": "def sink():\n    pass\n"},
+            {"id": "isolated", "file_path": "d.py", "language": "python", "symbol_name": "isolated", "symbol_type": "function_definition", "line_start": 14, "line_end": 15, "metadata_json": {}, "content": "def isolated():\n    pass\n"},
+        ]
+        branch_graph = CodeGraphProvider().build("repo", "rev", branch_chunks)
+        res = branch_graph.reconstruct_paths(["sink", "right", "isolated", "left", "root"])
+        paths = [[s["symbol"] for s in p] for p in res["paths"]]
+        self.assertEqual(paths, [["root", "left", "sink"], ["root", "right", "sink"]])
+        # Deterministic regardless of chunk order
+        res_reordered = branch_graph.reconstruct_paths(["root", "left", "right", "sink"])
+        self.assertEqual(paths, [[s["symbol"] for s in p] for p in res_reordered["paths"]])
+
+        # Max depth limit stops at depth 1 (root -> left, root -> right)
+        depth_limited = branch_graph.reconstruct_paths(["root", "left", "right", "sink"], max_depth=1)
+        self.assertEqual(
+            [[s["symbol"] for s in p] for p in depth_limited["paths"]],
+            [["root", "left"], ["root", "right"]],
+        )
+
+        # Missing intermediate node must not fabricate root -> sink
+        missing_mid = branch_graph.reconstruct_paths(["root", "sink"])
+        self.assertEqual(missing_mid["edges"], [])
+        self.assertEqual(missing_mid["paths"], [])
+
+        # Cycles terminate cleanly without looping or fabricating edges
+        cycle_chunks = [
+            {"id": "entry", "file_path": "c.py", "language": "python", "symbol_name": "entry", "symbol_type": "function_definition", "line_start": 1, "line_end": 2, "metadata_json": {}, "content": "def entry():\n    ping()\n"},
+            {"id": "ping", "file_path": "c.py", "language": "python", "symbol_name": "ping", "symbol_type": "function_definition", "line_start": 4, "line_end": 5, "metadata_json": {}, "content": "def ping():\n    pong()\n"},
+            {"id": "pong", "file_path": "c.py", "language": "python", "symbol_name": "pong", "symbol_type": "function_definition", "line_start": 7, "line_end": 8, "metadata_json": {}, "content": "def pong():\n    ping()\n"},
+        ]
+        cycle_graph = CodeGraphProvider().build("repo", "rev", cycle_chunks)
+        cycle_res = cycle_graph.reconstruct_paths(["entry", "ping", "pong"], start_chunk_ids=["entry"])
+        self.assertEqual(
+            [[s["symbol"] for s in p] for p in cycle_res["paths"]],
+            [["entry", "ping", "pong"]],
+        )
+        pure_cycle_res = cycle_graph.reconstruct_paths(["ping", "pong"], start_chunk_ids=["ping"])
+        self.assertEqual(
+            [[s["symbol"] for s in p] for p in pure_cycle_res["paths"]],
+            [["ping", "pong"]],
+        )
+
+        # Ambiguous target must not produce fabricated edges or paths
+        ambig_chunks = [
+            {"id": "caller", "file_path": "m.py", "language": "python", "symbol_name": "caller", "symbol_type": "function_definition", "line_start": 1, "line_end": 2, "metadata_json": {}, "content": "def caller():\n    dup()\n"},
+            {"id": "dup1", "file_path": "x.py", "language": "python", "symbol_name": "dup", "symbol_type": "function_definition", "line_start": 1, "line_end": 2, "metadata_json": {}, "content": "def dup():\n    pass\n"},
+            {"id": "dup2", "file_path": "y.py", "language": "python", "symbol_name": "dup", "symbol_type": "function_definition", "line_start": 1, "line_end": 2, "metadata_json": {}, "content": "def dup():\n    pass\n"},
+        ]
+        ambig_graph = CodeGraphProvider().build("repo", "rev", ambig_chunks)
+        self.assertEqual(ambig_graph.reconstruct_paths(["caller", "dup1", "dup2"])["paths"], [])
+
+    def test_reranking_retains_structural_metadata_and_prompt_receives_ordered_path(self):
+        chunks = [
+            {
+                "id": "a", "file_path": "app.py", "language": "python",
+                "symbol_name": "a", "symbol_type": "function_definition",
+                "line_start": 1, "line_end": 2, "signature": "def a():",
+                "metadata_json": {}, "content": "def a():\n    return b()\n",
+                "searchable_text": "app.py a def a(): return b()",
+            },
+            {
+                "id": "b", "file_path": "step1.py", "language": "python",
+                "symbol_name": "b", "symbol_type": "function_definition",
+                "line_start": 1, "line_end": 2, "signature": "def b():",
+                "metadata_json": {}, "content": "def b():\n    return c()\n",
+                "searchable_text": "step1.py b def b(): return c()",
+            },
+            {
+                "id": "c", "file_path": "step2.py", "language": "python",
+                "symbol_name": "c", "symbol_type": "function_definition",
+                "line_start": 1, "line_end": 2, "signature": "def c():",
+                "metadata_json": {}, "content": "def c():\n    return d()\n",
+                "searchable_text": "step2.py c def c(): return d()",
+            },
+            {
+                "id": "d", "file_path": "sink.py", "language": "python",
+                "symbol_name": "d", "symbol_type": "function_definition",
+                "line_start": 1, "line_end": 2, "signature": "def d():",
+                "metadata_json": {}, "content": "def d():\n    return 42\n",
+                "searchable_text": "sink.py d def d(): return 42",
+            },
+        ]
+        graph = CodeGraphProvider().build("github:owner/demo", "rev1", chunks)
+
+        class _FakeEmbedder:
+            model_name = "fake"
+            def get_embedding_dim(self): return 4
+            def embed_text(self, text): return [0.1, 0.2, 0.3, 0.4]
+
+        class _FakeVS:
+            def search(self, emb, k=10, repository_key=None, generation=None):
+                # Only return 'd' and 'a' from dense; 'b' and 'c' are discovered via graph traversal.
+                return [(0.9, chunks[3]), (0.8, chunks[0])]
+
+        class _StubHybrid(HybridSearchEngine):
+            def __init__(self):
+                self.inference_client = None; self.reranker_logits_mode = "full_logits"
+                self.reranker_model_name = "stub"; self.rerank_batch_size = 4
+                self._repo_indexes = {}; self._index_lock = threading.Lock()
+            def rerank(self, query, candidates, top_k=None):
+                # Intentionally rank 'd' highest, then 'a', then 'c', then 'b' (scrambled execution order).
+                scores = {"d": 0.99, "a": 0.95, "c": 0.92, "b": 0.90}
+                scored = [dict(item, rerank_score=scores.get(item.get("symbol_name"), 0.1)) for item in candidates]
+                scored.sort(key=lambda x: x["rerank_score"], reverse=True)
+                return scored[:top_k] if top_k is not None else scored
+
+        rag = CodebaseRAGSystem.__new__(CodebaseRAGSystem)
+        rag.settings = None; rag.embedder = _FakeEmbedder(); rag.vector_store = _FakeVS()
+        rag.hybrid_search = _StubHybrid(); rag.cache = None; rag.repo_lock = threading.Lock()
+        rag.repo_chunks = {}; rag._repo_path_indexes = {}; rag._retrieval_executor = None
+        rag.sessions = {}; rag.indexing_progress = {}
+        bm25 = FastBM25Index([tokenize(c["searchable_text"]) for c in chunks])
+        rag.local_index_registry = LocalIndexRegistry(max_bytes=5_000_000, max_repos=2)
+        rag.local_index_registry.put(LocalIndexRegistry.build_snapshot(
+            repository_key="github:owner/demo", cache_generation="g1", source_revision="rev1",
+            file_count=4, indexed_at=datetime.now(timezone.utc), chunks=chunks, bm25=bm25,
+            path_index=rag._build_path_index(chunks), hydrated_from="test", code_graph=graph,
+        ))
+        repo = Repository(
+            id=1, session_key="s1", session_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+            github_url="https://github.com/owner/demo", repository_key="github:owner/demo",
+            source_url="https://github.com/owner/demo", owner="owner", name="demo",
+            branch="main", source_revision="rev1", cache_generation="g1", status="indexed",
+        )
+        rag.repositories = {1: repo}
+        rag._sync_session_from_redis = lambda session_key, touch=True: (False, None)
+        rag._cleanup_expired_sessions = lambda: None
+        rag._touch_session = lambda key: None
+
+        prepared = rag._prepare_question_execution(
+            repo_id=1, session_key="s1",
+            question="Trace the execution path from a() to d().",
+            top_k=4, retrieval_only=False,
+        )
+        final_sources = prepared["final_sources"]
+        by_sym = {s["symbol_name"]: s for s in final_sources}
+        # Graph metadata for graph-expanded 'b' survives reranking and prioritization
+        self.assertEqual(by_sym["b"]["anchor_symbol"], "a")
+        self.assertEqual(by_sym["b"]["source_symbol"], "a")
+        self.assertEqual(by_sym["b"]["target_symbol"], "b")
+        self.assertEqual(by_sym["b"]["relationship"], "CALLS")
+        self.assertEqual(by_sym["b"]["graph_distance"], 1)
+        self.assertEqual(by_sym["a"]["path_position"], 0)
+        self.assertEqual(by_sym["b"]["path_position"], 1)
+        self.assertEqual(by_sym["c"]["path_position"], 2)
+        self.assertEqual(by_sym["d"]["path_position"], 3)
+
+        prompt = rag._prepare_generation_prompt(
+            repo=repo, question=prepared["question"], sources=final_sources,
+            rewritten_query=prepared["rewritten_query"], trace=prepared["trace"],
+        )
+        self.assertIn("[Structural Execution Context]", prompt["user_prompt"])
+        self.assertIn("--CALLS-->", prompt["user_prompt"])
+        self.assertRegex(
+            prompt["user_prompt"],
+            r"a \[Source \d+\] → b \[Source \d+\] → c \[Source \d+\] → d \[Source \d+\]",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

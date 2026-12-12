@@ -237,6 +237,214 @@ class CodeGraph:
                         break
         return output
 
+    def reconstruct_paths(
+        self,
+        chunk_ids: Iterable[str],
+        *,
+        start_chunk_ids: Iterable[str] | None = None,
+        relationships: set[str] | None = None,
+        max_depth: int = 4,
+        max_paths: int = 6,
+    ) -> dict:
+        """Reconstruct directed edges and cycle-free execution paths among selected chunks."""
+        selected_nodes: set[str] = {
+            self.by_chunk[str(cid)]
+            for cid in chunk_ids
+            if str(cid) in self.by_chunk
+        }
+        if not selected_nodes or max_depth <= 0 or max_paths <= 0:
+            return {"edges": [], "paths": []}
+
+        allowed = relationships if relationships is not None else {"CALLS"}
+
+        def _node_sort_key(node_id: str) -> tuple[str, int, str, str]:
+            node = self.nodes[node_id]
+            return (node.file_path, node.start_line, node.qualified_name, node_id)
+
+        directed_edges = sorted(
+            (
+                edge
+                for edge in self.edges
+                if edge.relationship in allowed
+                and edge.source in selected_nodes
+                and edge.target in selected_nodes
+            ),
+            key=lambda e: (
+                e.relationship,
+                _node_sort_key(e.source),
+                _node_sort_key(e.target),
+            ),
+        )
+        if not directed_edges:
+            return {"edges": [], "paths": []}
+
+        adj: dict[str, list[tuple[GraphEdge, str]]] = defaultdict(list)
+        in_degree: dict[str, int] = defaultdict(int)
+        for edge in directed_edges:
+            adj[edge.source].append((edge, edge.target))
+            in_degree[edge.target] += 1
+
+        start_rank: dict[str, int] = {}
+        if start_chunk_ids is not None:
+            for idx, cid in enumerate(start_chunk_ids):
+                nid = self.by_chunk.get(str(cid))
+                if nid and nid not in start_rank:
+                    start_rank[nid] = idx
+
+        zero_in_roots = [
+            nid
+            for nid in adj
+            if in_degree.get(nid, 0) == 0
+        ]
+        if zero_in_roots:
+            roots = sorted(
+                zero_in_roots,
+                key=lambda nid: (start_rank.get(nid, 10**9), _node_sort_key(nid)),
+            )
+        else:
+            # All nodes in the induced subgraph are part of a cycle: start deterministically
+            # from provided start anchors if present, otherwise from all nodes with outgoing edges.
+            anchored_roots = [nid for nid in adj if nid in start_rank]
+            roots = sorted(
+                anchored_roots if anchored_roots else adj.keys(),
+                key=lambda nid: (start_rank.get(nid, 10**9), _node_sort_key(nid)),
+            )
+
+        raw_paths: list[list[str]] = []
+        search_cap = max_paths * 4
+
+        def _dfs(current: str, path: list[str], seen: set[str]) -> None:
+            if len(raw_paths) >= search_cap:
+                return
+            next_nodes = [
+                target_id
+                for _edge, target_id in adj.get(current, ())
+                if target_id not in seen
+            ]
+            if not next_nodes or len(path) - 1 >= max_depth:
+                if len(path) >= 2:
+                    raw_paths.append(list(path))
+                return
+            for target_id in next_nodes:
+                seen.add(target_id)
+                path.append(target_id)
+                _dfs(target_id, path, seen)
+                path.pop()
+                seen.remove(target_id)
+                if len(raw_paths) >= search_cap:
+                    return
+
+        for root in roots:
+            if len(raw_paths) >= search_cap:
+                break
+            _dfs(root, [root], {root})
+
+        # Remove strict contiguous subpaths already covered by a longer path.
+        unique_paths: list[list[str]] = []
+        seen_tuples: set[tuple[str, ...]] = set()
+        for path in raw_paths:
+            key = tuple(path)
+            if key not in seen_tuples:
+                seen_tuples.add(key)
+                unique_paths.append(path)
+
+        def _is_contiguous_subpath(short: list[str], long: list[str]) -> bool:
+            if len(short) >= len(long):
+                return False
+            span = len(short)
+            return any(long[i : i + span] == short for i in range(len(long) - span + 1))
+
+        maximal_paths = [
+            path
+            for idx, path in enumerate(unique_paths)
+            if not any(
+                other_idx != idx and _is_contiguous_subpath(path, other)
+                for other_idx, other in enumerate(unique_paths)
+            )
+        ][:max_paths]
+
+        return {
+            "edges": [
+                {
+                    "source_chunk_id": self.nodes[edge.source].chunk_id,
+                    "source_symbol": self.nodes[edge.source].qualified_name,
+                    "relationship": edge.relationship,
+                    "target_chunk_id": self.nodes[edge.target].chunk_id,
+                    "target_symbol": self.nodes[edge.target].qualified_name,
+                }
+                for edge in directed_edges
+            ],
+            "paths": [
+                [
+                    {
+                        "chunk_id": self.nodes[nid].chunk_id,
+                        "symbol": self.nodes[nid].qualified_name,
+                        "node_id": nid,
+                    }
+                    for nid in path
+                ]
+                for path in maximal_paths
+            ],
+        }
+
+    def format_execution_context(
+        self,
+        sources: list[dict],
+        *,
+        start_chunk_ids: Iterable[str] | None = None,
+        relationships: set[str] | None = None,
+        max_depth: int = 4,
+        max_paths: int = 6,
+    ) -> tuple[str, dict]:
+        """Format verified directed relationships and paths with [Source N] references."""
+        source_index_by_chunk: dict[str, int] = {}
+        chunk_ids: list[str] = []
+        for idx, source in enumerate(sources, start=1):
+            cid = str(source.get("id") or "")
+            if cid and cid in self.by_chunk:
+                source_index_by_chunk.setdefault(cid, idx)
+                chunk_ids.append(cid)
+
+        if not chunk_ids:
+            return "", {"edges": [], "paths": []}
+
+        reconstructed = self.reconstruct_paths(
+            chunk_ids,
+            start_chunk_ids=start_chunk_ids,
+            relationships=relationships,
+            max_depth=max_depth,
+            max_paths=max_paths,
+        )
+        edges = reconstructed["edges"]
+        paths = reconstructed["paths"]
+        if not edges:
+            return "", reconstructed
+
+        def _label(symbol: str, cid: str) -> str:
+            num = source_index_by_chunk.get(cid)
+            return f"{symbol} [Source {num}]" if num is not None else symbol
+
+        lines = [
+            "[Structural Execution Context]",
+            "Execution relationships (verified static graph edges among retrieved sources):",
+        ]
+        for edge in edges:
+            src_label = _label(edge["source_symbol"], edge["source_chunk_id"])
+            tgt_label = _label(edge["target_symbol"], edge["target_chunk_id"])
+            lines.append(f"- {src_label} --{edge['relationship']}--> {tgt_label}")
+
+        if any(len(path) >= 3 for path in paths):
+            lines.append("")
+            lines.append("Derived execution paths (directed, cycle-free):")
+            for idx, path in enumerate(paths, start=1):
+                rendered = " → ".join(
+                    _label(step["symbol"], step["chunk_id"]) for step in path
+                )
+                prefix = f"Path {idx}: " if len(paths) > 1 else ""
+                lines.append(f"- {prefix}{rendered}")
+
+        return "\n".join(lines), reconstructed
+
     def estimated_bytes(self) -> int:
         return sum(160 + len(n.qualified_name) + len(n.file_path) for n in self.nodes.values()) + len(self.edges) * 96
 
@@ -450,8 +658,18 @@ def merge_graph_candidates(ranked_results: list[dict], graph_results: list[dict]
             if "graph" not in sources:
                 sources.append("graph")
             existing["retrieval_sources"] = sources
-            for key in ("graph_relationship", "graph_distance", "anchor_symbol"):
-                existing.setdefault(key, candidate.get(key))
+            for key in (
+                "graph_relationship",
+                "relationship",
+                "source_symbol",
+                "target_symbol",
+                "graph_distance",
+                "anchor_symbol",
+                "path_id",
+                "path_position",
+            ):
+                if key in candidate and candidate.get(key) is not None:
+                    existing.setdefault(key, candidate.get(key))
     return sorted(
         merged.values(),
         key=lambda item: (

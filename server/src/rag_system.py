@@ -512,7 +512,7 @@ class CodebaseRAGSystem:
         return {
             "answer_evidence_selection_version": 3,
             "code_graph_schema_version": GRAPH_SCHEMA_VERSION,
-            "code_graph_expansion_version": 2,
+            "code_graph_expansion_version": 3,
             "code_graph_max_depth": max(0, min(4, int(os.getenv("RAG_GRAPH_MAX_DEPTH", "1")))),
             "code_graph_flow_max_depth": max(0, min(4, int(os.getenv("RAG_GRAPH_FLOW_MAX_DEPTH", "4")))),
             "code_graph_max_anchors": max(1, min(12, int(os.getenv("RAG_GRAPH_MAX_ANCHORS", "6")))),
@@ -3247,6 +3247,8 @@ class CodebaseRAGSystem:
             retrieval_debug = cached_retrieval.get("retrieval_debug", [])
             helper_expansion_trace = cached_retrieval.get("helper_expansion", [])
             trace["helper_expansion"] = helper_expansion_trace
+            if cached_retrieval.get("structural_context"):
+                trace["structural_context"] = cached_retrieval["structural_context"]
             profile_observe("retrieval.cache_hit", True)
             profile_observe("retrieval.candidates_selected", len(final_sources))
         else:
@@ -3378,6 +3380,8 @@ class CodebaseRAGSystem:
 
                 is_flow_query = self._is_execution_flow_question(rewritten_query)
                 is_caller_query = self._is_caller_question(rewritten_query)
+                anchors: list[str] = []
+                effective_graph_depth = graph_max_depth
                 graph_candidates = []
                 if (
                     code_graph is not None
@@ -3444,9 +3448,14 @@ class CodebaseRAGSystem:
                             source_chunk = chunks_by_id.get(node.chunk_id)
                             if source_chunk is None:
                                 continue
+                            src_node = code_graph.nodes.get(edge.source)
+                            tgt_node = code_graph.nodes.get(edge.target)
                             candidate = dict(source_chunk)
                             candidate.update({
                                 "graph_relationship": edge.relationship,
+                                "relationship": edge.relationship,
+                                "source_symbol": src_node.qualified_name if src_node else None,
+                                "target_symbol": tgt_node.qualified_name if tgt_node else None,
                                 "graph_distance": distance,
                                 "anchor_symbol": anchor,
                                 "retrieval_sources": ["graph"],
@@ -3509,6 +3518,41 @@ class CodebaseRAGSystem:
                         helper_expansion=helper_expansion_trace,
                     )
                 trace["helper_expansion"] = helper_expansion_trace
+                if code_graph is not None and selected_sources:
+                    path_relationships = (
+                        (graph_relationships & {"CALLS"})
+                        if "CALLS" in graph_relationships
+                        else graph_relationships
+                    )
+                    structural_text, reconstructed = code_graph.format_execution_context(
+                        selected_sources,
+                        start_chunk_ids=anchors or None,
+                        relationships=path_relationships,
+                        max_depth=max(1, effective_graph_depth, graph_flow_max_depth if is_flow_query else 1),
+                    )
+                    if structural_text:
+                        trace["structural_context"] = structural_text
+                        trace["structural_paths"] = [
+                            [step["symbol"] for step in path]
+                            for path in reconstructed.get("paths", ())
+                        ]
+                        by_chunk_source = {
+                            str(item.get("id")): item
+                            for item in selected_sources
+                            if item.get("id")
+                        }
+                        for path_idx, path in enumerate(reconstructed.get("paths", ()), start=1):
+                            for pos, step in enumerate(path):
+                                item = by_chunk_source.get(step["chunk_id"])
+                                if item is not None:
+                                    item.setdefault("path_id", path_idx)
+                                    item.setdefault("path_position", pos)
+                        for edge_info in reconstructed.get("edges", ()):
+                            tgt_item = by_chunk_source.get(edge_info["target_chunk_id"])
+                            if tgt_item is not None:
+                                tgt_item.setdefault("source_symbol", edge_info["source_symbol"])
+                                tgt_item.setdefault("target_symbol", edge_info["target_symbol"])
+                                tgt_item.setdefault("relationship", edge_info["relationship"])
                 with profile_span("retrieval.final_rank_map"):
                     final_ranks = self._rank_map(selected_sources)
                 profile_observe("retrieval.candidates_dense", len(semantic_hits))
@@ -3640,6 +3684,8 @@ class CodebaseRAGSystem:
                     "final_sources": final_sources,
                     "helper_expansion": helper_expansion_trace,
                 }
+                if trace.get("structural_context"):
+                    cache_payload["structural_context"] = trace["structural_context"]
                 if collect_retrieval_debug:
                     cache_payload["retrieval_debug"] = retrieval_debug
                 cache.set_retrieval_result(retrieval_cache_key, cache_payload)
@@ -3734,14 +3780,21 @@ class CodebaseRAGSystem:
         history=None,
         rewritten_query: Optional[str] = None,
         trace: Optional[dict] = None,
+        structural_context: Optional[str] = None,
     ) -> dict:
         prompt_started_at = time.perf_counter()
         standalone_question = rewritten_query or question
         answer_mode = self._answer_mode(standalone_question)
+        effective_structural_context = (
+            structural_context
+            if structural_context is not None
+            else (trace.get("structural_context") if trace else None)
+        )
         generation_context = GenerationContextBuilder().build(
             sources,
             standalone_question,
             answer_mode,
+            structural_context=effective_structural_context,
         )
         context_blocks = generation_context.blocks
         if trace is not None:
@@ -3804,10 +3857,11 @@ Rules:
 4. Cite substantive repository claims with the supplied source numbers, such as [1] or [1][2], keeping citations clean and readable. Do NOT repeat the same citation marker on every sentence or consecutive list items when they come from the same source; place a single citation at the end of a paragraph or list item instead. Use inline citations within a paragraph only when distinct claims draw from different sources and direct attribution clarifies which source supports which claim. Only cite a source [N] when [Source N] directly supports that specific symbol, file, and claim.
 5. Use the source type that best answers the question. Project documentation is useful for purpose and usage; implementation is needed for code behavior and conditions; tests may confirm behavior but do not substitute for implementation when the implementation is available.
 6. Do not infer helper behavior, defaults, conditions, subsystem ownership, or design rationale from names alone. Preserve exact conditions, default values, and alternative implementation paths shown in the evidence. If evidence is missing, say what the context does not establish.
-7. Use natural Markdown. Add headings, lists, examples, code, or a walkthrough only when they make this answer clearer. Do not add filler or unrelated implementation detail.
+7. When [Structural Execution Context] is provided, follow those verified directed relationships and paths rather than guessing call order from the order of [Source N] blocks; if multiple valid paths are shown, describe each branch instead of inventing a single linear order.
+8. Use natural Markdown. Prefer bullet lists (-) instead of numbered lists (1., 2., 3.) for lists, component summaries, and walkthrough items; represent execution order clearly in prose, `A -> B -> C` chains, or top-to-bottom bullets. Keep formatting simple and readable, and do not add filler or unrelated implementation detail.
 """
 
-        joined_context = "\n\n".join(context_blocks)
+        joined_context = generation_context.joined_context
 
         user_prompt = f"""
 Repository: {repo.owner}/{repo.name}
