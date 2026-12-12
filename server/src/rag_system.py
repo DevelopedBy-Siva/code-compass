@@ -22,6 +22,9 @@ import numpy as np
 from src.app_logging import fields, get_logger
 from src.artifact_store import S3IndexArtifactStore
 from src.code_parser import CodeParser
+from src.code_graph import (
+    GRAPH_SCHEMA_VERSION, CodeGraph, merge_graph_candidates, select_rerank_pool,
+)
 from src.config import Settings
 from src.generation_context import GenerationContextBuilder
 from src.hybrid_search import FastBM25Index, HybridSearchEngine, tokenize
@@ -498,8 +501,23 @@ class CodebaseRAGSystem:
         return f"{repository_key}::job:{canonical_hash(identity)}"
 
     def _retrieval_config_signature(self) -> dict:
+        graph_relationships = sorted({
+            item.strip().upper()
+            for item in os.getenv(
+                "RAG_GRAPH_RELATIONSHIPS",
+                "CALLS,INHERITS,CONTAINS,REFERENCES,IMPORTS",
+            ).split(",")
+            if item.strip()
+        })
         return {
-            "answer_evidence_selection_version": 2,
+            "answer_evidence_selection_version": 3,
+            "code_graph_schema_version": GRAPH_SCHEMA_VERSION,
+            "code_graph_expansion_version": 1,
+            "code_graph_max_depth": max(0, min(2, int(os.getenv("RAG_GRAPH_MAX_DEPTH", "1")))),
+            "code_graph_max_anchors": max(1, min(12, int(os.getenv("RAG_GRAPH_MAX_ANCHORS", "6")))),
+            "code_graph_max_neighbors_per_anchor": max(1, min(32, int(os.getenv("RAG_GRAPH_MAX_NEIGHBORS_PER_ANCHOR", "8")))),
+            "code_graph_max_candidates": max(1, min(64, int(os.getenv("RAG_GRAPH_MAX_CANDIDATES", "24")))),
+            "code_graph_relationships": graph_relationships,
             "search_multiplier": int(os.getenv("RAG_SEARCH_MULTIPLIER", "4")),
             "deep_search_multiplier": int(os.getenv("RAG_DEEP_SEARCH_MULTIPLIER", "8")),
             "final_source_limit": int(os.getenv("RAG_FINAL_SOURCE_LIMIT", "0")),
@@ -601,6 +619,7 @@ class CodebaseRAGSystem:
                     chunks=chunks,
                     bm25=loaded["bm25"],
                     path_index=loaded["path_index"],
+                    code_graph=loaded.get("code_graph"),
                     hydrated_from="s3",
                 )
             s3_missing = artifact_store.get_metrics().get("misses", 0) > misses_before
@@ -2089,6 +2108,19 @@ class CodebaseRAGSystem:
             auto_cleanup = bool(
                 getattr(self.settings, "qdrant_auto_cleanup_enabled", False)
             )
+            # Build the graph and complete local retrieval snapshot before making
+            # this generation visible as ready in Qdrant.
+            built_snapshot = LocalIndexRegistry.build_snapshot(
+                repository_key=repository_key,
+                cache_generation=staged_generation,
+                source_revision=repo.source_revision,
+                file_count=file_count,
+                indexed_at=indexed_at,
+                chunks=serialized,
+                bm25=bm25_index,
+                path_index=path_index,
+                hydrated_from="local_build",
+            )
             with profile_span("index.qdrant_activation"):
                 self.vector_store.activate_repository_generation(
                     repository_key,
@@ -2101,18 +2133,6 @@ class CodebaseRAGSystem:
                     prune_old_generations=auto_cleanup,
                 )
             generation_activated = True
-
-            built_snapshot = LocalIndexRegistry.build_snapshot(
-                repository_key=repository_key,
-                cache_generation=staged_generation,
-                source_revision=repo.source_revision,
-                file_count=file_count,
-                indexed_at=indexed_at,
-                chunks=serialized,
-                bm25=bm25_index,
-                path_index=path_index,
-                hydrated_from="local_build",
-            )
             local_reg.put(built_snapshot)
 
             artifact_store = self._get_artifact_store()
@@ -2130,6 +2150,7 @@ class CodebaseRAGSystem:
                     chunks=serialized,
                     bm25=bm25_index,
                     path_index=path_index,
+                    code_graph=built_snapshot.code_graph,
                 )
 
             completed_summary = self.vector_store.get_repository_index_summary(repository_key)
@@ -3234,7 +3255,20 @@ class CodebaseRAGSystem:
                 repo_chunks: List[dict],
                 bm25_index: Optional[FastBM25Index],
                 path_index_snapshot: Optional[_RepoPathIndex],
+                code_graph: Optional[CodeGraph] = None,
             ):
+                graph_max_depth = max(0, min(2, int(os.getenv("RAG_GRAPH_MAX_DEPTH", "1"))))
+                graph_max_anchors = max(1, min(12, int(os.getenv("RAG_GRAPH_MAX_ANCHORS", "6"))))
+                graph_max_neighbors = max(1, min(32, int(os.getenv("RAG_GRAPH_MAX_NEIGHBORS_PER_ANCHOR", "8"))))
+                graph_max_candidates = max(1, min(64, int(os.getenv("RAG_GRAPH_MAX_CANDIDATES", "24"))))
+                graph_relationships = {
+                    item.strip().upper()
+                    for item in os.getenv(
+                        "RAG_GRAPH_RELATIONSHIPS",
+                        "CALLS,INHERITS,CONTAINS,REFERENCES,IMPORTS",
+                    ).split(",")
+                    if item.strip()
+                }
                 fetch_depth = min(max(search_depth * 3, search_depth), 300, len(repo_chunks))
                 query_embedding = None
                 emb_cache_key = None
@@ -3338,19 +3372,64 @@ class CodebaseRAGSystem:
                         top_k=search_depth,
                     )
 
+                graph_candidates = []
+                if code_graph is not None and merged and question_intent in deep_search_intents:
+                    anchors = [
+                        item["id"] for item in merged[:graph_max_anchors]
+                        if item.get("id") in code_graph.by_chunk
+                    ]
+                    try:
+                        expanded = code_graph.expand(
+                            anchors,
+                            max_depth=graph_max_depth,
+                            max_neighbors_per_anchor=graph_max_neighbors,
+                            max_candidates=graph_max_candidates,
+                            relationships=graph_relationships,
+                        )
+                        chunks_by_id = {str(item.get("id")): item for item in repo_chunks}
+                        for node, edge, distance, anchor in expanded:
+                            source_chunk = chunks_by_id.get(node.chunk_id)
+                            if source_chunk is None:
+                                continue
+                            candidate = dict(source_chunk)
+                            candidate.update({
+                                "graph_relationship": edge.relationship,
+                                "graph_distance": distance,
+                                "anchor_symbol": anchor,
+                                "retrieval_sources": ["graph"],
+                            })
+                            graph_candidates.append(candidate)
+                        if graph_candidates:
+                            merged = self._merge_graph_candidates(
+                                merged, graph_candidates, top_k=search_depth
+                            )
+                        profile_observe("retrieval.graph.anchors", len(anchors))
+                    except Exception as exc:
+                        # Structural retrieval is optional: preserve the ordinary hybrid path.
+                        profile_increment("retrieval.graph.failures")
+                        query_logger.warning(
+                            "%s", fields(operation="graph_expansion", error_type=type(exc).__name__)
+                        )
+
+                profile_observe("retrieval.graph.candidates", len(graph_candidates))
+
                 rerank_query = (
                     retrieval_query
                     if question_intent in deep_search_intents
                     else rewritten_query
                 )
 
-                rerank_pool = min(len(merged), max(50, top_k * 8))
+                rerank_candidates = select_rerank_pool(
+                    merged, min(len(merged), max(50, top_k * 8)),
+                    graph_limit=graph_max_candidates,
+                )
+                rerank_pool = len(rerank_candidates)
                 if on_status is not None:
                     on_status("reranking", "Reranking candidate code evidence...")
                 with profile_span("retrieval.reranking"):
                     reranked = self.hybrid_search.rerank(
                         rerank_query,
-                        merged,
+                        rerank_candidates,
                         top_k=rerank_pool,
                     )
                 with profile_span("retrieval.reranked_rank_map"):
@@ -3381,6 +3460,9 @@ class CodebaseRAGSystem:
                 profile_observe("retrieval.candidates_bm25", len(lexical_hits))
                 profile_observe("retrieval.candidates_fused", len(fused))
                 profile_observe("retrieval.candidates_reranked", len(reranked))
+                profile_observe("retrieval.graph.candidates_reranked", sum(
+                    1 for item in reranked if "graph" in (item.get("retrieval_sources") or [])
+                ))
                 profile_observe("retrieval.candidates_selected", len(selected_sources))
 
                 debug_rows = []
@@ -3452,6 +3534,7 @@ class CodebaseRAGSystem:
                             snap.chunks,
                             snap.bm25,
                             snap.path_index,
+                            snap.code_graph,
                         )
                     else:
                         snap_chunks = legacy_chunks or []
@@ -3490,6 +3573,7 @@ class CodebaseRAGSystem:
                         snap.chunks,
                         snap.bm25,
                         snap.path_index,
+                        snap.code_graph,
                     )
             else:
                 raise ValueError(
@@ -5056,6 +5140,11 @@ Follow-up question:
             enriched = dict(item)
             enriched.setdefault("rrf_score", 0.0)
             enriched["candidate_rank"] = rank
+            sources = list(enriched.get("retrieval_sources") or [])
+            for signal, score_key in (("dense", "semantic_score"), ("bm25", "bm25_score")):
+                if enriched.get(score_key) is not None and signal not in sources:
+                    sources.append(signal)
+            enriched["retrieval_sources"] = sources
             merged[enriched["id"]] = enriched
 
         for rank, item in enumerate(path_results, start=1):
@@ -5069,12 +5158,18 @@ Follow-up question:
                 enriched = dict(item)
                 enriched["rrf_score"] = float(enriched.get("rrf_score", 0.0)) + path_bonus
                 enriched["path_rank"] = rank
+                enriched["retrieval_sources"] = list(dict.fromkeys(
+                    [*(enriched.get("retrieval_sources") or []), "path"]
+                ))
                 merged[enriched["id"]] = enriched
                 continue
 
             existing.update({key: value for key, value in item.items() if key not in existing})
             existing["rrf_score"] = float(existing.get("rrf_score", 0.0)) + path_bonus
             existing["path_rank"] = rank
+            existing["retrieval_sources"] = list(dict.fromkeys(
+                [*(existing.get("retrieval_sources") or []), "path"]
+            ))
 
         return sorted(
             merged.values(),
@@ -5085,6 +5180,13 @@ Follow-up question:
             ),
             reverse=True,
         )[:top_k]
+
+    @staticmethod
+    def _merge_graph_candidates(
+        ranked_results: List[dict], graph_results: List[dict], top_k: int
+    ) -> List[dict]:
+        """Merge structural candidates without changing any hybrid retrieval scores."""
+        return merge_graph_candidates(ranked_results, graph_results, top_k)
 
     @classmethod
     def _build_path_index(cls, chunks: List[dict]) -> _RepoPathIndex:

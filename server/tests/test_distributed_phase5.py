@@ -360,6 +360,17 @@ class TestPhase5ComponentInvariants(unittest.TestCase):
         self.assertTrue(res_dup.get("published"), res_dup)
         self.assertGreaterEqual(self.s3.metrics["precondition_failures"], 1)
 
+        hydrated = store.load_artifact(
+            repository_key="owner/repo",
+            source_revision="deadbeef" * 5,
+            cache_generation="gen-1",
+            index_config_signature="cfg-v1",
+        )
+        self.assertIsNotNone(hydrated)
+        self.assertEqual(2, len(hydrated["code_graph"].nodes))
+        self.assertEqual("owner/repo", hydrated["code_graph"].repository_key)
+        self.assertEqual("deadbeef" * 5, hydrated["code_graph"].revision)
+
         # Compatibility mismatch must be rejected
         self.assertIsNone(
             store.load_artifact(

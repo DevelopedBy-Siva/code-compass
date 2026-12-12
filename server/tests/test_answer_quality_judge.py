@@ -32,13 +32,20 @@ def judgement(case, *, ambiguous=False):
             "faithfulness": None if ambiguous else 1,
             "completeness": None if ambiguous else 1,
             "relevance": None if ambiguous else 1,
+            "citation_accuracy": None if ambiguous else 1,
+            "conversation_chaining": (
+                None if ambiguous else
+                1 if case.get("turns") or case.get("conversation_requirement") else None
+            ),
+            "coherence_naturalness": None if ambiguous else 1,
         },
         "fact_coverage": [] if ambiguous else [
             {"fact_index": i, "score": 1, "explanation": "covered"}
             for i, _ in enumerate(case.get("expected_facts", []))
         ],
         "explanations": {name: "evaluated" for name in (
-            "correctness", "faithfulness", "completeness", "relevance"
+            "correctness", "faithfulness", "completeness", "relevance",
+            "citation_accuracy", "conversation_chaining", "coherence_naturalness",
         )},
         "clarification": {
             "appropriate": True if ambiguous else None,

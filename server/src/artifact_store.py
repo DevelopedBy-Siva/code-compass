@@ -18,6 +18,7 @@ import numpy as np
 
 from src.app_logging import fields, get_logger
 from src.hybrid_search import FastBM25Index
+from src.code_graph import CodeGraph, CodeGraphProvider, GRAPH_SCHEMA_VERSION
 from src.path_index import _RepoPathIndex
 from src.performance import profile_duration_ms, profile_increment, profile_observe
 from src.redis_cache import canonical_hash
@@ -26,8 +27,8 @@ from src.redis_cache import canonical_hash
 artifact_logger = get_logger("index")
 error_logger = get_logger("error")
 
-INDEX_ARTIFACT_FORMAT_VERSION = "ccidx-v1"
-RETRIEVAL_ARTIFACT_CONFIG_VERSION = "bm25-okapi-1.5-0.75-0.25-path-v1"
+INDEX_ARTIFACT_FORMAT_VERSION = "ccidx-v2"
+RETRIEVAL_ARTIFACT_CONFIG_VERSION = "bm25-okapi-1.5-0.75-0.25-path-v1-graph-v1"
 
 _EXPECTED_BUNDLE_ENTRIES = frozenset(
     {
@@ -40,6 +41,7 @@ _EXPECTED_BUNDLE_ENTRIES = frozenset(
         "vocab.json",
         "path_index.json",
         "chunks.json",
+        "code_graph.json",
     }
 )
 
@@ -160,6 +162,7 @@ class S3IndexArtifactStore:
         chunks: List[dict],
         bm25: FastBM25Index,
         path_index: _RepoPathIndex,
+        code_graph: Optional[CodeGraph] = None,
     ) -> tuple[bytes, dict]:
         """Serialize chunks, CSR BM25 arrays, and precomputed path index safely without pickle."""
         started = time.perf_counter()
@@ -180,6 +183,10 @@ class S3IndexArtifactStore:
             "chunk_hash": [c.get("chunk_hash") or "" for c in chunks],
             "metadata_json": [c.get("metadata_json") or {} for c in chunks],
         }
+        graph_bytes = json.dumps(
+            (code_graph or CodeGraphProvider().build("", None, [])).to_serializable(),
+            separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")
         entries: list[tuple[str, bytes]] = [
             ("doc_norm.npy", _save_npy_bytes(doc_norm)),
             ("idf.npy", _save_npy_bytes(idf_arr)),
@@ -206,6 +213,7 @@ class S3IndexArtifactStore:
                 "chunks.json",
                 json.dumps(columns, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
             ),
+            ("code_graph.json", graph_bytes),
         ]
 
         uncompressed_bytes = sum(len(raw) for _, raw in entries)
@@ -229,6 +237,7 @@ class S3IndexArtifactStore:
             "bundle_uncompressed_bytes": uncompressed_bytes,
             "vocab_size": len(vocab),
             "chunk_count": len(chunks),
+            "graph_serialized_bytes": len(graph_bytes),
             "serialize_ms": round(serialize_ms, 2),
         }
 
@@ -269,6 +278,7 @@ class S3IndexArtifactStore:
             vocab = json.loads(zf.read("vocab.json").decode("utf-8"))
             path_payload = json.loads(zf.read("path_index.json").decode("utf-8"))
             cols = json.loads(zf.read("chunks.json").decode("utf-8"))
+            graph_payload = json.loads(zf.read("code_graph.json").decode("utf-8"))
 
         bm25 = FastBM25Index.from_csr_arrays(
             vocab=vocab,
@@ -308,6 +318,13 @@ class S3IndexArtifactStore:
             }
             for i in range(n_chunks)
         ]
+        if graph_payload.get("schema_version") != GRAPH_SCHEMA_VERSION:
+            raise ValueError("Artifact code graph schema mismatch")
+        graph_ids = {str(node.get("chunk_id")) for node in graph_payload.get("nodes", ())}
+        chunk_ids = {str(chunk["id"]) for chunk in chunks}
+        if not graph_ids.issubset(chunk_ids):
+            raise ValueError("Artifact code graph references missing chunks")
+        manifest["code_graph_payload"] = graph_payload
         profile_duration_ms(
             "artifact.deserialize_ms",
             (time.perf_counter() - started) * 1000,
@@ -329,10 +346,15 @@ class S3IndexArtifactStore:
         chunks: List[dict],
         bm25: FastBM25Index,
         path_index: _RepoPathIndex,
+        code_graph: Optional[CodeGraph] = None,
     ) -> dict:
         """Build and publish bundle.zip then manifest.json immutably to S3."""
         if not self.enabled:
             return {"published": False, "reason": "disabled"}
+
+        code_graph = code_graph or CodeGraphProvider().build(
+            repository_key, source_revision, chunks
+        )
 
         retrieval_sig = self.retrieval_config_signature()
         keys = self.build_artifact_keys(
@@ -346,6 +368,7 @@ class S3IndexArtifactStore:
                 chunks=chunks,
                 bm25=bm25,
                 path_index=path_index,
+                code_graph=code_graph,
             )
             if len(bundle_bytes) > self.max_artifact_bytes:
                 self._inc("skips")
@@ -365,6 +388,10 @@ class S3IndexArtifactStore:
                 "embedding_model_revision": embedding_model_revision,
                 "file_count": int(file_count),
                 "chunk_count": stats["chunk_count"],
+                "graph_schema_version": GRAPH_SCHEMA_VERSION,
+                "graph_node_count": len(code_graph.nodes),
+                "graph_edge_count": len(code_graph.edges),
+                "graph_serialized_bytes": stats["graph_serialized_bytes"],
                 "vocab_size": stats["vocab_size"],
                 "bundle_key": keys["bundle_key"],
                 "bundle_sha256": stats["bundle_sha256"],
@@ -474,6 +501,16 @@ class S3IndexArtifactStore:
                 return None
 
             chunks, bm25, path_index = self.deserialize_bundle(bundle_bytes, manifest)
+            graph_started = time.perf_counter()
+            code_graph = CodeGraph.from_serializable(
+                manifest["code_graph_payload"], repository_key=repository_key,
+                revision=source_revision,
+            )
+            profile_duration_ms("graph.deserialize_ms", (time.perf_counter() - graph_started) * 1000)
+            profile_observe("graph.serialized_bytes", int(manifest.get("graph_serialized_bytes") or 0))
+            if (len(code_graph.nodes) != int(manifest.get("graph_node_count") or 0)
+                    or len(code_graph.edges) != int(manifest.get("graph_edge_count") or 0)):
+                raise ValueError("Code graph manifest count mismatch")
             total_ms = (time.perf_counter() - started) * 1000
             self._inc("hits")
             self._inc("bytes_downloaded", len(manifest_bytes) + len(bundle_bytes))
@@ -483,6 +520,7 @@ class S3IndexArtifactStore:
                 "chunks": chunks,
                 "bm25": bm25,
                 "path_index": path_index,
+                "code_graph": code_graph,
                 "manifest": manifest,
                 "load_ms": round(total_ms, 2),
             }
@@ -526,6 +564,8 @@ class S3IndexArtifactStore:
         if not isinstance(manifest, dict):
             return False
         if manifest.get("format_version") != INDEX_ARTIFACT_FORMAT_VERSION:
+            return False
+        if manifest.get("graph_schema_version") != GRAPH_SCHEMA_VERSION:
             return False
         if manifest.get("retrieval_config_signature") != retrieval_config_signature:
             return False

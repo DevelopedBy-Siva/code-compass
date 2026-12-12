@@ -11,9 +11,10 @@ from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from src.hybrid_search import FastBM25Index
 from src.path_index import _RepoPathIndex
+from src.code_graph import CodeGraph, CodeGraphProvider, GRAPH_SCHEMA_VERSION
 
 
-SnapshotKey = Tuple[str, str]
+SnapshotKey = Tuple[str, str, str]
 
 
 def estimate_chunks_bytes(chunks: List[dict]) -> int:
@@ -44,6 +45,7 @@ class LocalRepoSnapshot:
     chunks: List[dict]
     bm25: FastBM25Index
     path_index: _RepoPathIndex
+    code_graph: CodeGraph
     estimated_bytes: int
     hydrated_from: str = "qdrant"
     pin_count: int = 0
@@ -92,11 +94,21 @@ class LocalIndexRegistry:
         bm25: FastBM25Index,
         path_index: _RepoPathIndex,
         hydrated_from: str,
+        code_graph: Optional[CodeGraph] = None,
     ) -> LocalRepoSnapshot:
+        if code_graph is None:
+            try:
+                code_graph = CodeGraphProvider().build(
+                    repository_key, source_revision, chunks
+                )
+            except Exception:
+                # Graph indexing is optional; never prevent a verified snapshot from loading.
+                code_graph = CodeGraphProvider().build(repository_key, source_revision, [])
         est_bytes = (
             estimate_chunks_bytes(chunks)
             + bm25.estimated_bytes()
             + path_index.estimated_bytes()
+            + code_graph.estimated_bytes()
         )
         return LocalRepoSnapshot(
             repository_key=repository_key,
@@ -108,13 +120,14 @@ class LocalIndexRegistry:
             chunks=chunks,
             bm25=bm25,
             path_index=path_index,
+            code_graph=code_graph,
             estimated_bytes=est_bytes,
             hydrated_from=hydrated_from,
             pin_count=0,
         )
 
     def get(self, repository_key: str, cache_generation: str) -> Optional[LocalRepoSnapshot]:
-        key = (repository_key, cache_generation)
+        key = (repository_key, cache_generation, GRAPH_SCHEMA_VERSION)
         with self._lock:
             snap = self._entries.get(key)
             if snap is None:
@@ -123,7 +136,7 @@ class LocalIndexRegistry:
             return snap
 
     def put(self, snapshot: LocalRepoSnapshot) -> LocalRepoSnapshot:
-        key = (snapshot.repository_key, snapshot.cache_generation)
+        key = (snapshot.repository_key, snapshot.cache_generation, GRAPH_SCHEMA_VERSION)
         with self._lock:
             existing = self._entries.pop(key, None)
             if existing is not None:
@@ -140,7 +153,7 @@ class LocalIndexRegistry:
         repository_key: str,
         cache_generation: str,
     ) -> Iterator[Optional[LocalRepoSnapshot]]:
-        key = (repository_key, cache_generation)
+        key = (repository_key, cache_generation, GRAPH_SCHEMA_VERSION)
         snap = None
         with self._lock:
             snap = self._entries.get(key)
@@ -175,7 +188,7 @@ class LocalIndexRegistry:
         cache_generation: str,
         hydrate_fn: Callable[[], Optional[LocalRepoSnapshot]],
     ) -> Optional[LocalRepoSnapshot]:
-        key = (repository_key, cache_generation)
+        key = (repository_key, cache_generation, GRAPH_SCHEMA_VERSION)
         leader = False
         inflight: Optional[_InflightHydration] = None
 
@@ -265,7 +278,7 @@ class LocalIndexRegistry:
             self._evictions += 1
 
     def remove_generation(self, repository_key: str, cache_generation: str) -> bool:
-        key = (repository_key, cache_generation)
+        key = (repository_key, cache_generation, GRAPH_SCHEMA_VERSION)
         with self._lock:
             entry = self._entries.pop(key, None)
             if entry is None:
@@ -282,7 +295,7 @@ class LocalIndexRegistry:
         with self._lock:
             return {
                 gen
-                for (rkey, gen), snap in self._entries.items()
+                for (rkey, gen, _graph_schema), snap in self._entries.items()
                 if rkey == repository_key and snap.pin_count > 0
             }
 

@@ -67,7 +67,7 @@ Concurrent requests for the same revision share an indexing job through an atomi
 
 ![Retrieval pipeline: a cache hit reuses retrieved context; a miss combines dense, lexical and path search before reranking and streaming generation.](docs/assets/retrieval.webp)
 
-Code Compass combines three search methods: dense vector search for semantic similarity, BM25 for exact terms and identifiers, and path-aware scoring for relevant files. Reciprocal rank fusion (RRF) combines their results, and a Qwen3 cross-encoder reranks the candidates. The application selects source context within a token budget and sends it to Bedrock for streaming generation.
+Code Compass combines three search methods: dense vector search for semantic similarity, BM25 for exact terms and identifiers, and path-aware scoring for relevant files. Reciprocal rank fusion (RRF) combines their results. Structural questions can expand the strongest source candidates through a bounded, revision-scoped code graph before the Qwen3 cross-encoder reranks the combined pool. The application selects source context within a token budget and sends it to Bedrock for streaming generation. Graph links guide retrieval; source chunks remain the evidence for answers and citations.
 
 Redis caches retrieved evidence for repeated questions, avoiding repeated search and reranking while still generating a new answer. Each API task maintains a bounded local index cache. When an index is not in memory, the task loads it from S3 or reconstructs it from Qdrant. Final citations are checked against the retrieved source evidence; cancelled or incomplete responses are not saved as completed conversation turns.
 
@@ -191,7 +191,7 @@ docs/              Architecture, benchmarks and deployment guides
 
 ## Future work
 
-- **Deeper code understanding:** Follow function calls and dependencies across files to improve answers to complex questions.
+- **Deeper code understanding:** Extend graph relationship resolution beyond the initial Python call/reference/inheritance and indexed import links, then measure effects on cross-file answer quality.
 - **Cloud efficiency and scaling:** Scale resources based on active requests and model usage, manage generation limits, and reduce idle infrastructure costs.
 - **Repository updates and recovery:** Automatically index new commits, manage old snapshots and recover interrupted jobs reliably.
 - **Secure access:** Support authenticated users and private repositories.
@@ -201,6 +201,7 @@ docs/              Architecture, benchmarks and deployment guides
 | Guide | Contents |
 |---|---|
 | [Architecture](docs/architecture.md) | Components, data flows and design decisions |
+| [Graph-enhanced retrieval](docs/graph_enhanced_retrieval.md) | Graph provider, storage, bounded expansion and current limits |
 | [Deployment](docs/deployment.md) | Local and cloud configuration, operations and teardown |
 | [Evaluation](docs/evaluation.md) · [Performance](docs/performance.md) | Retrieval quality and optimization methods |
 | [Final engineering report](docs/final_engineering_report.md) | Correctness evidence and system limitations |

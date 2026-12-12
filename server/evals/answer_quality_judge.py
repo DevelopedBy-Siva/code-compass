@@ -10,11 +10,13 @@ from typing import Any
 
 DEFAULT_MODEL = "us.openai.gpt-5.6-terra"
 GPT_OSS_20B_MODEL = "openai.gpt-oss-20b-1:0"
+GPT_OSS_120B_MODEL = "openai.gpt-oss-120b-1:0"
 DEFAULT_REGION = "us-east-2"
 MODEL_PRICING = {
     # AWS Bedrock Standard on-demand list prices, USD per million tokens.
     DEFAULT_MODEL: (2.20, 13.20),
     GPT_OSS_20B_MODEL: (0.09, 0.39),
+    GPT_OSS_120B_MODEL: (0.15, 0.60),
 }
 
 # Bedrock structured outputs reject numeric minimum/maximum constraints; bounds are
@@ -35,12 +37,18 @@ _SCHEMA = {
         "scores": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["correctness", "faithfulness", "completeness", "relevance"],
+            "required": [
+                "correctness", "faithfulness", "completeness", "relevance",
+                "citation_accuracy", "conversation_chaining", "coherence_naturalness",
+            ],
             "properties": {
                 "correctness": _NULLABLE_SCORE,
                 "faithfulness": _NULLABLE_SCORE,
                 "completeness": _NULLABLE_SCORE,
                 "relevance": _NULLABLE_SCORE,
+                "citation_accuracy": _NULLABLE_SCORE,
+                "conversation_chaining": _NULLABLE_SCORE,
+                "coherence_naturalness": _NULLABLE_SCORE,
             },
         },
         "fact_coverage": {
@@ -59,12 +67,18 @@ _SCHEMA = {
         "explanations": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["correctness", "faithfulness", "completeness", "relevance"],
+            "required": [
+                "correctness", "faithfulness", "completeness", "relevance",
+                "citation_accuracy", "conversation_chaining", "coherence_naturalness",
+            ],
             "properties": {
                 "correctness": {"type": "string"},
                 "faithfulness": {"type": "string"},
                 "completeness": {"type": "string"},
                 "relevance": {"type": "string"},
+                "citation_accuracy": {"type": "string"},
+                "conversation_chaining": {"type": "string"},
+                "coherence_naturalness": {"type": "string"},
             },
         },
         "clarification": {
@@ -86,7 +100,9 @@ Use only the supplied verified facts and pinned source evidence to assess correc
 Use only the actual generation context to assess faithfulness. Citations help identify
 which supplied sources the answer claims to use, but citation presence alone does not
 prove support. Accept semantically equivalent wording and any clear presentation.
-Score correctness, faithfulness, completeness, and relevance from 0 to 1.
+Score correctness, faithfulness, completeness, relevance, citation accuracy, and
+coherence/naturalness from 0 to 1. Score conversation chaining from 0 to 1 when prior
+turns or an explicit conversation requirement are present; otherwise set it to null.
 
 Rubric:
 - correctness: factual accuracy against the source-verified expected facts and ranges.
@@ -96,9 +112,15 @@ Rubric:
   for covered, 0.5 for partial, and 0 for missing or materially incorrect; the overall
   score should reflect the mean fact coverage.
 - relevance: how directly the answer addresses the question and its conversational context.
+- citation_accuracy: whether each supplied citation accurately points to source context
+  that supports the associated claims; penalize missing, incorrect, or irrelevant citations.
+- conversation_chaining: whether the answer resolves follow-ups using relevant prior
+  turns without confusing or inventing conversational context. Use null when not applicable.
+- coherence_naturalness: whether the answer is clear, logically organized, and natural,
+  without awkward repetition or distracting phrasing. Do not reward verbosity.
 
-For a genuinely ambiguous case, score the clarification separately. Set the four
-answerable scores to null and return an appropriate clarification score. Do not grade
+For a genuinely ambiguous case, score the clarification separately. Set all answer
+quality scores to null and return an appropriate clarification score. Do not grade
 the model for failing to guess missing context. For answerable cases, set clarification
 fields to null. Do not require keywords, exact wording, or a requested format.
 
@@ -328,12 +350,19 @@ def _validate_judgement(
     if result.get("case_type") != expected_type:
         raise ValueError(f"Judge case_type must be {expected_type}")
     scores = result.get("scores", {})
-    score_names = ("correctness", "faithfulness", "completeness", "relevance")
+    score_names = (
+        "correctness", "faithfulness", "completeness", "relevance",
+        "citation_accuracy", "conversation_chaining", "coherence_naturalness",
+    )
     for name in score_names:
         value = scores.get(name)
         if name == "faithfulness" and not ambiguous and not faithfulness_available:
             if value is not None:
                 raise ValueError("Faithfulness must be null when actual context is unavailable")
+            continue
+        if name == "conversation_chaining" and not case.get("turns") and case.get("conversation_requirement") is None:
+            if value is not None:
+                raise ValueError("Conversation chaining must be null when not applicable")
             continue
         if ambiguous:
             if value is not None:
@@ -365,7 +394,10 @@ def summarize_judgements(records: list[dict[str, Any]]) -> dict[str, Any]:
         values = [float(r["scores"][field]) for r in items if r.get("scores", {}).get(field) is not None]
         return round(sum(values) / len(values), 4) if values else None
 
-    dimensions = ("correctness", "faithfulness", "completeness", "relevance")
+    dimensions = (
+        "correctness", "faithfulness", "completeness", "relevance",
+        "citation_accuracy", "conversation_chaining", "coherence_naturalness",
+    )
     output: dict[str, Any] = {
         "answerable_case_count": len(answerable),
         "scores": {field: average(answerable, field) for field in dimensions},

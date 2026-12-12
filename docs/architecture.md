@@ -49,7 +49,9 @@ Container builds select `SERVICE=cpu` (torch-free `requirements-cpu.txt` + `serv
 - **Query embeddings**: keyed by prepared query text, instruction, embedding dimension, and model identity/revision.
 - **Repository metadata & temporary job state**: tracks committed metadata (never marking failed/incomplete indexes as ready) and per-job progress, recovering from stale job state left by a restarted worker. Cache eviction (`allkeys-lru`) or sidecar loss never compromises index correctness because Qdrant is always checked for committed state and active jobs are tracked in-process.
 
-On retrieval cache misses, `answer_question` embeds the retrieval query (using the query embedding cache when available) and executes generation-scoped Qdrant dense vector search concurrently with `FastBM25Index` and `_RepoPathIndex` scoring, followed by RRF merge, reranking, and `GenerationContextBuilder` prompt generation. If Redis is unavailable or times out, operations fall back transparently to uncached execution (`Essential: false` on the Redis sidecar guarantees a Redis crash never terminates the FastAPI container).
+On retrieval cache misses, `answer_question` embeds the retrieval query (using the query embedding cache when available) and executes generation-scoped Qdrant dense vector search concurrently with `FastBM25Index` and `_RepoPathIndex` scoring, followed by RRF merge. For structural/deep-search intents, the strongest candidates can expand one hop through the revision-scoped code graph stored with the S3 index bundle and loaded in the bounded local snapshot cache. The combined pool then goes through the existing reranker and `GenerationContextBuilder`; graph links guide retrieval, while source chunks continue to support claims and citations. If Redis is unavailable or times out, operations fall back transparently to uncached execution (`Essential: false` on the Redis sidecar guarantees a Redis crash never terminates the FastAPI container).
+
+See [graph-enhanced retrieval](graph_enhanced_retrieval.md) for the graph schema, limits, and relation-resolution coverage.
 
 ## GPU Concurrency & Boundaries
 
