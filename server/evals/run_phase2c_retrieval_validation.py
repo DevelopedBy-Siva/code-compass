@@ -101,7 +101,7 @@ def _load_inputs() -> tuple[dict, dict, dict]:
         raise RuntimeError("Pinned repositories do not match the evaluation dataset")
     if sum(len(repo["cases"]) for repo in repositories.values()) != 120:
         raise RuntimeError("The pinned evaluation set must contain 120 queries")
-    expected_counts = {"documenso": 40, "fastapi": 40, "django": 40}
+    expected_counts = {"httpx": 40, "fastapi": 40, "django": 40}
     if {key: len(value["cases"]) for key, value in repositories.items()} != expected_counts:
         raise RuntimeError("Expected 40 queries per pinned repository")
     for repo_id, pin in pins["repositories"].items():

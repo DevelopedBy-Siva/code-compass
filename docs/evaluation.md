@@ -2,11 +2,11 @@
 
 ## Pinned retrieval corpus
 
-`server/evals/sample_eval_set.json` contains 120 hand-written repository questions: 40 each for Documenso, FastAPI, and Django. Its SHA-256 is `1d01790a0fc3e6041e71dba159db6c95d24a05717954da4ab031deae97587b33`. The commit pins and verified expected-path counts are in [`server/evals/phase2c_corpus_pins.json`](../server/evals/phase2c_corpus_pins.json):
+`server/evals/sample_eval_set.json` contains 120 hand-written repository questions: 40 each for HTTPX, FastAPI, and Django. Its SHA-256 is `2ecbea2371a99d3034ed9d9ffa0168914f6c7a497afdf829cacdbb373486eb30`. The commit pins and verified expected-path counts are in [`server/evals/phase2c_corpus_pins.json`](../server/evals/phase2c_corpus_pins.json):
 
 | Repository | Commit | Expected paths |
 |---|---|---:|
-| Documenso | `17e302a100de3316c796c695c25382371cd573c2` | 34 |
+| HTTPX | `26d48e0634e6ee9cdc0533996db289ce4b430177` | 20 |
 | FastAPI | `0124309edd2a59c8413716739e267c4f4e6e2d14` | 39 |
 | Django | `81cf005f834a2c3fecadd11797749894838f2570` | 47 |
 
@@ -16,7 +16,16 @@ The corpus manifest in [`server/evals/fixtures/phase2c_corpus_manifest.json`](..
 
 Relevance is binary: an indexed path is relevant when it matches an expected file exactly or is under an expected directory. Hit@1/5/8 reports whether a relevant result appears in that prefix. MRR@8 is the reciprocal rank of the first relevant result within eight, or zero when no relevant result appears there.
 
-The controlled A100 Phase 2C baseline and optimized V2 results are:
+The current 120-query evaluation (`HTTPX`, `FastAPI`, `Django` using SageMaker `Qwen/Qwen3-Embedding-0.6B` and `Qwen/Qwen3-Reranker-0.6B`, saved in [`server/evals/results/retrieval_quality_20261212.json`](../server/evals/results/retrieval_quality_20261212.json)) measured:
+
+| Retrieval mode | Hit@1 | Hit@5 | Hit@8 | MRR@8 |
+|---|---:|---:|---:|---:|
+| Vector only | 0.5667 | 0.8083 | 0.8750 | 0.6728 |
+| Hybrid + reranking | 0.7083 | 0.9833 | 0.9833 | 0.8096 |
+
+Per-repository Hybrid + rerank results: Django `0.6750 / 0.9750 / 0.9750 / 0.7904` and FastAPI `0.5500 / 0.9750 / 0.9750 / 0.7029` (combined `0.6125` Hit@1, `0.9750` Hit@5, `0.7467` MRR@8 on the 80 unchanged queries from `code_compass_v1_baseline`), and HTTPX `0.9000 / 1.0000 / 1.0000 / 0.9354` (smaller ~23-file package with symbol-specific queries from `code_compass_qwen3_embedding_0_6b_last_token_cache_v2`). Note: HTTPX replaced Documenso in this set, so the 120-query `0.7083` Hit@1 is not directly comparable to the historical `0.6083` Documenso run.
+
+Historical controlled A100 Phase 2C baseline and optimized V2 parity results (on the earlier Documenso, FastAPI, and Django corpus):
 
 | Variant | Hit@1 | Hit@5 | Hit@8 | MRR@8 |
 |---|---:|---:|---:|---:|
@@ -84,6 +93,8 @@ python server/evals/run_rag_eval.py
 Set `CODEBASE_RAG_ENABLE_LLM_JUDGE=1` to score each answer with GPT-5.6 Terra through Bedrock. The judge receives question/history, expected facts with evidence, exact generation context, answer, and citations; canonical `ground_truth` prose is not sent. Use `CODEBASE_RAG_JUDGE_MODEL` and `CODEBASE_RAG_JUDGE_REGION` to select the inference profile and region. Full four-metric judging requires exact context. For saved deployed responses without it, `judge_answer(..., score_faithfulness=False)` scores correctness, completeness, and relevance while setting faithfulness to null. Never substitute returned source snippets. The current account lacks an active foundation-model agreement for GPT-5.6 Terra, so the follow-up run is blocked pending model access.
 
 The `cc` environment uses boto3 1.44.23 for Bedrock Converse `outputConfig` JSON Schema support. The evaluator checks for that SDK capability before sending a request. No project dependency or deployed application dependency was changed.
+
+The 40-case evaluation with `Qwen3-Coder-30B-A3B` generation and automated Bedrock `openai.gpt-oss-120b-1:0` structured judging (`39` answerable with exact generation context, `1` clarification case) scored **0.8708** correctness, **0.9003** faithfulness, **0.8581** completeness, **0.9379** relevance, **0.8413** citation accuracy, **0.9531** coherence/naturalness, **1.0000** conversation chaining, and **1.0000** appropriate clarification (`0` unnecessary clarifications). Because the 8-case `held_out` split inside `natural_language_answer_quality.json` (`7` answerable, previously exposed during development) had `1.0000` faithfulness even alongside a `0.0` correctness failure (`django-followup-request-path`), split-level figures are omitted from the headline summary; [`natural_language_answer_quality_independent_holdout_v3.json`](../server/evals/natural_language_answer_quality_independent_holdout_v3.json) remains reserved as an unexposed holdout.
 
 `must_include_any`, route correctness, and citation-to-expected-path matching are diagnostic proxies. Review `expected_facts` and `human_review` against the cited source context to score correctness, completeness, groundedness, and claim-level citation accuracy. Do not treat retrieval Hit@K, lexical indicators, or the proxy groundedness score as answer accuracy. Compare before/after latency only with the same pinned revisions, cache state, model versions, and hardware.
 

@@ -109,13 +109,24 @@ def validate_eval_set(repositories: list[dict]) -> list[str]:
     return errors
 
 
-def retrieve_vector_only(rag_system, repository_key: str, query: str) -> list[str]:
+def retrieve_vector_only(
+    rag_system,
+    repository_key: str,
+    query: str,
+    *,
+    generation: str | None = None,
+) -> list[str]:
     """Run dense retrieval for the shared normalized query."""
     embedding = rag_system.embedder.embed_text(query)
+    search_kwargs: dict[str, object] = {
+        "k": TOP_K,
+        "repository_key": repository_key,
+    }
+    if generation is not None:
+        search_kwargs["generation"] = generation
     hits = rag_system.vector_store.search(
         embedding,
-        k=TOP_K,
-        repository_key=repository_key,
+        **search_kwargs,
     )
     return [metadata.get("file_path", "") for _, metadata in hits]
 
@@ -203,6 +214,7 @@ def evaluate_case(
     case: dict,
     *,
     session_key: str = EVAL_SESSION_KEY,
+    generation: str | None = None,
 ) -> dict:
     expected_sources = case["expected_sources"]
     hybrid_result = rag_system.answer_question(
@@ -216,7 +228,12 @@ def evaluate_case(
     )
     conversation_trace = hybrid_result.get("conversation_trace", {})
     shared_query = conversation_trace.get("retrieval_query") or case["question"]
-    vector_paths = retrieve_vector_only(rag_system, repository_key, shared_query)
+    vector_paths = retrieve_vector_only(
+        rag_system,
+        repository_key,
+        shared_query,
+        generation=generation,
+    )
     hybrid_paths = [
         source.get("file_path", "") for source in hybrid_result.get("sources", [])
     ]
@@ -283,13 +300,13 @@ def run() -> dict:
             for repository in repositories
         }
         if query_count != 120 or repository_counts != {
-            "documenso": 40,
+            "httpx": 40,
             "fastapi": 40,
             "django": 40,
         }:
             raise RuntimeError(
                 "The bundled primary benchmark must contain 120 queries: "
-                "40 each for Documenso, FastAPI, and Django."
+                "40 each for HTTPX, FastAPI, and Django."
             )
     log(f"Loaded {query_count} queries across {len(repositories)} repositories")
     final_source_limit = int(os.getenv("RAG_FINAL_SOURCE_LIMIT", str(TOP_K)))
@@ -330,6 +347,7 @@ def run() -> dict:
                         repo_id,
                         repository_key,
                         case_record,
+                        generation=repo_state.cache_generation,
                     )
                 )
     finally:

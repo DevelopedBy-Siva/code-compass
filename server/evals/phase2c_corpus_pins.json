@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "evaluation_set": "server/evals/sample_eval_set.json",
-  "evaluation_set_sha256": "1d01790a0fc3e6041e71dba159db6c95d24a05717954da4ab031deae97587b33",
+  "evaluation_set_sha256": "2ecbea2371a99d3034ed9d9ffa0168914f6c7a497afdf829cacdbb373486eb30",
   "repositories": {
-    "documenso": {
-      "github_url": "https://github.com/documenso/documenso.git",
-      "commit": "17e302a100de3316c796c695c25382371cd573c2",
-      "expected_path_count": 34,
+    "httpx": {
+      "github_url": "https://github.com/encode/httpx.git",
+      "commit": "26d48e0634e6ee9cdc0533996db289ce4b430177",
+      "expected_path_count": 20,
       "paths_verified_at_commit": true
     },
     "fastapi": {

@@ -576,7 +576,7 @@ def _stage_aggregates(records: list[dict]) -> dict:
     output = {}
     for stage in stages:
         output[stage] = {}
-        for repo_id in ("documenso", "fastapi", "django", "all"):
+        for repo_id in ("httpx", "fastapi", "django", "all"):
             subset = [
                 record
                 for record in records
@@ -792,7 +792,7 @@ def run(args: argparse.Namespace) -> dict:
             ordered_samples = [
                 samples[repo_id][index]
                 for index in range(args.sample_size)
-                for repo_id in ("documenso", "fastapi", "django")
+                for repo_id in ("httpx", "fastapi", "django")
             ]
             with _GpuSampler() as gpu_sampler:
                 for item in ordered_samples:

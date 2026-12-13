@@ -44,7 +44,10 @@ OUTPUT_PATH = os.getenv("CODEBASE_RAG_RAG_EVAL_OUTPUT")
 
 
 def check_llm_available() -> None:
-    region = os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1"))
+    region = os.getenv(
+        "BEDROCK_REGION",
+        os.getenv("AWS_REGION", os.getenv("AWS_DEFAULT_REGION", "us-east-1")),
+    )
     client = boto3.client("bedrock-runtime", region_name=region)
     try:
         response = client.converse(
@@ -268,9 +271,9 @@ def run() -> dict:
             "per_split": {
                 split: summarize_judgements(
                     [record["llm_judge"] for record in records
-                     if record["split"] == split and record["llm_judge"]]
+                     if (record.get("split") or "unspecified") == split and record["llm_judge"]]
                 )
-                for split in sorted({record["split"] for record in records})
+                for split in sorted({record.get("split") or "unspecified" for record in records})
             },
         }
     if OUTPUT_PATH:

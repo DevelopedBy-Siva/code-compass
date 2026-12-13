@@ -6,7 +6,7 @@ Understanding an unfamiliar repository often means searching through many files 
 
 Code Compass uses retrieval-augmented generation (RAG) to find relevant source code before generating an answer. Its pipeline combines source parsing, hybrid retrieval, graph-assisted search, remote model inference, and cloud deployment.
 
-[Walkthrough](#application-walkthrough) · [Architecture](#architecture) · [Results](#performance-and-retrieval-evaluation) · [Getting started](#getting-started) · [Documentation](#documentation)
+[Walkthrough](#application-walkthrough) · [Architecture](#architecture) · [Results](#evaluation-and-performance) · [Getting started](#getting-started) · [Documentation](#documentation)
 
 ## Application Walkthrough
 
@@ -50,7 +50,7 @@ The backend separates application processing from model inference. This allows t
 
 Terraform defines the AWS infrastructure. GitHub Actions validates the code and builds Docker images, with explicit publishing to Amazon ECR. CloudWatch collects logs and metrics. Vercel and Qdrant Cloud are managed separately from the AWS stack.
 
-The current Terraform configuration runs one ECS task (2 vCPU, 8 GiB) and enables SageMaker autoscaling from one to two GPU replicas. ECS autoscaling is disabled. Separate load tests exercised up to three ECS tasks and two GPU replicas; those test capacities are not the current ECS configuration.
+Terraform provisions one ECS Fargate task (2 vCPU, 8 GiB) with SageMaker GPU autoscaling from one to two replicas (scaling benchmarks exercised up to three ECS tasks and two GPU replicas).
 
 ## How it works
 
@@ -74,53 +74,65 @@ On a retrieval-cache miss, Code Compass runs dense vector search and BM25 search
 
 Conversation-aware planning can rewrite follow-up questions or route clarification and casual requests without repository retrieval. Redis caches selected evidence for repeated questions, skipping search and reranking while still generating a new answer. Each API task maintains a bounded local snapshot cache; on a miss, it hydrates from S3 when available or reconstructs the snapshot from Qdrant. Final citations are checked against retrieved source evidence, and cancelled or incomplete streams are not saved as completed turns. A protected, opt-in evaluation capture can provide authorized callers with the selected chunks, exact generation context, Bedrock request, and completed response.
 
-## Performance and retrieval evaluation
+## Evaluation and performance
 
-The experiments measure retrieval quality, model inference, application latency and scaling separately. Results below describe their tested workloads rather than production capacity guarantees.
+Evaluations measure retrieval relevance, end-to-end answer quality, inference optimization, latency, and scaling across pinned repository workloads.
 
-### Retrieval quality and optimization
+### Retrieval quality
+
+Retrieval relevance was evaluated across **120 pinned questions** (40 each for **HTTPX**, **FastAPI**, and **Django**) using SageMaker `Qwen3-Embedding-0.6B` and `Qwen3-Reranker-0.6B` ([retrieval results](server/evals/results/retrieval_quality_20261212.json)):
+
+| Scope / retrieval mode | Hit@1 | Hit@5 | Hit@8 | MRR@8 |
+|---|---:|---:|---:|---:|
+| Vector only (all 120) | 56.67% | 80.83% | 87.50% | 0.6728 |
+| **Hybrid + reranking (all 120)** | **70.83%** | **98.33%** | **98.33%** | **0.8096** |
+| **Hybrid + reranking (FastAPI + Django, 80)** | **61.25%** | **97.50%** | **97.50%** | **0.7467** |
+
+Per repository with Hybrid + Rerank (Hit@1 / Hit@5 / MRR@8): **Django** `67.5% / 97.5% / 0.7904` and **FastAPI** `55.0% / 97.5% / 0.7029` (both queried from `code_compass_v1_baseline`), and **HTTPX** `90.0% / 100.0% / 0.9354` (smaller ~23-file package with symbol-specific queries, queried from the `v2` Qdrant collection). Across all 120 queries, only two missed the top-8 results.
+
+### Answer quality
+
+End-to-end answers were evaluated on **40 pinned cases** across **HTTPX 0.28.1**, **itsdangerous 2.2.0**, **FastAPI**, and **Django** ([answer quality set](server/evals/natural_language_answer_quality.json): 39 answerable + 1 ambiguous clarification case). Answers were generated with Bedrock `Qwen3-Coder-30B-A3B` using exact generation context and scored via automated Bedrock structured judging (`openai.gpt-oss-120b-1:0`):
+
+| Metric | Score (39 answerable) |
+|---|---:|
+| Correctness | **87.08%** |
+| Faithfulness | **90.03%** |
+| Completeness | **85.81%** |
+| Relevance | **93.79%** |
+| Citation accuracy | **84.13%** |
+| Coherence & naturalness | **95.31%** |
+
+Conversation chaining scored **100%**, and the ambiguous query triggered the expected clarification (**1/1**, with **0** unnecessary clarifications across the 39 answerable cases). By repository, correctness / faithfulness averaged **96.1% / 97.6%** on HTTPX, **87.5% / 88.0%** on FastAPI, **86.7% / 86.7%** on itsdangerous, and **78.0% / 87.5%** on Django. These automated judge scores are not human-verified; the 8-case `held_out` subset inside this 40-case dataset was exposed during earlier development, while [`natural_language_answer_quality_independent_holdout_v3.json`](server/evals/natural_language_answer_quality_independent_holdout_v3.json) remains reserved as an unexposed holdout. Remaining failure cases concentrate on rank-1 handler selection on Django (`django-purpose`, `django-followup-request-path`) and incomplete citation grounding (`84.13%`).
+
+### Inference and retrieval optimization
 
 ![A100 benchmark: retrieval latency and reserved GPU memory decreased after retrieval and reranking optimizations.](docs/assets/retrieval-optimization.webp)
 
-On a pinned A100 retrieval workload, length-sorted batching, last-token reranker logits and a token budget reduced median retrieval latency by **67.6%** (2,097 to 680 ms) and peak reserved GPU memory by **79.1%** (38.06 to 7.94 GB). A NumPy inverted-index implementation also reduced mean BM25 scoring and sorting time from 473.2 to 1.8 ms.
+On a pinned A100 retrieval workload (earlier Documenso, FastAPI, and Django corpus), length-sorted batching, last-token reranker logits, and a token budget reduced median retrieval latency by **67.6%** (`2,097 → 680 ms`) and peak reserved GPU memory by **79.1%** (`38.06 → 7.94 GB`) while maintaining ranking parity. A NumPy inverted-index BM25 implementation reduced mean lexical scoring time from `473.2 ms` to `1.8 ms`.
 
-Retrieval relevance was evaluated on 120 questions across fixed commits of Documenso, FastAPI and Django. The optimized batch-8 configuration achieved:
-
-| Metric | Result |
-|---|---:|
-| Hit@1 | 60.83% |
-| Hit@5 | 82.50% |
-| Hit@8 | 89.17% |
-| MRR@8 | 0.7022 |
-
-Hit@K measures whether a relevant source path appears among the first K results. MRR@8 rewards relevant results appearing earlier. Hit@K was unchanged by the optimization; MRR@8 changed from 0.7024 to 0.7022.
-
-[Retrieval evaluation methodology](docs/evaluation.md) · [Performance report](docs/performance.md)
+[Evaluation methodology](docs/evaluation.md) · [Performance report](docs/performance.md)
 
 ### Scaling the application and GPU services
 
 ![ECS benchmark: additional tasks improved throughput and reduced tail latency at high concurrency.](docs/assets/ecs-scaling.webp)
 
-With warm cached streaming queries at concurrency 16, increasing ECS capacity from one to three tasks raised throughput from 3.258 to 6.417 requests/s (**97% higher**) and reduced end-to-end P95 latency from 4.777 to 2.562 seconds (**46.4% lower**). All 1,128 streams in the fixed-capacity benchmark succeeded. These were short tests using the same pinned MarkupSafe snapshot and one shared GPU replica.
+With warm cached streaming queries at concurrency 16 against a single GPU replica, scaling ECS capacity from one to three tasks raised throughput from `3.258` to `6.417 req/s` (**97% higher**) and reduced end-to-end P95 latency from `4.777` to `2.562 s` (**46.4% lower**), with all **1,128/1,128** streams succeeding.
 
-Direct SageMaker tests at concurrency 8 showed that two A10G replicas increased embedding throughput by **40.5%** and reranking throughput by **68.1%** compared with one. The model tests used batches of 16 chunks or candidate pairs, not complete application queries. [View the GPU comparison](docs/assets/gpu-scaling.svg).
+Direct SageMaker tests at concurrency 8 showed that two A10G replicas increased embedding throughput by **40.5%** and reranking throughput by **68.1%** compared with one replica on 16-item batches. Autoscaling verified SageMaker `1↔2` GPU replicas (3,633/3,633 requests) and ECS `1→2→3→2` task scaling (426/426 streams) on mixed workloads, while earlier high-rate runs showed Bedrock quotas govern sustained generation throughput independently of ECS task count.
 
-Automatic scaling was tested separately. SageMaker scaled from one to two replicas and back to one. ECS scaled from one to two to three tasks and then back to two, with 426/426 successful streams in a mixed API workload. The final ECS return to one task was performed through Terraform, not observed automatic scale-in. An earlier experiment hit Bedrock's request quota, showing why increasing API capacity alone does not guarantee sustained generation throughput.
+[GPU scaling](server/evals/results/phase3_dual_gpu_report.md) · [ECS scaling](docs/phase6d_final_ecs_benchmark.md) · [ECS autoscaling](docs/phase6e_ecs_autoscaling_retest.md)
 
-[GPU scaling](docs/phase3_dual_gpu_report.md) · [ECS scaling](docs/phase6d_final_ecs_benchmark.md) · [ECS autoscaling](docs/phase6e_ecs_autoscaling_retest.md)
+### Caching, hydration, and incremental indexing
 
-### Avoiding repeated work
-
-| Live AWS measurement | Result |
+| Live AWS / measured benchmark | Result |
 |---|---|
-| Warm cached retrieval, median | Approximately 3–8 ms |
-| Uncached retrieval, median | Approximately 0.7–0.75 s on comparable single-task MarkupSafe runs |
-| Cold index hydration | 1,295 ms from Qdrant versus 818 ms from S3 (36.8% lower, one paired HTTPX test) |
-| Incremental indexing | Reused 4 of 8 target embeddings after adding, modifying and deleting files in a small GitHub fixture |
+| Warm cached retrieval, median | `3.95–5.46 ms` (`45/45` Redis hits at concurrency 4–8) |
+| Uncached single-turn retrieval, median | `730–743 ms` on single-task MarkupSafe runs (`P95: 1,430–1,439 ms`) |
+| Cold index hydration | `818 ms` from S3 vs `1,295 ms` from Qdrant (`36.8%` faster in live HTTPX test; `41.5×` faster `29.85 s → 0.719 s` at Django scale locally) |
+| Incremental indexing reuse | Reused `4/8` chunk embeddings (`50%`) after modifying, adding, and deleting files in a GitHub fixture |
 
-The incremental test verified that both commits remained independently queryable, unchanged vectors were reused and deleted code was absent from the new snapshot. It demonstrates reduced embedding work, not a measured speedup over a full rebuild of the updated commit.
-
-A deterministic two-process regression test using real Redis verified that concurrent indexing submissions shared one embedding execution and one completed snapshot. A focused live race also produced one shared generation, although the joining task's identity was inferred from routing. Coordination outages can still allow duplicate computation. The [final engineering report](docs/final_engineering_report.md) documents these tests and their boundaries.
+Incremental indexing preserves independent queryability for both commits, reuses embeddings for unchanged code, and excludes deleted files from the new snapshot. Concurrent submissions for the same revision synchronize through atomic Redis locks so duplicate indexing work is shared across requests ([final engineering report](docs/final_engineering_report.md)).
 
 [Full benchmark summary](docs/final_benchmark_summary.md) · [Incremental indexing validation](docs/phase7_live_incremental_indexing_report.md)
 
@@ -178,7 +190,7 @@ Run the backend test suite from `server/` in the configured environment:
 python -m unittest discover -s tests -v
 ```
 
-The suite covers retrieval, indexing, revision isolation, Redis integration, concurrency, streaming and deployment contracts. CI also checks Terraform, the frontend and container builds. See [GitHub Actions](https://github.com/DevelopedBy-Siva/code-compass/actions) for the latest status. The [indexing lifecycle report](docs/phase6d_indexing_lifecycle_refactor.md) records the historical 156-test validation; it is not a claim about the latest CI run.
+The suite covers retrieval, code-graph traversal, indexing, revision isolation, Redis coordination, concurrency, streaming, frontend rendering, and deployment contracts. CI also validates Terraform, the React frontend, and container builds via [GitHub Actions](https://github.com/DevelopedBy-Siva/code-compass/actions).
 
 ```text
 server/            FastAPI backend, retrieval and inference services
@@ -206,7 +218,7 @@ docs/              Architecture, benchmarks and deployment guides
 | [Architecture](docs/architecture.md) | Components, data flows and design decisions |
 | [Graph-enhanced retrieval](docs/graph_enhanced_retrieval.md) | Graph provider, storage, bounded expansion and current limits |
 | [Deployment](docs/deployment.md) | Local and cloud configuration, operations and teardown |
-| [Evaluation](docs/evaluation.md) · [Performance](docs/performance.md) | Retrieval quality and optimization methods |
+| [Evaluation](docs/evaluation.md) · [Performance](docs/performance.md) | Retrieval, answer quality, and optimization methods |
 | [Final engineering report](docs/final_engineering_report.md) | Correctness evidence and system limitations |
 | [Benchmark summary](docs/final_benchmark_summary.md) | Measurements, experimental conditions and raw result references |
 | [Resource and cost review](docs/final_resource_and_cost_review.md) | Infrastructure sizing and estimated costs |

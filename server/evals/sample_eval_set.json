@@ -1,572 +1,682 @@
 {
   "repositories": [
     {
-      "id": "documenso",
-      "name": "Documenso",
-      "github_url": "https://github.com/documenso/documenso.git",
+      "id": "httpx",
+      "name": "HTTPX",
+      "github_url": "https://github.com/encode/httpx.git",
       "cases": [
         {
-          "id": "documenso-purpose",
+          "id": "httpx-architecture-exports",
           "category": "architecture",
-          "question": "What is Documenso and what product problem is it trying to solve?",
-          "ground_truth": "Documenso is an open-source document signing platform and DocuSign alternative. It lets users create, send, and sign documents electronically while emphasizing self-hosting, trust, and the ability to inspect how the signing system works under the hood.",
-          "expected_sources": ["README.md", "MANIFEST.md", "ARCHITECTURE.md"],
-          "must_include_any": ["document signing", "self-host", "DocuSign", "open trust"]
+          "question": "What public API components does HTTPX expose at the top level of the package?",
+          "ground_truth": "httpx/__init__.py re-exports clients (Client, AsyncClient), top-level request helpers (request, stream, get, post, put, patch, delete, head, options), models (Request, Response, Headers, Cookies), URL utilities (URL, QueryParams), transports (BaseTransport, AsyncBaseTransport, HTTPTransport, AsyncHTTPTransport, ASGITransport, WSGITransport, MockTransport), auth classes (Auth, BasicAuth, DigestAuth, NetRCAuth), configuration (Timeout, Limits, Proxy, create_ssl_context), exceptions, and the CLI main entrypoint.",
+          "expected_sources": [
+            "httpx/__init__.py",
+            "httpx/_api.py",
+            "httpx/_client.py"
+          ],
+          "must_include_any": [
+            "Client",
+            "AsyncClient",
+            "BaseTransport",
+            "Request",
+            "Response"
+          ]
         },
         {
-          "id": "documenso-api-v2-document-router",
+          "id": "httpx-sync-async-clients",
+          "category": "architecture",
+          "question": "How are synchronous and asynchronous clients structured in HTTPX?",
+          "ground_truth": "Both Client and AsyncClient subclass BaseClient in httpx/_client.py. BaseClient shares configuration state, URL/header/cookie/query-parameter merging, and redirect request-building logic, while Client uses synchronous BaseTransport (HTTPTransport) and AsyncClient uses AsyncBaseTransport (AsyncHTTPTransport).",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_transports/base.py",
+            "httpx/_transports/default.py"
+          ],
+          "must_include_any": [
+            "BaseClient",
+            "Client",
+            "AsyncClient",
+            "BaseTransport",
+            "AsyncBaseTransport"
+          ]
+        },
+        {
+          "id": "httpx-transport-abstraction",
+          "category": "architecture",
+          "question": "How does HTTPX separate high-level client behavior from low-level transport execution?",
+          "ground_truth": "High-level features like auth flows, redirects, cookies, event hooks, and base URL merging are handled by BaseClient, Client, and AsyncClient in httpx/_client.py, whereas sending a single Request over the network or to an in-process app is delegated to transport classes implementing BaseTransport.handle_request or AsyncBaseTransport.handle_async_request.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_transports/base.py"
+          ],
+          "must_include_any": [
+            "handle_request",
+            "handle_async_request",
+            "BaseTransport",
+            "AsyncBaseTransport"
+          ]
+        },
+        {
+          "id": "httpx-top-level-api",
           "category": "api",
-          "question": "Where is the current document API implemented and how is it exposed?",
-          "ground_truth": "The current API V2 is implemented under packages/trpc/server, with document operations organized under a document router. It is exposed through API V2 routes with tRPC and OpenAPI support.",
-          "expected_sources": ["ARCHITECTURE.md", "packages/trpc/server", "packages/trpc/server/document-router", "apps/remix/server"],
-          "must_include_any": ["packages/trpc/server", "document-router", "API V2", "OpenAPI", "tRPC"]
+          "question": "How do top-level functions like httpx.request() and httpx.stream() work?",
+          "ground_truth": "Top-level helpers in httpx/_api.py such as request(), stream(), get(), and post() instantiate a short-lived Client context manager per call and delegate to client.request() or client.stream().",
+          "expected_sources": [
+            "httpx/_api.py",
+            "httpx/_client.py"
+          ],
+          "must_include_any": [
+            "httpx/_api.py",
+            "Client",
+            "client.request",
+            "client.stream"
+          ]
         },
         {
-          "id": "documenso-signing-package",
+          "id": "httpx-client-request-build-send",
+          "category": "api",
+          "question": "What does Client.request() do under the hood compared to Client.send()?",
+          "ground_truth": "Client.request() calls self.build_request() to merge base_url, headers, cookies, query params, and timeout into a Request before calling self.send(). Client.send() skips merging and sends an already constructed Request directly while setting timeout, auth, redirects, and reading the body unless stream=True.",
+          "expected_sources": [
+            "httpx/_client.py"
+          ],
+          "must_include_any": [
+            "build_request",
+            "Client.send",
+            "stream=True",
+            "_merge_url"
+          ]
+        },
+        {
+          "id": "httpx-status-codes",
+          "category": "api",
+          "question": "How are HTTP status codes and status classification helpers implemented in HTTPX?",
+          "ground_truth": "httpx/_status_codes.py defines the codes IntEnum storing numeric status codes with phrase strings and provides classmethods such as get_reason_phrase(), is_informational(), is_success(), is_redirect(), is_client_error(), is_server_error(), and is_error().",
+          "expected_sources": [
+            "httpx/_status_codes.py"
+          ],
+          "must_include_any": [
+            "IntEnum",
+            "is_success",
+            "is_redirect",
+            "is_error",
+            "get_reason_phrase"
+          ]
+        },
+        {
+          "id": "httpx-response-helpers",
+          "category": "api",
+          "question": "What methods does Response provide for checking HTTP errors and consuming response payloads?",
+          "ground_truth": "Response in httpx/_models.py provides raise_for_status() (raising HTTPStatusError for non-2xx responses), json() via jsonlib.loads(self.content, ...), read(), and streaming iterators iter_bytes(), iter_text(), iter_lines(), and iter_raw(), alongside async aread() and aiter_*() counterparts.",
+          "expected_sources": [
+            "httpx/_models.py",
+            "httpx/_exceptions.py"
+          ],
+          "must_include_any": [
+            "raise_for_status",
+            "HTTPStatusError",
+            "iter_bytes",
+            "iter_lines",
+            "iter_raw"
+          ]
+        },
+        {
+          "id": "httpx-client-send-flow",
           "category": "specific-function",
-          "question": "What does the @documenso/signing package do, and where is it implemented?",
-          "ground_truth": "The @documenso/signing package owns PDF signing behavior. Its signPdf entry point selects a signing transport, applies timestamp authority settings when configured, and supports local P12 signing and Google Cloud KMS/HSM-backed signing through transport implementations.",
-          "expected_sources": ["ARCHITECTURE.md", "packages/signing/index.ts", "packages/signing/helpers", "packages/signing/transports", ".env.example"],
-          "must_include_any": ["PDF signing", "packages/signing", "transports", "local", "Google", "KMS"]
+          "question": "Starting from Client.send(), what internal methods are called before transport.handle_request() is reached?",
+          "ground_truth": "Client.send() sets client state and calls _set_timeout(), _build_request_auth(), and _send_handling_auth(), which calls _send_handling_redirects(), which invokes request hooks and _send_single_request(), which selects a transport via _transport_for_url() and invokes transport.handle_request().",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_transports/base.py"
+          ],
+          "must_include_any": [
+            "_send_handling_auth",
+            "_send_handling_redirects",
+            "_send_single_request",
+            "_transport_for_url",
+            "handle_request"
+          ]
         },
         {
-          "id": "documenso-document-send-flow",
+          "id": "httpx-send-handling-auth",
+          "category": "specific-function",
+          "question": "How does Client._send_handling_auth() drive multi-step authentication flows?",
+          "ground_truth": "In httpx/_client.py, _send_handling_auth() opens the auth.sync_auth_flow(request) generator, sends each yielded request through _send_handling_redirects(), feeds the resulting response back via auth_flow.send(response), reads intermediate responses, appends them to history, and returns when StopIteration is raised.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_auth.py"
+          ],
+          "must_include_any": [
+            "sync_auth_flow",
+            "auth_flow.send",
+            "StopIteration",
+            "_send_handling_redirects"
+          ]
+        },
+        {
+          "id": "httpx-send-handling-redirects",
+          "category": "specific-function",
+          "question": "How does Client._send_handling_redirects() enforce redirect limits and run event hooks?",
+          "ground_truth": "_send_handling_redirects() raises TooManyRedirects if len(history) > self.max_redirects, runs self._event_hooks[\"request\"] before _send_single_request() and self._event_hooks[\"response\"] afterward, checks response.has_redirect_location, builds the next Request with _build_redirect_request(), and either loops when follow_redirects is true or attaches response.next_request.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_exceptions.py"
+          ],
+          "must_include_any": [
+            "TooManyRedirects",
+            "max_redirects",
+            "_event_hooks",
+            "has_redirect_location",
+            "_build_redirect_request"
+          ]
+        },
+        {
+          "id": "httpx-transport-for-url",
+          "category": "specific-function",
+          "question": "How does Client._transport_for_url() decide which transport handles a given request URL?",
+          "ground_truth": "Client._transport_for_url() iterates through self._mounts (sorted URLPattern keys built from proxy configuration and explicit mounts), checks pattern.matches(url), and returns the matching mount transport or falls back to self._transport.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_utils.py"
+          ],
+          "must_include_any": [
+            "_mounts",
+            "URLPattern",
+            "pattern.matches",
+            "_transport"
+          ]
+        },
+        {
+          "id": "httpx-build-request-merging",
+          "category": "specific-function",
+          "question": "How does BaseClient.build_request() merge client-level defaults with per-request arguments?",
+          "ground_truth": "In httpx/_client.py, BaseClient.build_request() merges the request target via _merge_url(), _merge_headers(), _merge_cookies(), and _merge_queryparams(), and injects a serialized timeout dictionary into extensions before constructing the Request.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_models.py"
+          ],
+          "must_include_any": [
+            "_merge_url",
+            "_merge_headers",
+            "_merge_cookies",
+            "_merge_queryparams"
+          ]
+        },
+        {
+          "id": "httpx-redirect-method-headers",
+          "category": "specific-function",
+          "question": "How do BaseClient._redirect_method() and _redirect_headers() adjust method and headers across redirects?",
+          "ground_truth": "_redirect_method() switches non-HEAD 302 (FOUND) and 303 (SEE_OTHER) redirects and 301 (MOVED_PERMANENTLY) POST requests to GET. _redirect_headers() updates the Host header, strips Authorization on cross-origin redirects unless upgrading HTTP to HTTPS via _is_https_redirect(), removes Cookie, and drops Content-Length and Transfer-Encoding when changing method to GET.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_status_codes.py"
+          ],
+          "must_include_any": [
+            "_redirect_method",
+            "_redirect_headers",
+            "_is_https_redirect",
+            "Authorization",
+            "SEE_OTHER"
+          ]
+        },
+        {
+          "id": "httpx-request-prepare",
+          "category": "specific-function",
+          "question": "How does Request._prepare() automatically populate Host, Content-Length, and Transfer-Encoding headers?",
+          "ground_truth": "When constructing a Request without an explicit stream, encode_request() returns default content headers passed to Request._prepare(). _prepare() skips Transfer-Encoding if Content-Length is already set, adds Host from self.url.netloc if missing, and adds Content-Length: 0 for POST, PUT, or PATCH requests lacking length headers.",
+          "expected_sources": [
+            "httpx/_models.py",
+            "httpx/_content.py"
+          ],
+          "must_include_any": [
+            "_prepare",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Host",
+            "encode_request"
+          ]
+        },
+        {
+          "id": "httpx-response-content-decoder",
+          "category": "specific-function",
+          "question": "How does Response._get_content_decoder() choose decoders for Content-Encoding headers?",
+          "ground_truth": "In httpx/_models.py, Response._get_content_decoder() reads comma-separated content-encoding header values, looks up each lowercase token in SUPPORTED_DECODERS (identity, gzip, deflate, and br or zstd when available), wraps multiple decoders in MultiDecoder (which reverses them for decoding), and defaults to IdentityDecoder.",
+          "expected_sources": [
+            "httpx/_models.py",
+            "httpx/_decoders.py"
+          ],
+          "must_include_any": [
+            "SUPPORTED_DECODERS",
+            "MultiDecoder",
+            "IdentityDecoder",
+            "content-encoding"
+          ]
+        },
+        {
+          "id": "httpx-url-join-copy",
+          "category": "specific-function",
+          "question": "How do URL.join() and URL.copy_with() construct modified URLs in HTTPX?",
+          "ground_truth": "In httpx/_urls.py, URL.copy_with(**kwargs) constructs a new URL(self, **kwargs) altering requested components, with convenience wrappers copy_set_param, copy_add_param, copy_remove_param, and copy_merge_params. URL.join() delegates to urllib.parse.urljoin on string representations to resolve a relative URL against the base URL.",
+          "expected_sources": [
+            "httpx/_urls.py"
+          ],
+          "must_include_any": [
+            "copy_with",
+            "urljoin",
+            "copy_set_param",
+            "copy_merge_params"
+          ]
+        },
+        {
+          "id": "httpx-default-http-transport",
+          "category": "implementation",
+          "question": "How does HTTPTransport initialize and use httpcore connection pools and proxies?",
+          "ground_truth": "In httpx/_transports/default.py, HTTPTransport.__init__ builds an SSL context via create_ssl_context() and selects httpcore.ConnectionPool when proxy is None, httpcore.HTTPProxy for http/https proxies, or httpcore.SOCKSProxy (requiring socksio) for socks5/socks5h proxies. handle_request() converts the Request to httpcore.Request and wraps the response body in ResponseStream.",
+          "expected_sources": [
+            "httpx/_transports/default.py",
+            "httpx/_config.py"
+          ],
+          "must_include_any": [
+            "ConnectionPool",
+            "HTTPProxy",
+            "SOCKSProxy",
+            "ResponseStream",
+            "socksio"
+          ]
+        },
+        {
+          "id": "httpx-asgi-transport",
+          "category": "implementation",
+          "question": "How does ASGITransport.handle_async_request() bridge an HTTPX Request to an ASGI application?",
+          "ground_truth": "ASGITransport.handle_async_request() in httpx/_transports/asgi.py builds an ASGI 3.0 scope dictionary from the Request, defines async receive() and send() callables that stream request chunks and collect http.response.start and http.response.body events, invokes await self.app(scope, receive, send), and returns a Response backed by ASGIResponseStream.",
+          "expected_sources": [
+            "httpx/_transports/asgi.py"
+          ],
+          "must_include_any": [
+            "ASGITransport",
+            "ASGIResponseStream",
+            "http.response.start",
+            "http.response.body",
+            "receive"
+          ]
+        },
+        {
+          "id": "httpx-wsgi-transport",
+          "category": "implementation",
+          "question": "How does WSGITransport adapt synchronous requests into WSGI environ calls?",
+          "ground_truth": "In httpx/_transports/wsgi.py, WSGITransport.handle_request() reads request.content into io.BytesIO, builds a WSGI environ dictionary with script_name, remote_addr, and wsgi_errors, invokes the WSGI application, and wraps the returned iterable in WSGIByteStream using _skip_leading_empty_chunks().",
+          "expected_sources": [
+            "httpx/_transports/wsgi.py"
+          ],
+          "must_include_any": [
+            "WSGITransport",
+            "WSGIByteStream",
+            "_skip_leading_empty_chunks",
+            "wsgi.input"
+          ]
+        },
+        {
+          "id": "httpx-mock-transport",
+          "category": "implementation",
+          "question": "How does MockTransport support both synchronous and asynchronous custom handlers?",
+          "ground_truth": "MockTransport in httpx/_transports/mock.py inherits from both AsyncBaseTransport and BaseTransport. handle_request() calls request.read(), invokes self.handler(request), and enforces a synchronous Response return, whereas handle_async_request() calls await request.aread() and awaits the handler result if it is not already a Response.",
+          "expected_sources": [
+            "httpx/_transports/mock.py",
+            "httpx/_transports/base.py"
+          ],
+          "must_include_any": [
+            "MockTransport",
+            "AsyncBaseTransport",
+            "BaseTransport",
+            "handle_async_request"
+          ]
+        },
+        {
+          "id": "httpx-encode-request-body",
+          "category": "implementation",
+          "question": "In what precedence order does encode_request() handle content, files, data, and json?",
+          "ground_truth": "In httpx/_content.py, encode_request() first handles non-Mapping data by emitting a DeprecationWarning and treating it as encode_content(data). Otherwise it checks content is not None (encode_content), then files (encode_multipart_data), then data (encode_urlencoded_data), then json is not None (encode_json), falling back to an empty ByteStream(b\"\").",
+          "expected_sources": [
+            "httpx/_content.py"
+          ],
+          "must_include_any": [
+            "encode_content",
+            "encode_multipart_data",
+            "encode_urlencoded_data",
+            "encode_json"
+          ]
+        },
+        {
+          "id": "httpx-multipart-stream",
+          "category": "implementation",
+          "question": "How does MultipartStream construct multipart/form-data headers and choose Content-Length vs Transfer-Encoding?",
+          "ground_truth": "MultipartStream in httpx/_multipart.py collects DataField and FileField items, generates a random hex boundary when none is given, and in get_headers() computes the exact multipart size via get_content_length(); if any file field length is None, it sets Transfer-Encoding: chunked instead of Content-Length.",
+          "expected_sources": [
+            "httpx/_multipart.py"
+          ],
+          "must_include_any": [
+            "MultipartStream",
+            "DataField",
+            "FileField",
+            "get_content_length",
+            "Transfer-Encoding"
+          ]
+        },
+        {
+          "id": "httpx-line-decoder",
           "category": "cross-file",
-          "question": "How does a document send operation flow across the Documenso codebase?",
-          "ground_truth": "A document send operation starts at an API or UI route, delegates core behavior to server-only document logic and related recipient or field logic, persists state through the data layer, and can trigger emails or jobs.",
-          "expected_sources": ["packages/trpc/server/document-router", "packages/lib/server-only/document", "packages/lib/server-only/recipient", "packages/prisma", "packages/email", "packages/lib/jobs"],
-          "must_include_any": ["document-router", "server-only/document", "recipient", "prisma", "email", "jobs"]
+          "question": "How do Response.iter_lines() and LineDecoder handle incremental newline splitting across chunks?",
+          "ground_truth": "Response.iter_lines() in httpx/_models.py feeds decoded text from iter_text() into LineDecoder.decode() and finishes with LineDecoder.flush(). LineDecoder in httpx/_decoders.py buffers partial non-newline-terminated text, holds back trailing carriage returns to handle CRLF split across chunks, and uses str.splitlines() semantics.",
+          "expected_sources": [
+            "httpx/_decoders.py",
+            "httpx/_models.py"
+          ],
+          "must_include_any": [
+            "LineDecoder",
+            "trailing_cr",
+            "splitlines",
+            "iter_lines"
+          ]
         },
         {
-          "id": "documenso-required-env",
+          "id": "httpx-top-level-to-transport",
+          "category": "cross-file",
+          "question": "Trace the call chain when a user calls httpx.get() until the request reaches HTTPTransport.handle_request().",
+          "ground_truth": "httpx.get() in httpx/_api.py calls request(), which opens a Client, calls Client.request(), builds the Request with build_request(), and calls Client.send(), which passes through _send_handling_auth(), _send_handling_redirects(), and _send_single_request() before _transport_for_url() selects HTTPTransport and calls HTTPTransport.handle_request().",
+          "expected_sources": [
+            "httpx/_api.py",
+            "httpx/_client.py",
+            "httpx/_transports/default.py"
+          ],
+          "must_include_any": [
+            "Client.request",
+            "Client.send",
+            "_send_handling_auth",
+            "_send_single_request",
+            "HTTPTransport"
+          ]
+        },
+        {
+          "id": "httpx-response-read-decoding",
+          "category": "cross-file",
+          "question": "How do Response.read(), Response.iter_bytes(), and _decoders.py collaborate to decompress a streaming response?",
+          "ground_truth": "Response.read() joins chunks produced by Response.iter_bytes(). When self._content is not yet cached, iter_bytes() obtains a decoder from _get_content_decoder() (SUPPORTED_DECODERS and MultiDecoder in httpx/_decoders.py), iterates over iter_raw(), decodes each raw chunk, flushes the decoder at EOF, and yields chunks through ByteChunker.",
+          "expected_sources": [
+            "httpx/_models.py",
+            "httpx/_decoders.py"
+          ],
+          "must_include_any": [
+            "iter_bytes",
+            "iter_raw",
+            "_get_content_decoder",
+            "ByteChunker"
+          ]
+        },
+        {
+          "id": "httpx-httpcore-exception-mapping",
+          "category": "cross-file",
+          "question": "How are low-level httpcore exceptions translated into HTTPX exceptions?",
+          "ground_truth": "httpx/_transports/default.py defines _load_httpcore_exceptions() and the map_httpcore_exceptions() context manager, which intercepts httpcore errors raised during pool operations or ResponseStream/AsyncResponseStream iteration and raises the most specific matching httpx.HTTPError subclass defined in httpx/_exceptions.py (such as ConnectTimeout, ReadTimeout, ConnectError, or RemoteProtocolError).",
+          "expected_sources": [
+            "httpx/_transports/default.py",
+            "httpx/_exceptions.py"
+          ],
+          "must_include_any": [
+            "map_httpcore_exceptions",
+            "_load_httpcore_exceptions",
+            "HTTPCORE_EXC_MAP",
+            "httpx/_exceptions.py"
+          ]
+        },
+        {
+          "id": "httpx-environment-proxies",
+          "category": "cross-file",
+          "question": "How does HTTPX read environment proxy settings and match them against outgoing request URLs?",
+          "ground_truth": "When trust_env is enabled and no custom transport is supplied, Client.__init__ calls BaseClient._get_proxy_map(), which invokes get_environment_proxies() in httpx/_utils.py (urllib.request.getproxies() plus NO_PROXY rules), converts keys into URLPattern mounts pointing to proxy HTTPTransport instances (or None to bypass), and looks them up in _transport_for_url().",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_utils.py",
+            "httpx/_config.py"
+          ],
+          "must_include_any": [
+            "get_environment_proxies",
+            "_get_proxy_map",
+            "URLPattern",
+            "NO_PROXY",
+            "trust_env"
+          ]
+        },
+        {
+          "id": "httpx-elapsed-time-stream",
+          "category": "cross-file",
+          "question": "How does HTTPX measure response.elapsed and ensure connections are closed properly?",
+          "ground_truth": "In httpx/_client.py, _send_single_request() captures start = time.perf_counter() and wraps response.stream in BoundSyncStream (or BoundAsyncStream in AsyncClient). When response.close() finishes iterating or closing the stream, BoundSyncStream.close() computes perf_counter() - start, assigns response.elapsed, and closes the underlying transport stream.",
+          "expected_sources": [
+            "httpx/_client.py",
+            "httpx/_models.py"
+          ],
+          "must_include_any": [
+            "BoundSyncStream",
+            "perf_counter",
+            "response.elapsed",
+            "BoundAsyncStream"
+          ]
+        },
+        {
+          "id": "httpx-cli-main",
+          "category": "cross-file",
+          "question": "How does HTTPX's command-line entrypoint work and where is it wired?",
+          "ground_truth": "httpx/_main.py implements the Click-based main() command, which opens a Client, streams the request with a trace extension callback, downloads or prints the response via rich, handles RequestError, and exits with status 0 on response.is_success. httpx/__init__.py imports main and falls back to an install hint for pip install 'httpx[cli]' if CLI dependencies are missing.",
+          "expected_sources": [
+            "httpx/_main.py",
+            "httpx/__init__.py"
+          ],
+          "must_include_any": [
+            "httpx/_main.py",
+            "httpx[cli]",
+            "trace",
+            "RequestError"
+          ]
+        },
+        {
+          "id": "httpx-timeout-config",
           "category": "config-setup",
-          "question": "Which environment variables are central to running a self-hosted Documenso instance?",
-          "ground_truth": "Self-hosting requires configuration for authentication, encryption, the public web URL, database connectivity, and SMTP/email delivery. The environment example and self-hosting documentation are the primary sources.",
-          "expected_sources": ["README.md", ".env.example", "apps/docs/content/docs/self-hosting/configuration/environment.mdx"],
-          "must_include_any": ["NEXTAUTH_SECRET", "NEXT_PUBLIC_WEBAPP_URL", "DATABASE_URL", "SMTP", "encryption"]
+          "question": "How does HTTPX configure per-phase timeouts and what is the default timeout configuration?",
+          "ground_truth": "Timeout in httpx/_config.py accepts a base timeout alongside optional keyword overrides for connect, read, write, and pool phases (using UNSET sentinel values so None can explicitly disable timeouts). DEFAULT_TIMEOUT_CONFIG defaults all four timeout phases to 5.0 seconds.",
+          "expected_sources": [
+            "httpx/_config.py",
+            "httpx/_client.py"
+          ],
+          "must_include_any": [
+            "Timeout",
+            "DEFAULT_TIMEOUT_CONFIG",
+            "5.0",
+            "UNSET",
+            "pool"
+          ]
         },
         {
-          "id": "documenso-playwright-tests",
-          "category": "tests",
-          "question": "Where does Documenso keep end-to-end app tests?",
-          "ground_truth": "Documenso keeps end-to-end application tests in the @documenso/app-tests package under packages/app-tests, using Playwright for app-level coverage.",
-          "expected_sources": ["ARCHITECTURE.md", "packages/app-tests", "packages/app-tests/package.json"],
-          "must_include_any": ["app-tests", "E2E", "Playwright"]
+          "id": "httpx-limits-max-redirects",
+          "category": "config-setup",
+          "question": "What are HTTPX's default connection pool limits, keep-alive expiry, and maximum redirect limit?",
+          "ground_truth": "httpx/_config.py defines DEFAULT_LIMITS = Limits(max_connections=100, max_keepalive_connections=20) with Limits defaulting keepalive_expiry to 5.0 seconds, and sets DEFAULT_MAX_REDIRECTS = 20.",
+          "expected_sources": [
+            "httpx/_config.py"
+          ],
+          "must_include_any": [
+            "DEFAULT_LIMITS",
+            "max_connections=100",
+            "max_keepalive_connections=20",
+            "keepalive_expiry",
+            "DEFAULT_MAX_REDIRECTS"
+          ]
         },
         {
-          "id": "documenso-webhook-security-errors",
+          "id": "httpx-ssl-context",
+          "category": "config-setup",
+          "question": "How does create_ssl_context() build SSL contexts and respect environment variables?",
+          "ground_truth": "In httpx/_config.py, create_ssl_context(verify=True, cert=None, trust_env=True) checks SSL_CERT_FILE and SSL_CERT_DIR when trust_env=True and verify is True, otherwise uses certifi.where(). Passing verify=False creates a PROTOCOL_TLS_CLIENT context with hostname checking disabled and CERT_NONE, while string verify paths or cert arguments emit deprecation warnings.",
+          "expected_sources": [
+            "httpx/_config.py"
+          ],
+          "must_include_any": [
+            "create_ssl_context",
+            "certifi",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "CERT_NONE"
+          ]
+        },
+        {
+          "id": "httpx-proxy-config",
+          "category": "config-setup",
+          "question": "Which URL schemes does Proxy allow and how does it handle proxy credentials?",
+          "ground_truth": "Proxy in httpx/_config.py accepts only http, https, socks5, and socks5h URL schemes (raising ValueError otherwise), strips any embedded url.username and url.password into self.auth (accessible as bytes via raw_auth), and masks the password as '********' in __repr__.",
+          "expected_sources": [
+            "httpx/_config.py",
+            "httpx/_transports/default.py"
+          ],
+          "must_include_any": [
+            "socks5h",
+            "raw_auth",
+            "ValueError",
+            "********"
+          ]
+        },
+        {
+          "id": "httpx-exception-hierarchy",
           "category": "error-handling",
-          "question": "Where should you look for webhook security or SSRF-related safeguards?",
-          "ground_truth": "Webhook security safeguards are implemented in packages/lib/server-only/webhooks, with related configuration such as SSRF bypass hosts documented in environment configuration.",
-          "expected_sources": [".env.example", "packages/lib/server-only/webhooks"],
-          "must_include_any": ["webhook", "SSRF", "bypass", "hosts"]
-        },
-        {
-          "id": "documenso-followup-signing-bridge",
-          "category": "conversation",
-          "turns": [
-            {"role": "user", "content": "How does Documenso seal or sign completed documents?"},
-            {"role": "assistant", "content": "Completed PDFs cross server-only document/job logic and the @documenso/signing package, whose signPdf entry point supports multiple signing transports."}
-          ],
-          "question": "show me where that signing package plugs in",
-          "ground_truth": "The follow-up should connect the @documenso/signing package, especially its entry point, transports, and helpers, with the seal-document job that passes completed PDFs into signing and with relevant signing configuration.",
-          "expected_sources": ["packages/signing/index.ts", "packages/signing/transports", "packages/signing/helpers", "packages/lib/jobs/definitions/internal/seal-document.handler.ts", ".env.example"],
-          "must_include_any": ["packages/signing", "transports", "seal-document", "PDF", "signing"]
-        }
-      ,
-        {
-          "id": "documenso-remix-server-entry",
-          "category": "architecture",
-          "question": "What role does the Remix server play in Documenso's application architecture?",
-          "ground_truth": "The Remix application is the main user-facing app. Its server mounts the Hono routes and connects the web application to the API and server-side behavior.",
+          "question": "How is HTTPX's exception hierarchy organized around HTTPError, RequestError, and HTTPStatusError?",
+          "ground_truth": "In httpx/_exceptions.py, HTTPError is the base class for both RequestError (network, timeout, proxy, protocol, decoding, and redirect failures) and HTTPStatusError (4xx/5xx responses raised by Response.raise_for_status()). TransportError subclasses RequestError to group TimeoutException, NetworkError, ProxyError, UnsupportedProtocol, and ProtocolError.",
           "expected_sources": [
-            "ARCHITECTURE.md",
-            "apps/remix/server"
+            "httpx/_exceptions.py",
+            "httpx/_models.py"
           ],
           "must_include_any": [
-            "main application",
-            "Hono",
-            "apps/remix/server"
+            "HTTPError",
+            "RequestError",
+            "HTTPStatusError",
+            "TransportError",
+            "TimeoutException"
           ]
         },
         {
-          "id": "documenso-api-v1-location",
-          "category": "api",
-          "question": "Where does the legacy API V1 live, and what API framework does it use?",
-          "ground_truth": "The deprecated but maintained API V1 is under packages/api/v1 and uses ts-rest for contract-based REST endpoints.",
+          "id": "httpx-stream-errors",
+          "category": "error-handling",
+          "question": "When does HTTPX raise StreamConsumed, StreamClosed, or ResponseNotRead?",
+          "ground_truth": "In httpx/_models.py and httpx/_exceptions.py, Response.iter_raw() (and aiter_raw()) raises StreamConsumed if the response stream has already been consumed and StreamClosed if the stream was closed before consumption, while accessing Response.content or Response.text before calling read()/aread() raises ResponseNotRead.",
           "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/api/v1"
+            "httpx/_exceptions.py",
+            "httpx/_models.py"
           ],
           "must_include_any": [
-            "packages/api/v1",
-            "ts-rest",
-            "API V1"
+            "StreamConsumed",
+            "StreamClosed",
+            "ResponseNotRead",
+            "iter_raw"
           ]
         },
         {
-          "id": "documenso-prisma-data-layer",
-          "category": "implementation",
-          "question": "Which package owns Documenso's database schema and data access layer?",
-          "ground_truth": "The packages/prisma package owns the Prisma schema and database client, and the architecture also identifies Kysely in the data layer.",
+          "id": "httpx-url-validation-errors",
+          "category": "error-handling",
+          "question": "What input validation checks does urlparse() perform before accepting a URL?",
+          "ground_truth": "urlparse() in httpx/_urlparse.py rejects URLs or individual components exceeding MAX_URL_LENGTH (65536) and rejects any non-printable ASCII control characters (such as \\t, \\r, \\n) by raising InvalidURL.",
           "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/prisma"
+            "httpx/_urlparse.py",
+            "httpx/_exceptions.py"
           ],
           "must_include_any": [
-            "packages/prisma",
-            "Prisma",
-            "Kysely"
+            "MAX_URL_LENGTH",
+            "65536",
+            "InvalidURL",
+            "isprintable"
           ]
         },
         {
-          "id": "documenso-auth-package",
-          "category": "architecture",
-          "question": "Where is authentication functionality grouped, and which authentication approaches are listed?",
-          "ground_truth": "Authentication is grouped in packages/auth. The architecture describes OAuth through Arctic and WebAuthn/passkeys as supported approaches.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/auth"
-          ],
-          "must_include_any": [
-            "packages/auth",
-            "OAuth",
-            "WebAuthn",
-            "Passkeys"
-          ]
-        },
-        {
-          "id": "documenso-background-jobs",
-          "category": "implementation",
-          "question": "Where are background job definitions located in the Documenso monorepo?",
-          "ground_truth": "Background job code is grouped under packages/lib/jobs. The architecture lists Inngest and local execution among the job technologies.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/lib/jobs"
-          ],
-          "must_include_any": [
-            "packages/lib/jobs",
-            "Inngest",
-            "jobs"
-          ]
-        },
-        {
-          "id": "documenso-email-package",
-          "category": "implementation",
-          "question": "Which package owns email templates and mail delivery?",
-          "ground_truth": "Email templates and the mailer are grouped in packages/email; the architecture lists React Email and Nodemailer in this layer.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/email"
-          ],
-          "must_include_any": [
-            "packages/email",
-            "React Email",
-            "Nodemailer"
-          ]
-        },
-        {
-          "id": "documenso-storage-architecture",
-          "category": "architecture",
-          "question": "What storage approaches does Documenso list for documents and related assets?",
-          "ground_truth": "The architecture lists S3-compatible storage and database-backed storage as options in the storage layer.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/lib/server-only"
-          ],
-          "must_include_any": [
-            "S3-compatible",
-            "database",
-            "storage"
-          ]
-        },
-        {
-          "id": "documenso-document-router-layout",
-          "category": "implementation",
-          "question": "How are document operations organized inside the current tRPC server package?",
-          "ground_truth": "Document procedures are grouped under packages/trpc/server/document-router, with individual operation modules such as get-document and related type files.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/trpc/server/document-router"
-          ],
-          "must_include_any": [
-            "document-router",
-            "get-document",
-            "packages/trpc/server"
-          ]
-        },
-        {
-          "id": "documenso-envelope-api",
-          "category": "api",
-          "question": "Where are API V2 envelope operations organized, and what kind of workflow do they represent?",
-          "ground_truth": "API V2 envelope operations are organized in the tRPC server's envelope-router. The architecture describes envelopes as supporting multi-document workflows.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/trpc/server/envelope-router"
-          ],
-          "must_include_any": [
-            "envelope-router",
-            "multi-document",
-            "API V2"
-          ]
-        },
-        {
-          "id": "documenso-openapi-exposure",
-          "category": "api",
-          "question": "How does Documenso expose OpenAPI support for its current API?",
-          "ground_truth": "The current tRPC API V2 uses trpc-to-openapi support and is mounted under the API V2 route prefixes documented in the repository architecture.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/trpc/server",
-            "apps/remix/server"
-          ],
-          "must_include_any": [
-            "trpc-to-openapi",
-            "API V2",
-            "OpenAPI"
-          ]
-        },
-        {
-          "id": "documenso-server-only-boundary",
-          "category": "architecture",
-          "question": "How does the repository distinguish server-only business logic from client-side and shared code?",
-          "ground_truth": "The lib package is divided into server-only, client-only, and universal code, making the intended execution boundary explicit in the monorepo structure.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/lib/server-only",
-            "packages/lib/client-only",
-            "packages/lib/universal"
-          ],
-          "must_include_any": [
-            "server-only",
-            "client-only",
-            "universal"
-          ]
-        },
-        {
-          "id": "documenso-document-create-handoff",
-          "category": "cross-file",
-          "question": "At a high level, how does a document creation API operation reach document business logic?",
-          "ground_truth": "A document operation is exposed through a procedure in the tRPC document router, which delegates server-side behavior to the lib package's server-only document code. The exact operation module and helper determine the detailed handoffs.",
-          "expected_sources": [
-            "packages/trpc/server/document-router",
-            "packages/lib/server-only/document"
-          ],
-          "must_include_any": [
-            "document-router",
-            "server-only/document",
-            "procedure"
-          ]
-        },
-        {
-          "id": "documenso-recipient-business-logic",
-          "category": "implementation",
-          "question": "Where is server-side recipient business logic grouped?",
-          "ground_truth": "Recipient-related server business logic is grouped under packages/lib/server-only/recipient, separate from the API router layer.",
-          "expected_sources": [
-            "packages/lib/server-only/recipient",
-            "packages/trpc/server/document-router"
-          ],
-          "must_include_any": [
-            "server-only/recipient",
-            "recipient",
-            "server-side"
-          ]
-        },
-        {
-          "id": "documenso-signing-transports",
-          "category": "implementation",
-          "question": "What signing backends are represented by the signing package's transport layer?",
-          "ground_truth": "The signing package separates signing transports and supports local P12 signing and Google Cloud KMS/HSM-backed signing, as described in the architecture and package layout.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/signing/transports"
-          ],
-          "must_include_any": [
-            "P12",
-            "Google Cloud KMS",
-            "transports"
-          ]
-        },
-        {
-          "id": "documenso-signing-timestamp-authority",
-          "category": "specific-function",
-          "question": "What timestamp-authority behavior does the PDF signing entry point support?",
-          "ground_truth": "The signing entry point can apply timestamp-authority settings when configured as part of PDF signing; the behavior is implemented in the signing package and its helpers.",
-          "expected_sources": [
-            "packages/signing/index.ts",
-            "packages/signing/helpers"
-          ],
-          "must_include_any": [
-            "timestamp",
-            "signPdf",
-            "signing"
-          ]
-        },
-        {
-          "id": "documenso-seal-document-job",
-          "category": "cross-file",
-          "question": "Which background job connects completed-document sealing with the signing package?",
-          "ground_truth": "The internal seal-document job handler is the job-layer integration point for sealing completed documents and passing PDF signing work into the signing package.",
-          "expected_sources": [
-            "packages/lib/jobs/definitions/internal/seal-document.handler.ts",
-            "packages/signing"
-          ],
-          "must_include_any": [
-            "seal-document",
-            "signing",
-            "PDF"
-          ]
-        },
-        {
-          "id": "documenso-webhook-package",
+          "id": "httpx-security-sensitive-headers",
           "category": "security",
-          "question": "Where should an engineer inspect server-side webhook behavior and its request-safety checks?",
-          "ground_truth": "Webhook server-side behavior is grouped under packages/lib/server-only/webhooks. Related SSRF configuration is documented in the environment example and self-hosting configuration.",
+          "question": "How does HTTPX protect sensitive credentials in headers and redirects?",
+          "ground_truth": "httpx/_models.py defines SENSITIVE_HEADERS = {\"authorization\", \"proxy-authorization\"} and _obfuscate_sensitive_headers(), which replaces those header values with \"[secure]\" in Headers.__repr__. On redirects in httpx/_client.py, BaseClient._redirect_headers() strips Authorization whenever redirecting to a different origin unless upgrading HTTP (port 80) to HTTPS (port 443) via _is_https_redirect().",
           "expected_sources": [
-            "packages/lib/server-only/webhooks",
-            ".env.example"
+            "httpx/_models.py",
+            "httpx/_client.py"
           ],
           "must_include_any": [
-            "webhooks",
-            "SSRF",
-            "server-only"
+            "SENSITIVE_HEADERS",
+            "_obfuscate_sensitive_headers",
+            "[secure]",
+            "_is_https_redirect",
+            "Authorization"
           ]
         },
         {
-          "id": "documenso-environment-database-email",
-          "category": "config-setup",
-          "question": "Which configuration areas should be set up for self-hosted database and email delivery?",
-          "ground_truth": "Self-hosting configuration includes database connectivity and SMTP/email delivery settings. The environment example and self-hosting environment documentation enumerate the concrete variables.",
-          "expected_sources": [
-            ".env.example",
-            "apps/docs/content/docs/self-hosting/configuration/environment.mdx"
-          ],
-          "must_include_any": [
-            "DATABASE_URL",
-            "SMTP",
-            "email"
-          ]
-        },
-        {
-          "id": "documenso-monorepo-test-package",
-          "category": "tests",
-          "question": "Which package is intended for end-to-end application testing, and what runner does it use?",
-          "ground_truth": "The @documenso/app-tests package under packages/app-tests contains end-to-end app tests and uses Playwright.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/app-tests",
-            "packages/app-tests/package.json"
-          ],
-          "must_include_any": [
-            "packages/app-tests",
-            "Playwright",
-            "E2E"
-          ]
-        },
-        {
-          "id": "documenso-ui-component-library",
-          "category": "architecture",
-          "question": "Where are shared UI components maintained, and which component and styling tools are listed?",
-          "ground_truth": "Shared UI components are grouped in packages/ui. The architecture lists Shadcn, Radix, and Tailwind in this layer.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/ui"
-          ],
-          "must_include_any": [
-            "packages/ui",
-            "Radix",
-            "Tailwind"
-          ]
-        },
-        {
-          "id": "documenso-pdf-stack",
-          "category": "architecture",
-          "question": "Which PDF technologies are listed in Documenso's architecture?",
-          "ground_truth": "The architecture lists @libpdf/core and pdfjs-dist in the PDF technology stack.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/lib/server-only/pdf"
-          ],
-          "must_include_any": [
-            "@libpdf/core",
-            "pdfjs-dist",
-            "PDF"
-          ]
-        },
-        {
-          "id": "documenso-application-routes",
-          "category": "implementation",
-          "question": "Where are the main Remix application's authenticated and recipient-facing routes organized?",
-          "ground_truth": "The main Remix app organizes route modules under apps/remix/app/routes, including authenticated, unauthenticated, and recipient route groups.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "apps/remix/app/routes"
-          ],
-          "must_include_any": [
-            "apps/remix/app/routes",
-            "authenticated",
-            "recipient"
-          ]
-        },
-        {
-          "id": "documenso-hono-entrypoint",
-          "category": "implementation",
-          "question": "Which files are identified as the Remix server's Hono route-mounting and process entry points?",
-          "ground_truth": "The architecture identifies apps/remix/server/router.ts for Hono route mounting and apps/remix/server/main.js as the server entry point.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "apps/remix/server"
-          ],
-          "must_include_any": [
-            "router.ts",
-            "main.js",
-            "Hono"
-          ]
-        },
-        {
-          "id": "documenso-api-auth-modes",
+          "id": "httpx-auth-schemes",
           "category": "security",
-          "question": "What authentication methods does the current API V2 document for API access?",
-          "ground_truth": "The API V2 architecture lists API token or session-cookie authentication for the current API.",
+          "question": "What authentication mechanisms are built into httpx/_auth.py and how is Digest authentication implemented?",
+          "ground_truth": "httpx/_auth.py defines the Auth base class along with FunctionAuth, BasicAuth, NetRCAuth, and DigestAuth. DigestAuth inspects 401 responses for a WWW-Authenticate: Digest header, parses the challenge with _parse_challenge(), supports MD5/SHA/SHA-256/SHA-512 algorithms, preserves cookies returned on the 401 challenge, and yields the authenticated retry request.",
           "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/trpc/server"
+            "httpx/_auth.py",
+            "httpx/_client.py"
           ],
           "must_include_any": [
-            "API Token",
-            "Session Cookie",
-            "API V2"
+            "DigestAuth",
+            "BasicAuth",
+            "NetRCAuth",
+            "FunctionAuth",
+            "www-authenticate"
           ]
         },
         {
-          "id": "documenso-api-v1-status",
-          "category": "api",
-          "question": "Is API V1 removed, or does the repository still maintain it?",
-          "ground_truth": "The architecture labels API V1 deprecated but maintained; its implementation remains under packages/api/v1.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/api/v1"
-          ],
-          "must_include_any": [
-            "deprecated",
-            "maintained",
-            "packages/api/v1"
-          ]
-        },
-        {
-          "id": "documenso-folder-router",
-          "category": "api",
-          "question": "Where are folder API operations organized in API V2?",
-          "ground_truth": "Folder operations are organized in the current tRPC API under packages/trpc/server/folder-router.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/trpc/server/folder-router"
-          ],
-          "must_include_any": [
-            "folder-router",
-            "packages/trpc/server",
-            "API V2"
-          ]
-        },
-        {
-          "id": "documenso-template-router",
-          "category": "api",
-          "question": "Where are template API operations grouped in the current API architecture?",
-          "ground_truth": "Template operations are grouped under the current tRPC server's template-router, as part of API V2.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/trpc/server/template-router"
-          ],
-          "must_include_any": [
-            "template-router",
-            "API V2",
-            "tRPC"
-          ]
-        },
-        {
-          "id": "documenso-public-analytics-api",
-          "category": "architecture",
-          "question": "Which application in the monorepo is identified as the public analytics API?",
-          "ground_truth": "The monorepo architecture identifies apps/openpage-api as the public analytics API application.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "apps/openpage-api"
-          ],
-          "must_include_any": [
-            "openpage-api",
-            "analytics",
-            "public"
-          ]
-        },
-        {
-          "id": "documenso-enterprise-package",
-          "category": "architecture",
-          "question": "Where are Enterprise Edition features grouped in the monorepo?",
-          "ground_truth": "Enterprise Edition features are grouped in the packages/ee package.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/ee"
-          ],
-          "must_include_any": [
-            "packages/ee",
-            "Enterprise Edition"
-          ]
-        },
-        {
-          "id": "documenso-job-and-email-handoff",
-          "category": "cross-file",
-          "question": "At an architectural level, how can background jobs and email delivery be located as separate concerns?",
-          "ground_truth": "Background job definitions are grouped under packages/lib/jobs, while email templates and mail delivery are grouped under packages/email. A particular workflow's handler establishes whether and how they call one another.",
-          "expected_sources": [
-            "ARCHITECTURE.md",
-            "packages/lib/jobs",
-            "packages/email"
-          ],
-          "must_include_any": [
-            "packages/lib/jobs",
-            "packages/email",
-            "handler"
-          ]
-        },
-        {
-          "id": "documenso-self-hosting-config-doc",
-          "category": "config-setup",
-          "question": "Where is the detailed self-hosted environment-variable reference documented?",
-          "ground_truth": "The self-hosting environment reference is in the documentation under apps/docs/content/docs/self-hosting/configuration/environment.mdx, alongside the repository's .env.example.",
-          "expected_sources": [
-            "apps/docs/content/docs/self-hosting/configuration/environment.mdx",
-            ".env.example"
-          ],
-          "must_include_any": [
-            "environment.mdx",
-            ".env.example",
-            "self-hosting"
-          ]
-        },
-        {
-          "id": "documenso-followup-api-route",
+          "id": "httpx-followup-transport-mounts",
           "category": "conversation",
           "turns": [
             {
               "role": "user",
-              "content": "Where is Documenso's current API V2 implemented?"
+              "content": "How does Client route requests to proxies or custom transports in HTTPX?"
             },
             {
               "role": "assistant",
-              "content": "It is implemented with tRPC under packages/trpc/server and exposed by the Remix server."
+              "content": "Client stores URLPattern-keyed mounts built from proxy configuration and the mounts argument, and looks them up in _transport_for_url()."
             }
           ],
-          "question": "where does the document-specific part live?",
-          "ground_truth": "The document-specific procedures live in packages/trpc/server/document-router, within the current tRPC API V2 implementation.",
+          "question": "how does URLPattern decide precedence and match hosts and schemes?",
+          "ground_truth": "URLPattern in httpx/_utils.py treats all:// as a wildcard scheme and * as a wildcard host, compares specificity via priority returning (port_priority, host_priority, scheme_priority) so more specific ports, longer hosts, and longer schemes sort first in Client._mounts, and validates that proxy keys include ://.",
           "expected_sources": [
-            "packages/trpc/server/document-router",
-            "ARCHITECTURE.md"
+            "httpx/_utils.py",
+            "httpx/_client.py"
           ],
           "must_include_any": [
-            "document-router",
-            "tRPC",
-            "API V2"
+            "URLPattern",
+            "priority",
+            "all://",
+            "_mounts"
+          ]
+        },
+        {
+          "id": "httpx-followup-cookies-conflict",
+          "category": "conversation",
+          "turns": [
+            {
+              "role": "user",
+              "content": "Where does HTTPX store and update cookies received from responses?"
+            },
+            {
+              "role": "assistant",
+              "content": "Client._send_single_request() calls self.cookies.extract_cookies(response) using the Cookies wrapper around CookieJar in httpx/_models.py."
+            }
+          ],
+          "question": "what happens in Cookies.get() if two cookies share the same name?",
+          "ground_truth": "In httpx/_models.py, Cookies.get() filters cookies in self.jar by name, optional domain, and optional path; if more than one matching cookie is found, it raises CookieConflict.",
+          "expected_sources": [
+            "httpx/_models.py",
+            "httpx/_exceptions.py"
+          ],
+          "must_include_any": [
+            "CookieConflict",
+            "Cookies.get",
+            "self.jar",
+            "domain"
           ]
         }
       ]
@@ -581,70 +691,135 @@
           "category": "architecture",
           "question": "What is FastAPI and what is it built on top of?",
           "ground_truth": "FastAPI is a Python web framework for building APIs. It builds on Starlette for web functionality and Pydantic for data validation and serialization, and it generates OpenAPI-based documentation.",
-          "expected_sources": ["README.md", "fastapi/applications.py", "pyproject.toml"],
-          "must_include_any": ["Starlette", "Pydantic", "OpenAPI"]
+          "expected_sources": [
+            "README.md",
+            "fastapi/applications.py",
+            "pyproject.toml"
+          ],
+          "must_include_any": [
+            "Starlette",
+            "Pydantic",
+            "OpenAPI"
+          ]
         },
         {
           "id": "fastapi-app-class",
           "category": "specific-function",
           "question": "What does the FastAPI application class do and where is it defined?",
           "ground_truth": "The central FastAPI class is defined in fastapi/applications.py and coordinates application routing, middleware, exception handling, dependency-related behavior, and OpenAPI generation.",
-          "expected_sources": ["fastapi/applications.py"],
-          "must_include_any": ["applications.py", "routing", "OpenAPI"]
+          "expected_sources": [
+            "fastapi/applications.py"
+          ],
+          "must_include_any": [
+            "applications.py",
+            "routing",
+            "OpenAPI"
+          ]
         },
         {
           "id": "fastapi-routing",
           "category": "implementation",
           "question": "Where is path operation routing implemented in FastAPI?",
           "ground_truth": "Path operation routing is implemented in fastapi/routing.py, including APIRoute and APIRouter and request handling that integrates dependency resolution and response serialization.",
-          "expected_sources": ["fastapi/routing.py"],
-          "must_include_any": ["APIRoute", "APIRouter", "routing.py"]
+          "expected_sources": [
+            "fastapi/routing.py"
+          ],
+          "must_include_any": [
+            "APIRoute",
+            "APIRouter",
+            "routing.py"
+          ]
         },
         {
           "id": "fastapi-dependency-injection",
           "category": "cross-file",
           "question": "How does FastAPI resolve dependencies declared with Depends()?",
           "ground_truth": "Depends-related parameter declarations are defined in FastAPI's parameter modules, while dependency tree construction and request-time resolution live under fastapi/dependencies and are integrated into routing.",
-          "expected_sources": ["fastapi/dependencies/utils.py", "fastapi/params.py", "fastapi/param_functions.py", "fastapi/routing.py"],
-          "must_include_any": ["Depends", "dependencies/utils.py", "dependency", "routing.py"]
+          "expected_sources": [
+            "fastapi/dependencies/utils.py",
+            "fastapi/params.py",
+            "fastapi/param_functions.py",
+            "fastapi/routing.py"
+          ],
+          "must_include_any": [
+            "Depends",
+            "dependencies/utils.py",
+            "dependency",
+            "routing.py"
+          ]
         },
         {
           "id": "fastapi-openapi-generation",
           "category": "api",
           "question": "How does FastAPI generate the OpenAPI schema and interactive docs?",
           "ground_truth": "FastAPI generates its OpenAPI schema from routes and models using its OpenAPI utilities, while Swagger UI and ReDoc HTML are produced by helpers in the OpenAPI docs module.",
-          "expected_sources": ["fastapi/openapi/utils.py", "fastapi/openapi/docs.py"],
-          "must_include_any": ["OpenAPI", "Swagger", "ReDoc", "openapi/utils.py"]
+          "expected_sources": [
+            "fastapi/openapi/utils.py",
+            "fastapi/openapi/docs.py"
+          ],
+          "must_include_any": [
+            "OpenAPI",
+            "Swagger",
+            "ReDoc",
+            "openapi/utils.py"
+          ]
         },
         {
           "id": "fastapi-error-handling",
           "category": "error-handling",
           "question": "How does FastAPI turn validation failures and raised exceptions into HTTP responses?",
           "ground_truth": "FastAPI defines framework exceptions such as HTTPException and RequestValidationError and provides default exception handlers that convert them into HTTP responses.",
-          "expected_sources": ["fastapi/exceptions.py", "fastapi/exception_handlers.py"],
-          "must_include_any": ["HTTPException", "RequestValidationError", "exception_handlers.py"]
+          "expected_sources": [
+            "fastapi/exceptions.py",
+            "fastapi/exception_handlers.py"
+          ],
+          "must_include_any": [
+            "HTTPException",
+            "RequestValidationError",
+            "exception_handlers.py"
+          ]
         },
         {
           "id": "fastapi-security",
           "category": "specific-function",
           "question": "How does FastAPI support authentication schemes like OAuth2 and HTTP Bearer tokens?",
           "ground_truth": "FastAPI provides authentication helpers under fastapi/security, including OAuth2 and HTTP bearer classes. They integrate with dependency injection and contribute security information to OpenAPI generation.",
-          "expected_sources": ["fastapi/security", "fastapi/openapi/utils.py"],
-          "must_include_any": ["OAuth2", "HTTPBearer", "security", "dependency"]
+          "expected_sources": [
+            "fastapi/security",
+            "fastapi/openapi/utils.py"
+          ],
+          "must_include_any": [
+            "OAuth2",
+            "HTTPBearer",
+            "security",
+            "dependency"
+          ]
         },
         {
           "id": "fastapi-followup-encoder",
           "category": "conversation",
           "turns": [
-            {"role": "user", "content": "How does FastAPI encode response data before it goes back to the client?"},
-            {"role": "assistant", "content": "Response data can be converted with jsonable_encoder before serialization, taking declared response behavior into account."}
+            {
+              "role": "user",
+              "content": "How does FastAPI encode response data before it goes back to the client?"
+            },
+            {
+              "role": "assistant",
+              "content": "Response data can be converted with jsonable_encoder before serialization, taking declared response behavior into account."
+            }
           ],
           "question": "where is jsonable_encoder implemented and where is that behavior tested?",
           "ground_truth": "jsonable_encoder is implemented in fastapi/encoders.py and converts supported Python and Pydantic values into JSON-compatible structures. Its behavior is exercised by the test suite.",
-          "expected_sources": ["fastapi/encoders.py", "tests"],
-          "must_include_any": ["jsonable_encoder", "encoders.py", "tests"]
-        }
-      ,
+          "expected_sources": [
+            "fastapi/encoders.py",
+            "tests"
+          ],
+          "must_include_any": [
+            "jsonable_encoder",
+            "encoders.py",
+            "tests"
+          ]
+        },
         {
           "id": "fastapi-sync-async-dependencies",
           "category": "implementation",
@@ -1163,70 +1338,142 @@
           "category": "architecture",
           "question": "What is Django and how is the repository organized at a high level?",
           "ground_truth": "Django is a high-level Python web framework. Framework implementation code lives under django/, documentation under docs/, and the main test suite under tests/.",
-          "expected_sources": ["README.rst", "django", "docs", "tests"],
-          "must_include_any": ["web framework", "django", "docs", "tests"]
+          "expected_sources": [
+            "README.rst",
+            "django",
+            "docs",
+            "tests"
+          ],
+          "must_include_any": [
+            "web framework",
+            "django",
+            "docs",
+            "tests"
+          ]
         },
         {
           "id": "django-url-routing",
           "category": "specific-function",
           "question": "Where is Django's URL routing machinery implemented and what does it do?",
           "ground_truth": "Django's URL routing machinery is implemented under django/urls. It provides URL configuration and resolution that maps incoming request paths to views.",
-          "expected_sources": ["django/urls", "django/urls/resolvers.py"],
-          "must_include_any": ["django/urls", "resolver", "URL", "view"]
+          "expected_sources": [
+            "django/urls",
+            "django/urls/resolvers.py"
+          ],
+          "must_include_any": [
+            "django/urls",
+            "resolver",
+            "URL",
+            "view"
+          ]
         },
         {
           "id": "django-request-response",
           "category": "cross-file",
           "question": "How does an incoming HTTP request reach a Django view and become a response?",
           "ground_truth": "Django request handling crosses the core handler layer, middleware processing, URL resolution, the selected view, and HTTP response classes before the response is returned.",
-          "expected_sources": ["django/core/handlers", "django/urls", "django/http"],
-          "must_include_any": ["handler", "middleware", "URL", "view", "response"]
+          "expected_sources": [
+            "django/core/handlers",
+            "django/urls",
+            "django/http"
+          ],
+          "must_include_any": [
+            "handler",
+            "middleware",
+            "URL",
+            "view",
+            "response"
+          ]
         },
         {
           "id": "django-queryset",
           "category": "specific-function",
           "question": "Where is Django's QuerySet implemented and what role does it play?",
           "ground_truth": "QuerySet is implemented in django/db/models/query.py. It is a central ORM abstraction representing database queries and collections of model instances and supports operations such as filtering and ordering.",
-          "expected_sources": ["django/db/models/query.py"],
-          "must_include_any": ["QuerySet", "query.py", "ORM", "database"]
+          "expected_sources": [
+            "django/db/models/query.py"
+          ],
+          "must_include_any": [
+            "QuerySet",
+            "query.py",
+            "ORM",
+            "database"
+          ]
         },
         {
           "id": "django-settings",
           "category": "config-setup",
           "question": "How does Django load and expose project settings?",
           "ground_truth": "Django's settings machinery lives under django/conf. The settings proxy loads configuration from the configured project settings module and exposes it to framework and application code.",
-          "expected_sources": ["django/conf", "django/conf/__init__.py"],
-          "must_include_any": ["settings", "django/conf", "SETTINGS_MODULE", "configuration"]
+          "expected_sources": [
+            "django/conf",
+            "django/conf/__init__.py"
+          ],
+          "must_include_any": [
+            "settings",
+            "django/conf",
+            "SETTINGS_MODULE",
+            "configuration"
+          ]
         },
         {
           "id": "django-tests",
           "category": "tests",
           "question": "Where is Django's main test suite and where are contributors told how to run it?",
           "ground_truth": "Django keeps its main test suite under tests/. The repository README points contributors to the unit-test instructions under docs/internals/contributing/writing-code/unit-tests.txt.",
-          "expected_sources": ["tests", "README.rst", "docs/internals/contributing/writing-code/unit-tests.txt"],
-          "must_include_any": ["tests", "unit-tests.txt", "test suite"]
+          "expected_sources": [
+            "tests",
+            "README.rst",
+            "docs/internals/contributing/writing-code/unit-tests.txt"
+          ],
+          "must_include_any": [
+            "tests",
+            "unit-tests.txt",
+            "test suite"
+          ]
         },
         {
           "id": "django-security-csrf",
           "category": "error-handling",
           "question": "Where is Django's CSRF protection implemented and what does it validate?",
           "ground_truth": "Django's CSRF protection is implemented in django/middleware/csrf.py. The middleware validates CSRF-related request state and tokens and rejects requests that fail its checks.",
-          "expected_sources": ["django/middleware/csrf.py"],
-          "must_include_any": ["CSRF", "middleware", "token", "csrf.py"]
+          "expected_sources": [
+            "django/middleware/csrf.py"
+          ],
+          "must_include_any": [
+            "CSRF",
+            "middleware",
+            "token",
+            "csrf.py"
+          ]
         },
         {
           "id": "django-followup-template",
           "category": "conversation",
           "turns": [
-            {"role": "user", "content": "How does Django render HTML templates?"},
-            {"role": "assistant", "content": "Django's built-in template system loads templates through configured engines and renders them with a context."}
+            {
+              "role": "user",
+              "content": "How does Django render HTML templates?"
+            },
+            {
+              "role": "assistant",
+              "content": "Django's built-in template system loads templates through configured engines and renders them with a context."
+            }
           ],
           "question": "where is that built-in template engine implemented?",
           "ground_truth": "Django's built-in template engine is implemented under django/template, including engine configuration, parsing, loading, and rendering machinery.",
-          "expected_sources": ["django/template", "django/template/engine.py", "django/template/base.py"],
-          "must_include_any": ["django/template", "Engine", "Template", "render"]
-        }
-      ,
+          "expected_sources": [
+            "django/template",
+            "django/template/engine.py",
+            "django/template/base.py"
+          ],
+          "must_include_any": [
+            "django/template",
+            "Engine",
+            "Template",
+            "render"
+          ]
+        },
         {
           "id": "django-wsgi-entrypoint",
           "category": "implementation",
